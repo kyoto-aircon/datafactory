@@ -1,0 +1,12 @@
+[package]
+name = "datafactory-compilers"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic compilers from the canonical graph format to target languages. Pure functions of the graph; no AI in this path."
+
+[dependencies]
+datafactory-format = { path = "../format" }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"

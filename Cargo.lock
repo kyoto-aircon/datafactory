@@ -37,6 +37,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "datafactory-compilers"
+version = "0.1.0"
+dependencies = [
+ "datafactory-format",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "datafactory-format"
 version = "0.1.0"
 dependencies = [
