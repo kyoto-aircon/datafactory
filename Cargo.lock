@@ -47,6 +47,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "datafactory-cli"
+version = "0.1.0"
+dependencies = [
+ "datafactory-backend",
+ "datafactory-compilers",
+ "datafactory-format",
+ "datafactory-projections",
+ "serde_json",
+]
+
+[[package]]
 name = "datafactory-compilers"
 version = "0.1.0"
 dependencies = [
@@ -63,6 +74,15 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "datafactory-projections"
+version = "0.1.0"
+dependencies = [
+ "datafactory-compilers",
+ "datafactory-format",
+ "serde_json",
 ]
 
 [[package]]

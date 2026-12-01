@@ -1,0 +1,19 @@
+[package]
+name = "datafactory-cli"
+version = "0.1.0"
+edition = "2021"
+description = "First interface host: build, wire, validate, compile, gate, run, and document factories entirely through the canonical format."
+
+[dependencies]
+datafactory-backend = { path = "../backend" }
+datafactory-compilers = { path = "../compilers" }
+datafactory-format = { path = "../format" }
+datafactory-projections = { path = "../projections" }
+serde_json = "1"
+
+[[bin]]
+name = "df"
+path = "src/main.rs"
+
+[dev-dependencies]
+datafactory-format = { path = "../format" }
