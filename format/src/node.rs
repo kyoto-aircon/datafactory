@@ -41,10 +41,10 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeContract {
     pub prompt: String,
-    pub target: String,
-    pub function: String,
     pub tests: Vec<TestCase>,
     pub examples: Vec<Example>,
+    #[serde(default)]
+    pub implementations: Vec<Implementation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<FrozenRecord>,
 }
@@ -56,6 +56,12 @@ impl NodeContract {
             None => false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Implementation {
+    pub target: String,
+    pub function: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-# Canonical graph format v1
+# Canonical graph format v2
 
 This is the language layer of DataFactory (see PLAN.md, "The three layers"). Every
 interface reads and writes this format; nothing else is canonical. Rendering state
@@ -12,16 +12,16 @@ what `Graph::to_json` produces.
 
 ```json
 {
-  "format_version": 1,
+  "format_version": 2,
   "nodes": { "<node-id>": { ... } },
   "belts": [ { "from": { "node": "...", "port": "..." }, "to": { "node": "...", "port": "..." } } ]
 }
 ```
 
-- `format_version` — integer, currently `1`. Readers reject any other value.
+- `format_version` — integer, currently `2`. Readers reject any other value.
 - `nodes` — map of node id to node. Ids are unique within a graph.
-- `belts` — directed edges from an output port to an input port. Fan-in is allowed;
-  fan-out is allowed. Duplicate belts are rejected.
+- `belts` — directed edges from an output port to an input port, treated as ordered
+  pairs. Fan-in is allowed; fan-out is allowed. Duplicate belts are rejected.
 
 ## Node
 
@@ -55,22 +55,26 @@ what `Graph::to_json` produces.
 ```json
 {
   "prompt": "uppercase the name",
-  "target": "javascript",
-  "function": "(x) => String(x).toUpperCase()",
-  "tests": [ { "input": 1, "expected": "1" } ],
+  "tests": [ { "input": "abc", "expected": "ABC" } ],
   "examples": [ { "input": "abc", "output": "ABC" } ],
+  "implementations": [
+    { "target": "javascript", "function": "(x) => String(x).toUpperCase()" }
+  ],
   "frozen": { "contract_hash": "<sha256>", "node_version": 1 }
 }
 ```
 
-- `prompt`, `function`, `tests`, `examples` — the node contract: prompt, generated
-  function, visible tests, visible examples.
-- `target` — the language of `function` (e.g. `javascript`, later `python`, `rust`).
-  Targets are added by compilers; the format does not restrict the string.
+- `prompt`, `tests`, `examples` — the language-neutral identity of the node: what it
+  means, pinned by visible tests and examples.
+- `implementations` — one or more `{ target, function }` entries. `target` is the
+  language of `function` (e.g. `javascript`, later `python`, `rust`); each target
+  appears at most once per node. Every implementation is gated by the same `tests`.
 - `frozen` — present only once the node passed its test gate. `contract_hash` is
-  SHA-256 over `prompt`, `target`, `function`, `tests`, `examples` (NUL-separated,
-  tests/examples as compact JSON). A frozen record whose hash does not match the
-  current contract is invalid: nodes freeze once verified and never re-roll.
+  SHA-256 over `prompt`, `tests`, `examples` only (NUL-separated, tests/examples as
+  compact JSON) — deliberately language-neutral, so adding an implementation for a
+  new compiler target does not change identity and never re-freezes the node.
+  A frozen record whose hash does not match the current prompt/tests/examples is
+  invalid. A frozen node must have at least one implementation.
 
 ## Validation rules
 
@@ -78,11 +82,13 @@ what `Graph::to_json` produces.
 
 1. `format_version` equals the supported version.
 2. Every node has a non-blank `word`.
-3. Every belt endpoint references an existing node and a port valid for that
+3. No duplicate belts (ordered `from`/`to` pairs).
+4. Every belt endpoint references an existing node and a port valid for that
    node's kind; no belt connects a node to itself.
-4. The graph is acyclic (pure dataflow; loops are Phase 7).
-5. Every `ai` node has a contract with a frozen record whose hash matches.
-6. Every frozen record on any node matches its contract hash.
+5. The graph is acyclic (pure dataflow; loops are Phase 7).
+6. Every contract with a frozen record: hash matches prompt/tests/examples, and at
+   least one implementation exists. No duplicate implementation targets.
+7. Every `ai` node has a contract with a matching frozen record.
 
 An unverified AI node blocks the whole graph — matching the Phase 0 prototype.
 
@@ -91,3 +97,10 @@ An unverified AI node blocks the whole graph — matching the Phase 0 prototype.
 No positions, cameras, colors, or other rendering state. No agent names, provider
 config, or credentials. No compile output. Projections (code, docs, diagrams) are
 derived from this format and are disposable; edits to them do not count.
+
+## Version history
+
+- v1 — initial: contract identity included `target` + `function`; duplicate belts
+  were only rejected by the builder API, not by `validate()`.
+- v2 — identity is language-neutral (prompt + tests + examples); implementations are
+  a per-target list; duplicate belts are rejected by `validate()` itself.

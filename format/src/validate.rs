@@ -18,6 +18,13 @@ pub enum ValidationError {
     },
     #[error("belt connects node '{0}' to itself")]
     SelfBelt(String),
+    #[error("duplicate belt from '{from_node}.{from_port}' to '{to_node}.{to_port}'")]
+    DuplicateBelt {
+        from_node: String,
+        from_port: String,
+        to_node: String,
+        to_port: String,
+    },
     #[error("graph contains a cycle through node '{0}'")]
     Cycle(String),
     #[error("AI node '{0}' is not verified: missing contract or frozen record")]
@@ -26,15 +33,15 @@ pub enum ValidationError {
     FrozenHashMismatch(String),
     #[error("node '{0}' is missing a contract")]
     MissingContract(String),
+    #[error("frozen node '{0}' has no implementations")]
+    FrozenWithoutImplementations(String),
+    #[error("node '{0}' has duplicate implementation target '{1}'")]
+    DuplicateImplementationTarget(String, String),
 }
 
 pub fn contract_hash(contract: &NodeContract) -> String {
     let mut hasher = Sha256::new();
     hasher.update(contract.prompt.as_bytes());
-    hasher.update([0]);
-    hasher.update(contract.target.as_bytes());
-    hasher.update([0]);
-    hasher.update(contract.function.as_bytes());
     hasher.update([0]);
     hasher.update(serde_json::to_string(&contract.tests).unwrap_or_default());
     hasher.update([0]);
@@ -54,23 +61,56 @@ pub fn validate(graph: &Graph) -> Result<(), ValidationError> {
             return Err(ValidationError::MissingContract(node.id.clone()));
         }
     }
+    check_duplicate_belts(graph)?;
     for belt in &graph.belts {
         check_belt(graph, belt)?;
     }
     check_acyclic(graph)?;
     for node in graph.nodes.values() {
+        if let Some(contract) = &node.contract {
+            check_contract(node, contract)?;
+        }
         if node.kind == NodeKind::Ai {
             match &node.contract {
                 Some(contract) if contract.is_frozen() => {}
                 _ => return Err(ValidationError::UnverifiedAiNode(node.id.clone())),
             }
         }
-        if let Some(contract) = &node.contract {
-            if let Some(frozen) = &contract.frozen {
-                if frozen.contract_hash != contract_hash(contract) {
-                    return Err(ValidationError::FrozenHashMismatch(node.id.clone()));
-                }
-            }
+    }
+    Ok(())
+}
+
+fn check_duplicate_belts(graph: &Graph) -> Result<(), ValidationError> {
+    let mut seen: HashSet<&Belt> = HashSet::new();
+    for belt in &graph.belts {
+        if !seen.insert(belt) {
+            return Err(ValidationError::DuplicateBelt {
+                from_node: belt.from.node.clone(),
+                from_port: belt.from.port.clone(),
+                to_node: belt.to.node.clone(),
+                to_port: belt.to.port.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_contract(node: &crate::node::Node, contract: &NodeContract) -> Result<(), ValidationError> {
+    if let Some(frozen) = &contract.frozen {
+        if frozen.contract_hash != contract_hash(contract) {
+            return Err(ValidationError::FrozenHashMismatch(node.id.clone()));
+        }
+        if contract.implementations.is_empty() {
+            return Err(ValidationError::FrozenWithoutImplementations(node.id.clone()));
+        }
+    }
+    let mut targets = HashSet::new();
+    for impl_ in &contract.implementations {
+        if !targets.insert(impl_.target.clone()) {
+            return Err(ValidationError::DuplicateImplementationTarget(
+                node.id.clone(),
+                impl_.target.clone(),
+            ));
         }
     }
     Ok(())

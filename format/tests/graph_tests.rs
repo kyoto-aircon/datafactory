@@ -13,8 +13,6 @@ fn node(id: &str, kind: NodeKind, word: &str) -> Node {
 fn frozen_ai_node(id: &str, word: &str) -> Node {
     let mut contract = NodeContract {
         prompt: word.to_string(),
-        target: "javascript".to_string(),
-        function: "(x) => x".to_string(),
         tests: vec![TestCase {
             input: json!(1),
             expected: json!(1),
@@ -22,6 +20,10 @@ fn frozen_ai_node(id: &str, word: &str) -> Node {
         examples: vec![Example {
             input: json!(1),
             output: json!(1),
+        }],
+        implementations: vec![Implementation {
+            target: "javascript".to_string(),
+            function: "(x) => x".to_string(),
         }],
         frozen: None,
     };
@@ -74,17 +76,17 @@ fn json_round_trip_preserves_graph() {
 #[test]
 fn serialized_graph_carries_format_version() {
     let json = sample_graph().to_json().unwrap();
-    assert!(json.contains("\"format_version\": 1"));
+    assert!(json.contains("\"format_version\": 2"));
 }
 
 #[test]
 fn wrong_format_version_is_rejected() {
     let mut g = sample_graph();
-    g.format_version = 99;
+    g.format_version = 1;
     assert_eq!(
         validate(&g),
         Err(ValidationError::UnsupportedVersion {
-            found: 99,
+            found: 1,
             expected: FORMAT_VERSION
         })
     );
@@ -146,6 +148,30 @@ fn cycle_is_rejected() {
 }
 
 #[test]
+fn duplicate_belt_from_deserialized_json_is_rejected() {
+    let mut g = sample_graph();
+    let mut json_value = serde_json::from_str::<serde_json::Value>(&g.to_json().unwrap()).unwrap();
+    let belts = json_value["belts"].as_array().unwrap().clone();
+    let dup = belts[0].clone();
+    json_value["belts"].as_array_mut().unwrap().push(dup);
+    let parsed = Graph::from_json(&json_value.to_string()).unwrap();
+    assert_eq!(
+        validate(&parsed),
+        Err(ValidationError::DuplicateBelt {
+            from_node: "src".to_string(),
+            from_port: "out".to_string(),
+            to_node: "filter".to_string(),
+            to_port: "in".to_string(),
+        })
+    );
+    g.belts.push(g.belts[0].clone());
+    assert!(matches!(
+        validate(&g),
+        Err(ValidationError::DuplicateBelt { .. })
+    ));
+}
+
+#[test]
 fn unverified_ai_node_is_rejected() {
     let mut g = Graph::new();
     g.add_node(node("src", NodeKind::Source, "read rows")).unwrap();
@@ -160,19 +186,53 @@ fn unverified_ai_node_is_rejected() {
 }
 
 #[test]
-fn tampered_frozen_contract_is_rejected() {
+fn tampered_frozen_prompt_is_rejected() {
     let mut g = Graph::new();
     g.add_node(node("src", NodeKind::Source, "read rows")).unwrap();
     let mut ai = frozen_ai_node("ai", "uppercase the name");
-    ai.contract.as_mut().unwrap().function = "(x) => 'tampered'".to_string();
+    ai.contract.as_mut().unwrap().prompt = "lowercase the name".to_string();
     g.add_node(ai).unwrap();
     g.add_node(node("sink", NodeKind::Sink, "write csv")).unwrap();
     g.connect(port("src", "out"), port("ai", "in")).unwrap();
     g.connect(port("ai", "out"), port("sink", "in")).unwrap();
     assert_eq!(
         validate(&g),
-        Err(ValidationError::UnverifiedAiNode("ai".to_string()))
+        Err(ValidationError::FrozenHashMismatch("ai".to_string()))
     );
+}
+
+#[test]
+fn adding_implementation_for_new_target_keeps_node_frozen() {
+    let mut g = Graph::new();
+    g.add_node(node("src", NodeKind::Source, "read rows")).unwrap();
+    let mut ai = frozen_ai_node("ai", "uppercase the name");
+    ai.contract.as_mut().unwrap().implementations.push(Implementation {
+        target: "python".to_string(),
+        function: "lambda x: str(x).upper()".to_string(),
+    });
+    g.add_node(ai).unwrap();
+    g.add_node(node("sink", NodeKind::Sink, "write csv")).unwrap();
+    g.connect(port("src", "out"), port("ai", "in")).unwrap();
+    g.connect(port("ai", "out"), port("sink", "in")).unwrap();
+    assert!(validate(&g).is_ok());
+}
+
+#[test]
+fn contract_hash_ignores_implementations() {
+    let g = sample_graph();
+    let contract = g.node("ai").unwrap().contract.as_ref().unwrap().clone();
+    let base = contract_hash(&contract);
+    let mut extended = contract.clone();
+    extended.implementations.push(Implementation {
+        target: "rust".to_string(),
+        function: "fn f(x: i64) -> i64 { x }".to_string(),
+    });
+    assert_eq!(base, contract_hash(&extended));
+    extended.tests.push(TestCase {
+        input: json!(2),
+        expected: json!(2),
+    });
+    assert_ne!(base, contract_hash(&extended));
 }
 
 #[test]
@@ -181,10 +241,12 @@ fn frozen_hash_mismatch_on_non_ai_node_is_rejected() {
     let mut n = node("t", NodeKind::Transform, "double");
     let contract = NodeContract {
         prompt: "double".to_string(),
-        target: "javascript".to_string(),
-        function: "(x) => x * 2".to_string(),
         tests: vec![],
         examples: vec![],
+        implementations: vec![Implementation {
+            target: "javascript".to_string(),
+            function: "(x) => x * 2".to_string(),
+        }],
         frozen: Some(FrozenRecord {
             contract_hash: "deadbeef".to_string(),
             node_version: 1,
@@ -195,6 +257,59 @@ fn frozen_hash_mismatch_on_non_ai_node_is_rejected() {
     assert_eq!(
         validate(&g),
         Err(ValidationError::FrozenHashMismatch("t".to_string()))
+    );
+}
+
+#[test]
+fn frozen_node_without_implementations_is_rejected() {
+    let mut g = Graph::new();
+    let mut n = node("t", NodeKind::Transform, "double");
+    let mut contract = NodeContract {
+        prompt: "double".to_string(),
+        tests: vec![],
+        examples: vec![],
+        implementations: vec![],
+        frozen: None,
+    };
+    contract.frozen = Some(FrozenRecord {
+        contract_hash: contract_hash(&contract),
+        node_version: 1,
+    });
+    n.contract = Some(contract);
+    g.add_node(n).unwrap();
+    assert_eq!(
+        validate(&g),
+        Err(ValidationError::FrozenWithoutImplementations("t".to_string()))
+    );
+}
+
+#[test]
+fn duplicate_implementation_target_is_rejected() {
+    let mut g = Graph::new();
+    let mut n = node("t", NodeKind::Transform, "double");
+    n.contract = Some(NodeContract {
+        prompt: "double".to_string(),
+        tests: vec![],
+        examples: vec![],
+        implementations: vec![
+            Implementation {
+                target: "javascript".to_string(),
+                function: "(x) => x * 2".to_string(),
+            },
+            Implementation {
+                target: "javascript".to_string(),
+                function: "(x) => x + x".to_string(),
+            },
+        ],
+        frozen: None,
+    });
+    g.add_node(n).unwrap();
+    assert_eq!(
+        validate(&g),
+        Err(ValidationError::DuplicateImplementationTarget(
+            "t".to_string(),
+            "javascript".to_string()
+        ))
     );
 }
 
@@ -219,23 +334,10 @@ fn duplicate_node_id_is_rejected() {
 }
 
 #[test]
-fn duplicate_belt_is_rejected() {
+fn duplicate_belt_via_builder_is_rejected() {
     let mut g = Graph::new();
     g.add_node(node("a", NodeKind::Source, "x")).unwrap();
     g.add_node(node("b", NodeKind::Sink, "y")).unwrap();
     assert!(g.connect(port("a", "out"), port("b", "in")).is_ok());
     assert!(g.connect(port("a", "out"), port("b", "in")).is_err());
-}
-
-#[test]
-fn contract_hash_is_stable_and_content_sensitive() {
-    let g = sample_graph();
-    let ai = g.node("ai").unwrap();
-    let contract = ai.contract.as_ref().unwrap();
-    let h1 = contract_hash(contract);
-    let h2 = contract_hash(contract);
-    assert_eq!(h1, h2);
-    let mut changed = contract.clone();
-    changed.function = "(x) => 'changed'".to_string();
-    assert_ne!(h1, contract_hash(&changed));
 }
