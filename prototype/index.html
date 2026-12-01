@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DataFactory</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, sans-serif;
+    background: #17161d;
+    color: #e8e4da;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    touch-action: manipulation;
+    user-select: none;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px;
+    background: #201f27;
+    border-bottom: 1px solid #33313d;
+  }
+  header h1 { font-size: 16px; font-weight: 700; letter-spacing: .3px; }
+  header h1 span { color: #e6a23c; }
+  header .spacer { flex: 1; }
+  button.btn {
+    font: inherit; font-size: 13px; font-weight: 600;
+    color: #e8e4da; background: #2c2b35;
+    border: 1px solid #403d4a; border-radius: 8px;
+    padding: 7px 12px; cursor: pointer;
+  }
+  button.btn.primary { background: #b06a1a; border-color: #d98a2b; }
+  button.btn:active { transform: translateY(1px); }
+  #hint { font-size: 11.5px; color: #8f8a9c; padding: 6px 12px; background: #1b1a21; border-bottom: 1px solid #2a2833; }
+  #palette {
+    display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto;
+    background: #1b1a21; border-bottom: 1px solid #2a2833; scrollbar-width: none;
+  }
+  #palette::-webkit-scrollbar { display: none; }
+  .chip {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+    font-size: 12.5px; font-weight: 600; color: #cfcad8;
+    background: #26252e; border: 1.5px solid #38363f; border-radius: 10px;
+    padding: 7px 11px; cursor: pointer; white-space: nowrap;
+  }
+  .chip.active { border-color: #e6a23c; color: #ffcf8a; background: #322a1d; }
+  .chip .ic { font-size: 14px; }
+  #stage-wrap { flex: 1; overflow: auto; position: relative; }
+  #stage { position: relative; margin: 0 auto; }
+  #grid-bg { position: absolute; inset: 0; pointer-events: none; }
+  #belts { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+  .cell { position: absolute; }
+  .machine {
+    position: absolute; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 1px;
+    border-radius: 8px; cursor: pointer;
+    border: 1.5px solid #55525e; background: #2b2a34;
+    box-shadow: 0 2px 0 rgba(0,0,0,.35);
+  }
+  .machine .ic { font-size: 17px; line-height: 1; }
+  .machine .lb { font-size: 8.5px; font-weight: 700; color: #b9b4c4; letter-spacing: .4px; text-transform: uppercase; }
+  .machine.selecting { outline: 2px dashed #e6a23c; outline-offset: 2px; }
+  .machine.active { border-color: #ffd27a; background: #3d3423; }
+  .machine.error { border-color: #d05b5b; }
+  .machine .badge {
+    position: absolute; top: -8px; right: -8px;
+    background: #4a7a3a; color: #fff; font-size: 10px; font-weight: 800;
+    border-radius: 9px; padding: 1px 5px; border: 1px solid #2c4a22;
+  }
+  .machine .aidot { position: absolute; top: -5px; left: -5px; width: 9px; height: 9px; border-radius: 50%; }
+  #toast {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 14px; max-width: 92%; z-index: 50;
+    background: #2a2a33; color: #ffd9a0; border: 1px solid #55503f;
+    font-size: 12.5px; padding: 9px 14px; border-radius: 10px;
+    opacity: 0; transition: opacity .25s; pointer-events: none; text-align: center;
+  }
+  #toast.show { opacity: 1; }
+  #toast.bad { color: #ff9d9d; border-color: #6d3a3a; background: #332424; }
+  #drawer {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    background: #201f27; border-top: 1px solid #3a3844;
+    border-radius: 14px 14px 0 0; padding: 14px 16px 18px;
+    transform: translateY(105%); transition: transform .22s ease;
+    max-height: 62%; overflow-y: auto;
+  }
+  #drawer.open { transform: translateY(0); }
+  #drawer h3 { font-size: 14px; margin-bottom: 8px; }
+  #drawer h3 .typ { color: #e6a23c; text-transform: capitalize; }
+  #drawer .field { margin-bottom: 10px; }
+  #drawer label { display: block; font-size: 11px; color: #9a95a8; margin-bottom: 4px; font-weight: 600; }
+  #drawer input[type=text], #drawer select, #drawer textarea {
+    width: 100%; font: inherit; font-size: 13px;
+    background: #17161d; color: #ffe9c9;
+    border: 1px solid #44425a; border-radius: 8px; padding: 8px 10px;
+  }
+  #drawer textarea { min-height: 54px; resize: vertical; }
+  #drawer .row { display: flex; gap: 8px; margin-top: 12px; }
+  #drawer .row .btn { flex: 1; }
+  #drawer .btn.danger { background: #4a2323; border-color: #6d3a3a; }
+  #drawer .results { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: #17161d; border: 1px solid #33313d; border-radius: 8px; padding: 8px 10px; margin-top: 8px; white-space: pre-wrap; word-break: break-all; }
+  #drawer .ok { color: #8fce6f; } #drawer .fail { color: #ff8d8d; }
+  #codepanel {
+    position: fixed; inset: 0; z-index: 60; background: rgba(10,9,13,.72);
+    display: flex; align-items: flex-end; justify-content: center;
+  }
+  #codepanel.hidden { display: none; }
+  #codepanel .sheet {
+    background: #14131a; width: 100%; max-width: 720px; max-height: 82%;
+    border-radius: 14px 14px 0 0; border: 1px solid #3a3844;
+    display: flex; flex-direction: column;
+  }
+  #codepanel .sheet-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #2c2a35; }
+  #codepanel .sheet-head h3 { font-size: 13.5px; flex: 1; }
+  #codepanel pre {
+    margin: 0; padding: 14px; overflow: auto; flex: 1;
+    font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.55;
+    color: #d9e6c8; white-space: pre;
+  }
+  #codepanel .note { font-size: 11px; color: #8f8a9c; padding: 8px 14px; border-top: 1px solid #2c2a35; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Data<span>Factory</span></h1>
+  <div class="spacer"></div>
+  <button class="btn" id="btn-demo">Demo</button>
+  <button class="btn" id="btn-compile">Compile</button>
+  <button class="btn primary" id="btn-run">Run</button>
+</header>
+<div id="hint">Stamp machines onto the grid, wire them with Connect, tap a machine to configure. Compile generates real code; Run executes it.</div>
+<div id="palette"></div>
+<div id="stage-wrap"><div id="stage">
+  <div id="grid-bg"></div>
+  <svg id="belts"></svg>
+</div></div>
+<div id="toast"></div>
+<div id="drawer"></div>
+<div id="codepanel" class="hidden">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h3>Generated program</h3>
+      <button class="btn" id="btn-copy">Copy</button>
+      <button class="btn" id="btn-closecode">Close</button>
+    </div>
+    <pre id="codeout"></pre>
+    <div class="note">The Run button executes exactly this code. AI nodes must pass their test gate before they are allowed into the factory; in the real product this is where an LLM writes the node and tests reject bad output.</div>
+  </div>
+</div>
+<script>
+"use strict";
+
+const COLS = 10, ROWS = 6;
+const DATA = {
+  readings: [2, 5, 9, 12, 3, 44, 7, 21, 6, 18],
+  orders:   [15, 240, 88, 42, 310, 7, 96, 54, 150, 28]
+};
+
+const TYPES = {
+  source:    { label: "Source",    icon: "⛏", color: "#5d8a46", desc: "emits raw data items" },
+  filter:    { label: "Filter",   icon: "◱", color: "#a08a2e", desc: "keeps items matching a condition" },
+  transform: { label: "Transform", icon: "⚙", color: "#b06a1a", desc: "maps each item to a new value" },
+  ai:        { label: "AI Node",  icon: "🧠", color: "#7a4fa0", desc: "you describe it, AI writes the function, tests gate it" },
+  sink:      { label: "Sink",     icon: "📦", color: "#3e6a7a", desc: "collects the final output" }
+};
+
+const state = {
+  machines: {},
+  belts: [],
+  nextId: 1,
+  tool: "select",
+  connectFrom: null,
+  sinkResults: {},
+  cell: 56
+};
+
+const $ = id => document.getElementById(id);
+const stage = $("stage"), svg = $("belts");
+
+/* ---------- palette ---------- */
+const TOOLS = [
+  { id: "select",  icon: "👆", label: "Select" },
+  { id: "source",  icon: "⛏", label: "Source" },
+  { id: "filter",  icon: "◱", label: "Filter" },
+  { id: "transform", icon: "⚙", label: "Transform" },
+  { id: "ai",      icon: "🧠", label: "AI Node" },
+  { id: "sink",    icon: "📦", label: "Sink" },
+  { id: "connect", icon: "🔗", label: "Connect" },
+  { id: "delete",  icon: "🗑", label: "Delete" }
+];
+function renderPalette() {  const pal = $("palette");
+  pal.innerHTML = "";
+  for (const t of TOOLS) {
+    const c = document.createElement("div");
+    c.className = "chip" + (state.tool === t.id ? " active" : "");
+    c.innerHTML = `<span class="ic">${t.icon}</span>${t.label}`;
+    c.onclick = () => {
+      state.tool = t.id; state.connectFrom = null;
+      renderPalette(); render();
+    };
+    pal.appendChild(c);
+  }
+}
+
+/* ---------- layout ---------- */
+function computeCell() {
+  const w = $("stage-wrap").clientWidth || 360;
+  state.cell = Math.max(38, Math.min(66, Math.floor((w - 24) / COLS)));
+  stage.style.width  = (state.cell * COLS + 20) + "px";
+  stage.style.height = (state.cell * ROWS + 20) + "px";
+}
+function centerOf(id) {
+  const m = state.machines[id];
+  return { x: 10 + m.x * state.cell + state.cell / 2, y: 10 + m.y * state.cell + state.cell / 2 };
+}
+function machineAt(x, y) {
+  return Object.values(state.machines).find(m => m.x === x && m.y === y) || null;
+}
+function nameOf(m) { return m.type + "_" + m.id; }
+
+/* ---------- rendering ---------- */
+function render() {
+  computeCell();
+  const bg = $("grid-bg");
+  bg.innerHTML = "";
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const d = document.createElement("div");
+    d.className = "cell";
+    d.style.cssText = `left:${10 + x * state.cell}px;top:${10 + y * state.cell}px;width:${state.cell}px;height:${state.cell}px;border:1px solid #201f27;`;
+    bg.appendChild(d);
+  }
+  svg.setAttribute("width", stage.style.width);
+  svg.setAttribute("height", stage.style.height);
+  svg.innerHTML = `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c98a2e"/></marker></defs>`;
+  for (const b of state.belts) {
+    const A = centerOf(b.from), B = centerOf(b.to);
+    const dx = B.x - A.x, dy = B.y - A.y, len = Math.hypot(dx, dy) || 1;
+    const r = state.cell * 0.42;
+    const ax = A.x + dx / len * r, ay = A.y + dy / len * r;
+    const bx = B.x - dx / len * r, by = B.y - dy / len * r;
+    svg.insertAdjacentHTML("beforeend",
+      `<line x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}" stroke="#c98a2e" stroke-width="3.5" stroke-linecap="round" marker-end="url(#arr)" opacity="0.9"/>`);
+  }
+  document.querySelectorAll(".machine").forEach(e => e.remove());
+  for (const m of Object.values(state.machines)) {
+    const t = TYPES[m.type];
+    const d = document.createElement("div");
+    d.className = "machine";
+    d.dataset.id = m.id;
+    if (m.type === "ai" && !m.cfg.verified) d.classList.add("error");
+    if (state.connectFrom === m.id) d.classList.add("selecting");
+    d.style.cssText = `left:${11 + m.x * state.cell}px;top:${11 + m.y * state.cell}px;width:${state.cell - 8}px;height:${state.cell - 8}px;background:${t.color}22;border-color:${t.color};`;
+    let inner = `<span class="ic">${t.icon}</span><span class="lb">${t.label}</span>`;
+    if (m.type === "sink" && state.sinkResults[m.id]) {
+      inner += `<span class="badge">${state.sinkResults[m.id].length}</span>`;
+    }
+    if (m.type === "ai") {
+      inner += `<span class="aidot" style="background:${m.cfg.verified ? "#7fd15a" : "#d05b5b"}"></span>`;
+    }
+    d.innerHTML = inner;
+    d.addEventListener("click", ev => { ev.stopPropagation(); tapMachine(m.id); });
+    stage.appendChild(d);
+  }
+}
+window.addEventListener("resize", render);
+
+/* ---------- interaction ---------- */
+$("stage-wrap").addEventListener("click", ev => {
+  const rect = stage.getBoundingClientRect();
+  const px = ev.clientX - rect.left - 10, py = ev.clientY - rect.top - 10;
+  if (px < 0 || py < 0) return;
+  const x = Math.floor(px / state.cell), y = Math.floor(py / state.cell);
+  if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+  const existing = machineAt(x, y);
+  if (state.tool === "select") {
+    if (existing) openDrawer(existing.id);
+    return;
+  }
+  if (state.tool === "connect") {
+    if (existing) tapMachine(existing.id);
+    return;
+  }
+  if (state.tool === "delete") {
+    if (existing) { removeMachine(existing.id); render(); }
+    return;
+  }
+  if (existing) { toast("Cell occupied", true); return; }
+  const m = { id: state.nextId++, type: state.tool, x, y, cfg: defaultCfg(state.tool) };
+  state.machines[m.id] = m;
+  render();
+  openDrawer(m.id);
+});
+function tapMachine(id) {
+  if (state.tool === "connect") {
+    if (state.connectFrom === null) {
+      state.connectFrom = id; render();
+    } else if (state.connectFrom === id) {
+      state.connectFrom = null; render();
+    } else {
+      addBelt(state.connectFrom, id);
+      state.connectFrom = null; render();
+    }
+  } else {
+    openDrawer(id);
+  }
+}
+function addBelt(from, to) {
+  if (state.belts.some(b => b.from === from && b.to === to)) { toast("That belt already exists", true); return; }
+  if (state.belts.some(b => b.from === to && b.to === from)) { toast("A belt both ways would create a cycle", true); return; }
+  state.belts.push({ from, to });
+}
+function removeMachine(id) {
+  delete state.machines[id];
+  state.belts = state.belts.filter(b => b.from !== id && b.to !== id);
+  state.connectFrom = null;
+  closeDrawer();
+}
+function defaultCfg(type) {
+  if (type === "source")    return { dataset: "readings" };
+  if (type === "filter")    return { expr: "x > 5" };
+  if (type === "transform") return { expr: "x * 10" };
+  if (type === "ai")        return { prompt: "", exprBody: null, gen: null, verified: false };
+  if (type === "sink")      return {};
+  return {};
+}
+
+/* ---------- toast ---------- */
+let toastTimer = null;
+function toast(msg, bad) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ""; }, 2600);
+}
+
+/* ---------- AI node: intent matching + test gate ---------- */
+function matchAI(prompt) {
+  const p = (prompt || "").toLowerCase();
+  let m;
+  if (/square|²|\^2|power (of )?2/.test(p)) return { exprBody: "x * x", gen: "items.map(x => x * x)" };
+  if (/cube|³|\^3/.test(p)) return { exprBody: "x ** 3", gen: "items.map(x => x ** 3)" };
+  if (/double|twice|times two|multiply by 2/.test(p)) return { exprBody: "x * 2", gen: "items.map(x => x * 2)" };
+  if (/half|halve|divide by 2/.test(p)) return { exprBody: "x / 2", gen: "items.map(x => x / 2)" };
+  if (/negate|opposite|flip|invert/.test(p)) return { exprBody: "-x", gen: "items.map(x => -x)" };
+  if (/absolute|abs/.test(p)) return { exprBody: "Math.abs(x)", gen: "items.map(x => Math.abs(x))" };
+  if (/round/.test(p)) return { exprBody: "Math.round(x)", gen: "items.map(x => Math.round(x))" };
+  if ((m = p.match(/add\b.*?(\d+)/))) return { exprBody: `x + ${m[1]}`, gen: `items.map(x => x + ${m[1]})` };
+  if ((m = p.match(/subtract\b.*?(\d+)/))) return { exprBody: `x - ${m[1]}`, gen: `items.map(x => x - ${m[1]})` };
+  if ((m = p.match(/multiply\b.*?(\d+)/))) return { exprBody: `x * ${m[1]}`, gen: `items.map(x => x * ${m[1]})` };
+  if ((m = p.match(/divide\b.*?(\d+)/))) return { exprBody: `x / ${m[1]}`, gen: `items.map(x => x / ${m[1]})` };
+  return null;
+}
+function verifyAI(m, prompt) {
+  const t = matchAI(prompt);
+  if (!t) return { ok: false, msg: "Prototype AI has a small brain. Recognized intents: square, cube, double, halve, negate, absolute, round, add N, subtract N, multiply by N, divide by N." };
+  const fn = new Function("x", "return (" + t.exprBody + ");");
+  const tests = [3, 7, -2].map(inp => {
+    let got, threw = false;
+    try { got = fn(inp); } catch (e) { threw = true; got = "threw: " + e.message; }
+    return { inp, got, ok: !threw && Number.isFinite(got) };
+  });
+  if (!tests.every(x => x.ok)) return { ok: false, msg: "AI output rejected by test gate." };
+  m.cfg.prompt = prompt; m.cfg.exprBody = t.exprBody; m.cfg.gen = t.gen; m.cfg.verified = true;
+  return { ok: true, tests };
+}
+
+/* ---------- drawer ---------- */
+let drawerId = null;
+function openDrawer(id) {
+  drawerId = id;
+  const m = state.machines[id], t = TYPES[m.type], d = $("drawer");
+  let html = `<h3><span class="typ">${t.label}</span> <small style="color:#8f8a9c">(${nameOf(m)}) — ${t.desc}</small></h3>`;
+  if (m.type === "source") {
+    html += `<div class="field"><label>Dataset</label>
+      <select id="f-ds">${Object.keys(DATA).map(k => `<option ${m.cfg.dataset === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
+      <div class="results">${JSON.stringify(DATA[m.cfg.dataset])}</div>`;
+  } else if (m.type === "filter") {
+    html += `<div class="field"><label>Keep items where (JS expression on x)</label>
+      <input type="text" id="f-expr" value="${escapeHtml(m.cfg.expr)}"></div>`;
+  } else if (m.type === "transform") {
+    html += `<div class="field"><label>Map each item to (JS expression on x)</label>
+      <input type="text" id="f-expr" value="${escapeHtml(m.cfg.expr)}"></div>`;
+  } else if (m.type === "ai") {
+    html += `<div class="field"><label>Describe what this machine does (plain English)</label>
+      <textarea id="f-prompt">${escapeHtml(m.cfg.prompt)}</textarea></div>
+      <button class="btn" id="f-gen">Generate + run test gate</button>
+      <div id="f-aiout"></div>`;
+  } else if (m.type === "sink") {
+    const res = state.sinkResults[m.id];    html += res
+      ? `<div class="results">collected ${res.length} items:\n${JSON.stringify(res)}</div>`
+      : `<div class="results">not run yet</div>`;
+  }
+  const ins = state.belts.filter(b => b.to === m.id), outs = state.belts.filter(b => b.from === m.id);
+  html += `<div class="results" style="color:#9a95a8">in: ${ins.length ? ins.map(b => nameOf(state.machines[b.from])).join(", ") : "—"}\nout: ${outs.length ? outs.map(b => nameOf(state.machines[b.to])).join(", ") : "—"}</div>`;
+  html += `<div class="row"><button class="btn primary" id="f-save">Save</button><button class="btn danger" id="f-del">Remove machine</button></div>`;
+  d.innerHTML = html;
+  d.classList.add("open");
+  const genBtn = $("f-gen");
+  if (genBtn) genBtn.onclick = () => {
+    const r = verifyAI(m, $("f-prompt").value);
+    const out = $("f-aiout");
+    if (!r.ok) { out.innerHTML = `<div class="results fail">${escapeHtml(r.msg)}</div>`; return; }
+    out.innerHTML = `<div class="results ok">// generated function:\nfunction ai_node(items) {\n  return ${m.cfg.gen};\n}\n// test gate:\n${r.tests.map(x => `  ai(${x.inp}) -> ${x.got} ✓`).join("\n")}</div>`;
+    render();
+  };
+  $("f-save").onclick = () => {
+    if (m.type === "source") m.cfg.dataset = $("f-ds").value;
+    if (m.type === "filter" || m.type === "transform") m.cfg.expr = $("f-expr").value;
+    if (m.type === "ai") {
+      m.cfg.prompt = $("f-prompt").value;
+      const r = verifyAI(m, m.cfg.prompt);
+      if (!r.ok) { m.cfg.verified = false; m.cfg.gen = null; toast("AI node not verified: " + r.msg, true); }
+    }
+    closeDrawer(); render();
+  };
+  $("f-del").onclick = () => { removeMachine(m.id); render(); };
+}
+function closeDrawer() { drawerId = null; $("drawer").classList.remove("open"); }
+function escapeHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"); }
+
+/* ---------- compile: validate, topo sort, generate code ---------- */
+function topoSort() {
+  const ids = Object.keys(state.machines).map(Number);
+  const idSet = new Set(ids);
+  const edges = state.belts.filter(b => idSet.has(b.from) && idSet.has(b.to));
+  const indeg = {}; ids.forEach(i => indeg[i] = 0);
+  edges.forEach(b => indeg[b.to]++);
+  const q = ids.filter(i => indeg[i] === 0);
+  const order = [];
+  while (q.length) {
+    const n = q.shift(); order.push(n);
+    for (const b of edges) if (b.from === n && --indeg[b.to] === 0) q.push(b.to);
+  }
+  if (order.length !== ids.length) {
+    const cyc = ids.filter(i => !order.includes(i)).map(i => nameOf(state.machines[i]));
+    throw new Error("Circular belt line detected among: " + cyc.join(" -> "));
+  }
+  return order;
+}
+function validateFactory() {
+  const ms = Object.values(state.machines);
+  if (ms.length === 0) throw new Error("The factory is empty. Stamp some machines first.");
+  if (!ms.some(m => m.type === "source")) throw new Error("No Source machine. A factory needs raw data coming in.");
+  if (!ms.some(m => m.type === "sink")) throw new Error("No Sink machine. Nowhere for the output to go.");
+  for (const m of ms) {
+    if (m.type === "filter" || m.type === "transform") {
+      let fn;
+      try { fn = new Function("x", "return (" + m.cfg.expr + ");"); fn(42); }
+      catch (e) { throw new Error(nameOf(m) + " has a bad expression: " + e.message); }
+    }
+    if (m.type === "ai" && !m.cfg.verified) {
+      throw new Error(nameOf(m) + " is not verified. Open it, describe what it does, and pass the test gate.");
+    }
+  }
+}
+function genCode() {
+  validateFactory();
+  const order = topoSort();
+  const ms = state.machines;
+  let code = `// DataFactory program — ${Object.keys(ms).length} machines, ${state.belts.length} belts\n`;
+  code += `// Compiled from the visual factory. This exact code is what Run executes.\n\n`;
+  code += `const DATA = ${JSON.stringify(DATA)};\n\n`;
+  for (const id of order) {
+    const m = ms[id], n = nameOf(m);
+    if (m.type === "source") {
+      code += `// [Source] emits the "${m.cfg.dataset}" dataset\nfunction ${n}() {\n  return DATA.${m.cfg.dataset};\n}\n\n`;
+    } else if (m.type === "filter") {
+      code += `// [Filter] keep items where the condition holds\nfunction ${n}(items) {\n  return items.filter(x => ${m.cfg.expr});\n}\n\n`;
+    } else if (m.type === "transform") {
+      code += `// [Transform] map every item\nfunction ${n}(items) {\n  return items.map(x => ${m.cfg.expr});\n}\n\n`;
+    } else if (m.type === "ai") {
+      code += `// [AI Node] prompt: "${m.cfg.prompt}"\n// generated by AI, admitted only after its test gate passed\nfunction ${n}(items) {\n  return ${m.cfg.gen};\n}\n\n`;
+    } else if (m.type === "sink") {
+      code += `// [Sink] collects the output\nfunction ${n}(items) {\n  return items;\n}\n\n`;
+    }
+  }
+  code += `// Pipeline wiring, straight from the belts on the grid\nfunction runFactory() {\n`;
+  for (const id of order) {
+    const m = ms[id], n = nameOf(m);
+    const ins = state.belts.filter(b => b.to === id);
+    const arg = ins.length === 0 ? "" :
+      ins.length === 1 ? `out_${ins[0].from}` :
+      `[${ins.map(b => "...out_" + b.from).join(", ")}]`;
+    code += `  const out_${id} = ${n}(${arg});\n`;
+  }
+  const sinks = Object.values(ms).filter(m => m.type === "sink");
+  code += `  return { ${sinks.map(s => `"sink_${s.id}": out_${s.id}`).join(", ")} };\n`;
+  code += `}\n\nrunFactory();`;
+  return { code, order };
+}
+$("btn-compile").onclick = () => {
+  try {
+    const { code } = genCode();
+    $("codeout").textContent = code;
+    $("codepanel").classList.remove("hidden");
+  } catch (e) { toast(e.message, true); }
+};
+$("btn-closecode").onclick = () => $("codepanel").classList.add("hidden");
+$("btn-copy").onclick = () => {
+  const txt = $("codeout").textContent;
+  if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => toast("Code copied"));
+  else toast("Select and copy manually");
+};
+
+/* ---------- run: execute the generated code, then animate ---------- */
+$("btn-run").onclick = async () => {
+  let code, order;
+  try { ({ code, order } = genCode()); }
+  catch (e) { toast(e.message, true); return; }
+  $("codeout").textContent = code;
+  let results;
+  try {
+    results = new Function(`"use strict";\n${code}\n;return runFactory();`)();
+  } catch (e) { toast("Runtime error: " + e.message, true); return; }
+  state.sinkResults = {};
+  for (const k of Object.keys(results)) state.sinkResults[Number(k.replace("sink_", ""))] = results[k];
+  render();
+  await animateFlow(order);
+  const total = Object.values(results).reduce((a, b) => a + b.length, 0);
+  toast(`Factory ran. Collected ${total} item${total === 1 ? "" : "s"} across ${Object.keys(results).length} sink(s).`);
+};
+async function animateFlow(order) {
+  for (const id of order) {
+    const div = document.querySelector(`.machine[data-id="${id}"]`);
+    if (div) div.classList.add("active");
+    const outs = state.belts.filter(b => b.from === id);
+    if (outs.length) await animateBelts(outs);
+    if (div) div.classList.remove("active");
+  }
+  render();
+}
+function animateBelts(belts) {
+  return new Promise(resolve => {
+    const dur = 460, nDots = 5, start = performance.now();
+    const dots = [];
+    for (const b of belts) for (let i = 0; i < nDots; i++) {
+      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      c.setAttribute("r", 4); c.setAttribute("fill", "#ffd27a");
+      svg.appendChild(c);
+      dots.push({ c, b, delay: i * (dur / nDots) });
+    }
+    function frame(t) {
+      const e = t - start;
+      let done = true;
+      for (const d of dots) {
+        let p = (e - d.delay) / dur;
+        if (p < 0) p = 0;
+        if (p > 1) p = 1; else done = false;
+        const A = centerOf(d.b.from), B = centerOf(d.b.to);
+        d.c.setAttribute("cx", A.x + (B.x - A.x) * p);
+        d.c.setAttribute("cy", A.y + (B.y - A.y) * p);
+        d.c.setAttribute("opacity", p >= 1 ? 0 : 1);
+      }
+      if (!done) requestAnimationFrame(frame);
+      else { dots.forEach(d => d.c.remove()); resolve(); }
+    }
+    requestAnimationFrame(frame);
+  });
+}
+
+/* ---------- demo factory ---------- */
+$("btn-demo").onclick = () => {
+  state.machines = {}; state.belts = []; state.nextId = 1;
+  state.sinkResults = {}; state.connectFrom = null; state.tool = "select";
+  const src = { id: state.nextId++, type: "source",    x: 1, y: 2, cfg: defaultCfg("source") };
+  const flt = { id: state.nextId++, type: "filter",    x: 3, y: 1, cfg: { expr: "x > 5" } };
+  const ai  = { id: state.nextId++, type: "ai",        x: 5, y: 2, cfg: defaultCfg("ai") };
+  const snk = { id: state.nextId++, type: "sink",      x: 7, y: 2, cfg: {} };
+  Object.assign(state.machines, { [src.id]: src, [flt.id]: flt, [ai.id]: ai, [snk.id]: snk });
+  state.belts.push({ from: src.id, to: flt.id }, { from: flt.id, to: ai.id }, { from: ai.id, to: snk.id });
+  verifyAI(ai, "square each value");
+  renderPalette(); render();
+  $("btn-run").click();
+};
+
+renderPalette();
+render();
+</script>
+</body>
+</html>
