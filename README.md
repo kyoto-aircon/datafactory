@@ -2,13 +2,15 @@
 
 Build programs the way you build factories. A Factorio-like visual environment where machines process data on belts, you never write a language, and AI is the compiler.
 
-Status: idea + working prototype. The plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
+Status: idea + working prototype. The full plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
 
 ## How it works
 
 - You stamp machines (Source, Filter, Transform, AI Node, Sink) on a grid and wire them with belts.
-- Compile turns the factory into a real JavaScript program, one function per machine, wiring straight from the belts. Cycle detection, validation, the works.
+- Compile turns the factory into a real program. The format is target-agnostic: the prototype demonstrates a JavaScript target, and the roadmap adds Python, Rust, and other deterministic compilers over the same graphs.
 - Run executes exactly the code shown in the compile panel, then animates items flowing along the belts.
 - An AI Node is a machine you describe in plain English. It only enters the factory after passing a visible test gate. An unverified AI node blocks compilation.
 
 The core bet: the graph is the source of truth you can audit, AI is a compile step you never have to read, and generated code is a disposable build artifact — like assembly.
+
+First interface in active development: a GPUI (Rust) desktop app with the AI backend provided by any ACP agent (opencode, Vibe CLI, others) selected in runtime config. See docs/PLAN.md for the layering, roadmap, and end-state.
