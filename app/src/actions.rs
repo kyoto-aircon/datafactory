@@ -25,6 +25,7 @@ actions!(
         // File
         New,
         Open,
+        OpenFolder,
         Save,
         // Edit
         DeleteSelected,
@@ -37,6 +38,8 @@ actions!(
         UiZoomReset,
         ToggleOutput,
         ToggleInspector,
+        ToggleTree,
+        ToggleTabs,
         ResetStageView,
         SetThemeBase,
         SetThemePixel,
@@ -46,6 +49,7 @@ actions!(
         SnapToGridOn,
         SnapToGridOff,
         // Factory
+        ConvertToFactory,
         Validate,
         Compile,
         Run,
@@ -62,6 +66,8 @@ actions!(
         ToolDelete,
         // Help
         About,
+        // chip-only (Settings panel), no menu entry, no keybind
+        PickAgentConfig,
     ]
 );
 
@@ -102,6 +108,7 @@ pub fn menu_specs() -> Vec<MenuSpec> {
             items: vec![
                 item!("New", Some("secondary-n"), New),
                 item!("Open…", Some("secondary-o"), Open),
+                item!("Open Folder…", None, OpenFolder),
                 item!("Save", Some("secondary-s"), Save),
             ],
         },
@@ -123,6 +130,8 @@ pub fn menu_specs() -> Vec<MenuSpec> {
                 SpecItem::Sep,
                 item!("Toggle Output Panel", None, ToggleOutput),
                 item!("Toggle Inspector", None, ToggleInspector),
+                item!("Project Tree", None, ToggleTree),
+                item!("Tab Bar", None, ToggleTabs),
                 item!("Reset Stage View", None, ResetStageView),
                 SpecItem::Sep,
                 SpecItem::Sub {
@@ -152,6 +161,8 @@ pub fn menu_specs() -> Vec<MenuSpec> {
         MenuSpec {
             name: "Factory",
             items: vec![
+                item!("Convert to Factory", None, ConvertToFactory),
+                SpecItem::Sep,
                 item!("Validate", None, Validate),
                 item!("Compile", None, Compile),
                 item!("Run", Some("secondary-r"), Run),
@@ -268,7 +279,7 @@ mod tests {
                     assert!(
                         matches!(
                             leaf,
-                            SpecItem::Item { label: "Open…" | "Settings…", .. }
+                            SpecItem::Item { label: "Open…" | "Open Folder…" | "Settings…", .. }
                         ),
                         "only dialog-opening items take an ellipsis: {label}"
                     );
@@ -287,10 +298,11 @@ mod tests {
                 })
                 .unwrap_or(false)
         };
-        assert!(find("File", "New") && find("File", "Save") && find("File", "Open…"));
+        assert!(find("File", "New") && find("File", "Save") && find("File", "Open…") && find("File", "Open Folder…"));
         assert!(find("Edit", "Settings…"));
         assert!(find("View", "UI Zoom In"));
-        assert!(find("Factory", "Run"));
+        assert!(find("View", "Project Tree") && find("View", "Tab Bar"));
+        assert!(find("Factory", "Run") && find("Factory", "Convert to Factory"));
         assert!(find("Help", "About DataFactory"));
         // submenus exist
         let factory = specs.iter().find(|m| m.name == "Factory").unwrap();
@@ -359,7 +371,8 @@ mod tests {
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
         assert_eq!(names, ["File", "Edit", "View", "Factory", "Help"]);
         let file = &menus[0];
-        assert!(matches!(&file.items[2], MenuItem::Action { name, .. } if name.as_ref() == "Save"));
+        assert!(matches!(&file.items[3], MenuItem::Action { name, .. } if name.as_ref() == "Save"));
+        assert!(matches!(&file.items[2], MenuItem::Action { name, .. } if name.as_ref() == "Open Folder…"));
     }
 
     #[test]

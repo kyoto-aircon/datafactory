@@ -5,7 +5,7 @@
 use crate::actions::*;
 use crate::model::*;
 use crate::theme::{self as themes, Theme, ThemeId};
-use datafactory_format::{NodeId, NodeKind};
+use datafactory_format::{Graph, NodeId, NodeKind};
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::Cell;
@@ -35,6 +35,14 @@ pub struct FactoryView {
     applied_ui_scale: f32,
     /// Grid cell under the cursor (for the snap-target highlight).
     hover_cell: Option<(i64, i64)>,
+    /// Workspace: open document tabs, optional project root, session chrome.
+    pub ws: Workspace,
+    /// Live state of the active TEXT document (factories live in `model`).
+    pub text: TextDoc,
+    /// Which tab is checked out into `model`/`text` (usize::MAX = none yet).
+    loaded: usize,
+    /// Tab awaiting a close confirmation (dirty) — inline strip, never a modal.
+    confirm_close: Option<usize>,
 }
 
 enum Drag {
@@ -44,17 +52,26 @@ enum Drag {
 
 impl FactoryView {
     pub fn new(file: Option<String>, focus: FocusHandle) -> Self {
-        let model = match file {
-            Some(f) => EditorModel::open(std::path::Path::new(&f))
-                .unwrap_or_else(|e| {
-                    let mut m = EditorModel::new_empty();
-                    m.status = format!("could not open {f}: {e}");
-                    m
-                }),
-            None => EditorModel::new_empty(),
-        };
-        FactoryView {
-            model,
+        let mut ws = Workspace::new();
+        // session-only agent config can also come from the environment
+        // (DATAFACTORY_AGENT_CONFIG=path/to/agent.json) — never persisted.
+        if let Ok(c) = std::env::var("DATAFACTORY_AGENT_CONFIG") {
+            if !c.is_empty() {
+                ws.agent_config = Some(PathBuf::from(c));
+            }
+        }
+        let mut status_err = None;
+        if let Some(f) = file {
+            if let Err(e) = ws.open_path(std::path::Path::new(&f)) {
+                status_err = Some(format!("could not open {f}: {e}"));
+            }
+        }
+        let mut v = FactoryView {
+            model: EditorModel::new_empty(),
+            text: TextDoc::untitled(),
+            ws,
+            loaded: usize::MAX,
+            confirm_close: None,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -64,17 +81,154 @@ impl FactoryView {
             sub_open: None,
             applied_ui_scale: 1.0,
             hover_cell: None,
+        };
+        if let Some(e) = status_err {
+            v.model.status = e;
+        }
+        v.sync_active();
+        v
+    }
+
+    /// Park the loaded tab back into `ws.docs` and check out `ws.active`.
+    fn sync_active(&mut self) {
+        if self.ws.docs.is_empty() || self.loaded == self.ws.active {
+            return;
+        }
+        if self.loaded < self.ws.docs.len() {
+            match self.ws.kinds[self.loaded] {
+                DocKind::Factory => {
+                    self.ws.docs[self.loaded] = Doc::Factory(Box::new(std::mem::replace(
+                        &mut self.model,
+                        EditorModel::new_empty(),
+                    )));
+                }
+                DocKind::Text => {
+                    self.ws.docs[self.loaded] =
+                        Doc::Text(std::mem::replace(&mut self.text, TextDoc::untitled()));
+                }
+            }
+        }
+        let i = self.ws.active;
+        match std::mem::replace(&mut self.ws.docs[i], Doc::Active) {
+            Doc::Factory(m) => self.model = *m,
+            Doc::Text(t) => self.text = t,
+            Doc::Active => {}
+        }
+        self.loaded = i;
+        self.pan = (24.0, 24.0);
+        self.zoom = 1.0;
+        self.drag = None;
+        self.confirm_close = None;
+    }
+
+    fn active_is_factory(&self) -> bool {
+        !self.ws.is_empty() && self.ws.kind(self.ws.active) == DocKind::Factory
+    }
+
+    fn active_is_text(&self) -> bool {
+        !self.ws.is_empty() && self.ws.kind(self.ws.active) == DocKind::Text
+    }
+
+    fn active_dirty(&self) -> bool {
+        if self.ws.is_empty() {
+            return false;
+        }
+        match self.ws.kind(self.ws.active) {
+            DocKind::Factory => self.model.dirty,
+            DocKind::Text => self.text.dirty,
         }
     }
 
+    fn active_doc_name(&self) -> String {
+        if self.ws.is_empty() {
+            return "no document".to_string();
+        }
+        match self.ws.kind(self.ws.active) {
+            DocKind::Factory => self
+                .model
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled factory".to_string()),
+            DocKind::Text => self
+                .text
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled text".to_string()),
+        }
+    }
+
+    fn activate_tab(&mut self, i: usize) {
+        if i >= self.ws.docs.len() || i == self.ws.active {
+            return;
+        }
+        self.ws.active = i;
+        self.sync_active();
+    }
+
+    /// Close flow (Zed-copied): switching never prompts; closing a dirty tab
+    /// asks via the inline confirm strip.
+    fn request_close_tab(&mut self, i: usize) {
+        if i >= self.ws.docs.len() {
+            return;
+        }
+        self.ws.active = i;
+        self.sync_active();
+        if self.active_dirty() {
+            self.confirm_close = Some(i);
+        } else {
+            self.ws.close_tab_force(i);
+            self.after_removal(i);
+        }
+    }
+
+    fn after_removal(&mut self, i: usize) {
+        if self.loaded == i {
+            self.loaded = usize::MAX;
+        } else if self.loaded > i {
+            self.loaded -= 1;
+        }
+        self.sync_active();
+        self.confirm_close = None;
+    }
+
+    fn confirm_close_save(&mut self) {
+        if let Some(i) = self.confirm_close {
+            self.do_save();
+            self.ws.close_tab_force(i);
+            self.after_removal(i);
+        }
+    }
+
+    fn confirm_close_discard(&mut self) {
+        if let Some(i) = self.confirm_close {
+            self.ws.close_tab_force(i);
+            self.after_removal(i);
+        }
+    }
+
+    fn confirm_close_cancel(&mut self) {
+        self.confirm_close = None;
+    }
+
     pub fn open_file(&mut self, path: PathBuf) {
-        match EditorModel::open(&path) {
-            Ok(m) => {
-                self.model = m;
-                self.pan = (24.0, 24.0);
-                self.zoom = 1.0;
-                self.drag = None;
+        match self.ws.open_file(&path) {
+            Ok(()) => {
+                self.sync_active();
                 self.settings_open = false;
+            }
+            Err(e) => self.model.status = e,
+        }
+    }
+
+    pub fn open_folder(&mut self, dir: PathBuf) {
+        match self.ws.open_folder(&dir) {
+            Ok(()) => {
+                self.ws.show_tree = true;
+                self.model.status = format!("opened project {}", dir.display());
             }
             Err(e) => self.model.status = e,
         }
@@ -83,21 +237,66 @@ impl FactoryView {
     /* ---------- actions (menu / keymap / top-bar chips all land here) ---------- */
 
     fn do_new(&mut self) {
-        let p = self.model.path.clone();
-        self.model = EditorModel::new_empty();
-        self.model.path = p;
-        self.model.status = "new factory".to_string();
+        self.ws.new_factory_tab();
+        self.sync_active();
         self.settings_open = false;
     }
 
     fn do_save(&mut self) {
-        self.model.status = match self.model.save() {
-            Ok(()) => format!(
-                "saved {}",
-                self.model.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
-            ),
-            Err(e) => e,
+        if self.ws.is_empty() {
+            self.model.status = "nothing to save".to_string();
+            return;
+        }
+        self.model.status = match self.ws.kind(self.ws.active) {
+            DocKind::Factory => match self.model.save() {
+                Ok(()) => format!(
+                    "saved {}",
+                    self.model.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                ),
+                Err(e) => e,
+            },
+            DocKind::Text => match self.text.save() {
+                Ok(()) => format!(
+                    "saved {}",
+                    self.text.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                ),
+                Err(e) => e,
+            },
         };
+    }
+
+    fn needs_save_as(&self) -> bool {
+        if self.ws.is_empty() {
+            return false;
+        }
+        match self.ws.kind(self.ws.active) {
+            DocKind::Factory => self.model.path.is_none(),
+            DocKind::Text => self.text.path.is_none(),
+        }
+    }
+
+    fn do_save_as(&mut self, p: PathBuf) {
+        if self.ws.is_empty() {
+            return;
+        }
+        self.model.status = match self.ws.kind(self.ws.active) {
+            DocKind::Factory => match self.model.save_as(p.clone()) {
+                Ok(()) => format!("saved as {}", p.display()),
+                Err(e) => e,
+            },
+            DocKind::Text => match self.text.save_as(p.clone()) {
+                Ok(()) => format!("saved as {}", p.display()),
+                Err(e) => e,
+            },
+        };
+    }
+
+    fn do_toggle_tree(&mut self) {
+        self.ws.show_tree = !self.ws.show_tree;
+    }
+
+    fn do_toggle_tabs(&mut self) {
+        self.ws.show_tabs = !self.ws.show_tabs;
     }
 
     /// Open needs the App-level dialog + spawn, so the root binds `Open`
@@ -122,7 +321,103 @@ impl FactoryView {
         });
     }
 
+    fn open_folder_dialog(this: &Entity<Self>, cx: &mut App) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        let this = this.clone();
+        let _ = cx.spawn(async move |cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let _ = this.update(cx, |v, cx| {
+                        v.open_folder(p);
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    }
+
+    fn pick_agent_config_dialog(this: &Entity<Self>, cx: &mut App) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let this = this.clone();
+        let _ = cx.spawn(async move |cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let _ = this.update(cx, |v, cx| {
+                        v.ws.agent_config = Some(p.clone());
+                        v.model.status = format!("agent config: {} (session-only)", p.display());
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    }
+
+    fn save_as_dialog(this: &Entity<Self>, cx: &mut App) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let this = this.clone();
+        let _ = cx.spawn(async move |cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let _ = this.update(cx, |v, cx| {
+                        v.do_save_as(p);
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    }
+
+    /// Inputs for Convert to Factory; Err carries a status-bar message.
+    fn convert_inputs(&self) -> Result<(String, String, PathBuf), String> {
+        if !self.active_is_text() {
+            return Err("convert to factory works on a text document — open a file first".to_string());
+        }
+        let name = self.active_doc_name();
+        let source = self.text.content.clone();
+        match &self.ws.agent_config {
+            Some(c) => Ok((name, source, c.clone())),
+            None => Err("no agent config — set one in Settings (session-only)".to_string()),
+        }
+    }
+
+    fn on_convert_result(
+        &mut self,
+        result: Result<Graph, datafactory_backend::AgentError>,
+        source_name: String,
+    ) {
+        match result {
+            Ok(graph) => {
+                self.ws.push_converted(graph, &source_name);
+                self.sync_active();
+            }
+            Err(e) => {
+                self.model.status = format!("convert failed: {e}");
+                self.model.output = format!("convert failed: {e}");
+                self.model.show_output = true;
+            }
+        }
+    }
+
     fn do_validate(&mut self) {
+        if !self.active_is_factory() {
+            self.model.status = "factory action — open a factory document".to_string();
+            return;
+        }
         self.model.status = match self.model.validate_status() {
             Ok(()) => "valid".to_string(),
             Err(e) => e,
@@ -130,6 +425,10 @@ impl FactoryView {
     }
 
     fn do_compile(&mut self) {
+        if !self.active_is_factory() {
+            self.model.status = "factory action — open a factory document".to_string();
+            return;
+        }
         self.model.show_output = true;
         self.model.status = match self.model.compile() {
             Ok(()) => format!("compiled to {}", self.model.target),
@@ -138,6 +437,10 @@ impl FactoryView {
     }
 
     fn do_run(&mut self) {
+        if !self.active_is_factory() {
+            self.model.status = "factory action — open a factory document".to_string();
+            return;
+        }
         self.model.show_output = true;
         self.model.status = match self.model.run() {
             Ok(()) => "ran".to_string(),
@@ -146,12 +449,16 @@ impl FactoryView {
     }
 
     fn do_delete_selected(&mut self) {
+        if !self.active_is_factory() {
+            return;
+        }
         if let Some(id) = self.model.selected.clone() {
             self.model.delete_node(&id);
         }
     }
 
     fn do_cancel(&mut self) {
+        self.confirm_close = None;
         if self.settings_open {
             self.settings_open = false;
         } else if self.menu_open.is_some() {
@@ -165,6 +472,10 @@ impl FactoryView {
     }
 
     fn do_backspace(&mut self) {
+        if self.active_is_text() {
+            self.text.backspace();
+            return;
+        }
         if let Some(id) = self.model.selected.clone() {
             let mut w = self.model.graph.nodes[&id].word.clone();
             w.pop();
@@ -387,6 +698,11 @@ impl FactoryView {
         if let Some(ch) = &ks.key_char {
             if ch.chars().count() == 1 {
                 let c = ch.chars().next().unwrap();
+                if self.active_is_text() {
+                    self.text.type_char(c);
+                    cx.notify();
+                    return;
+                }
                 if let Some(id) = self.model.selected.clone() {
                     let mut w = self.model.graph.nodes[&id].word.clone();
                     w.push(c);
@@ -591,6 +907,7 @@ impl Render for FactoryView {
 
         /* ----- single top bar: menus (Win/Linux) | separator | chips ----- */
         let th = themes::theme(self.model.theme);
+        let active_factory = self.active_is_factory();
         let show_menubar = cfg!(not(target_os = "macos"));
         let rem = rem_px(self.model.ui_scale);
         let specs = menu_specs();
@@ -658,12 +975,16 @@ impl Render for FactoryView {
            New/Open…/Save are NOT duplicated here — they live in the File menu
            with their keystrokes shown. The bar carries what has no menu home or
            is used constantly: graph ops, tools (no keybinds), targets, panels. */
-        topbar = topbar
-            .child(Self::chip(&this, th, "validate", "Validate", false, |v, _| v.do_validate()))
-            .child(Self::chip(&this, th, "compile", "Compile", false, |v, _| v.do_compile()))
-            .child(Self::chip(&this, th, "run", "Run", false, |v, _| v.do_run()));
+        // factory-only chips hide while a text document is active
+        if active_factory {
+            topbar = topbar
+                .child(Self::chip(&this, th, "validate", "Validate", false, |v, _| v.do_validate()))
+                .child(Self::chip(&this, th, "compile", "Compile", false, |v, _| v.do_compile()))
+                .child(Self::chip(&this, th, "run", "Run", false, |v, _| v.do_run()));
+        }
 
         // tool chips
+        if active_factory {
         let current_tool = self.model.tool.clone();
         topbar = topbar
             .child(Self::chip(&this, th, "tool-select", "Select", current_tool == Tool::Select, |v, _| {
@@ -703,6 +1024,7 @@ impl Render for FactoryView {
         topbar = topbar.child(Self::chip(&this, th, "output", "Output", self.model.show_output, |v, _| {
             v.do_toggle_output();
         }));
+        } // /factory-only chips
 
         // UI scale group: UI − · <pct> (click resets) · UI +
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
@@ -923,14 +1245,82 @@ impl Render for FactoryView {
         /* ----- right panel: settings (when open) else inspector ----- */
         let right_panel: AnyElement = if self.settings_open {
             self.settings_panel(&this).into_any_element()
-        } else if self.model.show_inspector {
+        } else if active_factory && self.model.show_inspector {
             self.inspector_panel(&this).into_any_element()
         } else {
             div().into_any_element()
         };
 
+        /* ----- tab strip + close-confirm strip ----- */
+        let tab_strip: AnyElement = if self.ws.show_tabs && !self.ws.is_empty() {
+            self.tab_strip(&this).into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let confirm_strip: AnyElement = if self.confirm_close.is_some() {
+            let name = self.active_doc_name();
+            let mut bar = div()
+                .id(ElementId::Name("confirm-close".into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .bg(rgba(th.panel))
+                .border_b_1()
+                .border_color(rgba(th.border))
+                .text_xs()
+                .text_color(rgba(th.text_body))
+                .child(format!("unsaved changes in {name} —"));
+            bar = bar
+                .child(Self::chip(&this, th, "confirm-save", "Save", false, |v, _| {
+                    v.confirm_close_save();
+                }))
+                .child(Self::chip(&this, th, "confirm-discard", "Don't save", false, |v, _| {
+                    v.confirm_close_discard();
+                }))
+                .child(Self::chip(&this, th, "confirm-cancel", "Cancel", false, |v, _| {
+                    v.confirm_close_cancel();
+                }));
+            bar.into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        /* ----- main area: [tree] (stage | text pane | welcome) [right panel] ----- */
+        let tree_side: Vec<AnyElement> = if self.ws.root.is_some() && self.ws.show_tree {
+            vec![self.tree_panel(&this).into_any_element()]
+        } else {
+            Vec::new()
+        };
+
+        let main_area: AnyElement = if self.ws.is_empty() {
+            let msg = if self.ws.root.is_some() {
+                "project open — pick a file in the tree, or File → Open…".to_string()
+            } else {
+                "no document — File → Open… / Open Folder…, or launch with a file or folder path".to_string()
+            };
+            div()
+                .id(ElementId::Name("welcome".into()))
+                .relative()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgba(th.text_muted))
+                .child(msg)
+                .into_any_element()
+        } else if active_factory {
+            stage.into_any_element()
+        } else {
+            self.text_pane(&this).into_any_element()
+        };
+
         /* ----- status + output ----- */
-        let status_bar = div()
+        let mut status_bar = div()
             .flex()
             .flex_row()
             .gap_3()
@@ -942,16 +1332,28 @@ impl Render for FactoryView {
             .border_t_1()
             .border_color(rgba(th.border_soft))
             .child(format!("{}", self.model.status))
-            .child(format!(
-                "tool: {} — {}",
-                tool_name(&self.model.tool),
-                tool_hint(&self.model.tool)
-            ))
-            .child(format!("target: {}", self.model.target))
-            .child(format!("zoom: {:.0}%", self.zoom * 100.0))
-            .child(format!("ui: {:.0}%", self.model.ui_scale * 100.0))
-            .child(format!("snap: {}", if self.model.snap_to_grid { "on" } else { "off" }))
-            .child(format!("run input: {}", self.model.input));
+            .child(if self.ws.is_empty() {
+                "doc: none".to_string()
+            } else {
+                format!(
+                    "doc: {}{}",
+                    self.active_doc_name(),
+                    if self.active_dirty() { "*" } else { "" }
+                )
+            });
+        if active_factory {
+            status_bar = status_bar
+                .child(format!(
+                    "tool: {} — {}",
+                    tool_name(&self.model.tool),
+                    tool_hint(&self.model.tool)
+                ))
+                .child(format!("target: {}", self.model.target))
+                .child(format!("zoom: {:.0}%", self.zoom * 100.0))
+                .child(format!("ui: {:.0}%", self.model.ui_scale * 100.0))
+                .child(format!("snap: {}", if self.model.snap_to_grid { "on" } else { "off" }))
+                .child(format!("run input: {}", self.model.input));
+        }
 
         let output_panel = if self.model.show_output {
             div()
@@ -1017,7 +1419,69 @@ impl Render for FactoryView {
             })
         };
         let root = bind!(root, New, do_new);
-        let root = bind!(root, Save, do_save);
+        let root = {
+            let this = this.clone();
+            root.on_action::<Save>(move |_, _, cx| {
+                if this.read(cx).needs_save_as() {
+                    FactoryView::save_as_dialog(&this, cx);
+                } else {
+                    this.update(cx, |v, cx| {
+                        v.do_save();
+                        cx.notify();
+                    });
+                }
+            })
+        };
+        let root = {
+            let this = this.clone();
+            root.on_action::<OpenFolder>(move |_, _, cx| {
+                FactoryView::open_folder_dialog(&this, cx);
+            })
+        };
+        let root = {
+            let this = this.clone();
+            root.on_action::<PickAgentConfig>(move |_, _, cx| {
+                FactoryView::pick_agent_config_dialog(&this, cx);
+            })
+        };
+        let root = {
+            let this = this.clone();
+            root.on_action::<ConvertToFactory>(move |_, _, cx| {
+                match this.read(cx).convert_inputs() {
+                    Err(msg) => {
+                        this.update(cx, |v, cx| {
+                            v.model.status = msg;
+                            cx.notify();
+                        });
+                    }
+                    Ok((name, source, config_path)) => {
+                        let this2 = this.clone();
+                        let name_task = name.clone();
+                        let _ = cx.spawn(async move |cx| {
+                            let spec = include_str!("../../docs/FORMAT.md").to_string();
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let cfg_text = std::fs::read_to_string(&config_path).map_err(|e| {
+                                        datafactory_backend::AgentError::Failed(format!(
+                                            "read agent config: {e}"
+                                        ))
+                                    })?;
+                                    let config =
+                                        datafactory_backend::AgentConfig::from_json(&cfg_text)?;
+                                    let agent = datafactory_backend::AcpAgent::new(config);
+                                    datafactory_backend::convert_source(&agent, &name_task, &source, &spec)
+                                })
+                                .await;
+                            let _ = this2.update(cx, |v, cx| {
+                                v.on_convert_result(result, name);
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            })
+        };
         let root = bind!(root, DeleteSelected, do_delete_selected);
         let root = bind!(root, Cancel, do_cancel);
         let root = bind!(root, Backspace, do_backspace);
@@ -1027,6 +1491,8 @@ impl Render for FactoryView {
         let root = bind!(root, UiZoomReset, do_ui_zoom_reset);
         let root = bind!(root, ToggleOutput, do_toggle_output);
         let root = bind!(root, ToggleInspector, do_toggle_inspector);
+        let root = bind!(root, ToggleTree, do_toggle_tree);
+        let root = bind!(root, ToggleTabs, do_toggle_tabs);
         let root = bind!(root, ResetStageView, do_reset_stage_view);
         let root = bind!(root, Validate, do_validate);
         let root = bind!(root, Compile, do_compile);
@@ -1054,13 +1520,16 @@ impl Render for FactoryView {
         let mut root = root;
         root = root
             .child(topbar)
+            .child(tab_strip)
+            .child(confirm_strip)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .child(stage)
+                    .children(tree_side)
+                    .child(main_area)
                     .child(right_panel),
             )
             .child(output_panel)
@@ -1211,6 +1680,242 @@ impl FactoryView {
         r
     }
 
+    /// Closable tab strip (Zed-style; on by default, View → Tab Bar to hide).
+    /// Tab = activate; the small `x` sibling = close (dirty → inline confirm).
+    fn tab_strip(&self, this: &Entity<Self>) -> Stateful<Div> {
+        let th = themes::theme(self.model.theme);
+        let mut bar = div()
+            .id(ElementId::Name("tabstrip".into()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pt_1()
+            .bg(rgba(th.panel))
+            .border_b_1()
+            .border_color(rgba(th.border))
+            .overflow_x_scroll();
+        for i in 0..self.ws.docs.len() {
+            let active = i == self.ws.active;
+            let name = if active { self.active_doc_name() } else { self.ws.tab_name(i) };
+            let dirty = if active { self.active_dirty() } else { self.ws.dirty(i) };
+            let label = format!("{name}{}", if dirty { "*" } else { "" });
+            let this_t = this.clone();
+            let this_c = this.clone();
+            bar = bar
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("tab-{i}").into()))
+                        .w(rems(8.0))
+                        .h(rems(1.75))
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded(rad(th, 0.25))
+                        .bg(if active { rgba(th.chip_active_bg) } else { rgba(th.chip_bg) })
+                        .border_1()
+                        .border_color(if active { rgba(th.accent) } else { rgba(th.border_strong) })
+                        .text_xs()
+                        .text_color(if active { rgba(th.accent) } else { rgba(th.text_body) })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(th.hover)))
+                        .on_click(move |_, _, cx| {
+                            this_t.update(cx, |v, cx| {
+                                v.activate_tab(i);
+                                cx.notify();
+                            });
+                        })
+                        .child(div().overflow_hidden().child(label)),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("tab-close-{i}").into()))
+                        .w(rems(1.25))
+                        .h(rems(1.75))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(rad(th, 0.25))
+                        .text_xs()
+                        .text_color(rgba(th.text_faint))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgba(th.hover)).text_color(rgba(th.danger)))
+                        .on_click(move |_, _, cx| {
+                            this_c.update(cx, |v, cx| {
+                                v.request_close_tab(i);
+                                cx.notify();
+                            });
+                        })
+                        .child("x"),
+                );
+        }
+        bar
+    }
+
+    /// Project tree sidebar (Zed-style): recursive, skips hidden/.git/target/
+    /// node_modules; dirs expand/collapse; files open as tabs.
+    fn tree_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
+        let th = themes::theme(self.model.theme);
+        let rem = rem_px(self.model.ui_scale);
+        let root = self.ws.root.clone().unwrap_or_default();
+        let entries = scan_tree(&root, &self.ws.expanded);
+        let active_path: Option<PathBuf> = if self.ws.is_empty() {
+            None
+        } else {
+            match self.ws.kind(self.ws.active) {
+                DocKind::Factory => self.model.path.clone(),
+                DocKind::Text => self.text.path.clone(),
+            }
+        };
+        let mut p = div()
+            .id(ElementId::Name("tree".into()))
+            .w(rems(13.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgba(th.border_soft))
+            .bg(rgba(th.panel_alt))
+            .p_1()
+            .overflow_y_scroll();
+        let root_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        p = p.child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgba(th.text_muted))
+                .px_1()
+                .pb_1()
+                .overflow_hidden()
+                .child(root_name),
+        );
+        for e in entries {
+            let is_active = !e.is_dir && active_path.as_deref() == Some(e.path.as_path());
+            let expanded = e.is_dir && self.ws.expanded.contains(&e.path);
+            let label = if e.is_dir {
+                format!("{} {}", if expanded { "v" } else { ">" }, e.name)
+            } else {
+                e.name.clone()
+            };
+            let indent = px(e.depth as f32 * rem * 0.9);
+            let is_dir = e.is_dir;
+            let path = e.path.clone();
+            let this_e = this.clone();
+            p = p.child(
+                div()
+                    .id(ElementId::Name(format!("tree-{}", e.path.display()).into()))
+                    .w_full()
+                    .h(rems(1.5))
+                    .pl(indent)
+                    .pr_1()
+                    .flex()
+                    .items_center()
+                    .rounded(rad(th, 0.125))
+                    .bg(if is_active { rgba(th.chip_active_bg) } else { rgba(th.panel_alt) })
+                    .text_xs()
+                    .text_color(if is_active {
+                        rgba(th.accent)
+                    } else if is_dir {
+                        rgba(th.text_body)
+                    } else {
+                        rgba(th.text_dim)
+                    })
+                    .cursor_pointer()
+                    .hover(|st| st.bg(rgba(th.hover)))
+                    .on_click(move |_, _, cx| {
+                        this_e.update(cx, |v, cx| {
+                            if is_dir {
+                                if !v.ws.expanded.remove(&path) {
+                                    v.ws.expanded.insert(path.clone());
+                                }
+                            } else {
+                                v.open_file(path.clone());
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(div().overflow_hidden().child(label)),
+            );
+        }
+        p
+    }
+
+    /// Text document pane: header (name, path, Convert to Factory) + scrollable
+    /// buffer. Editing is lite: type appends, Backspace deletes last char.
+    fn text_pane(&self, _this: &Entity<Self>) -> Stateful<Div> {
+        let th = themes::theme(self.model.theme);
+        let name = self.active_doc_name();
+        let dirty = self.active_dirty();
+        let path_txt = self
+            .text
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(rgba(th.border))
+            .bg(rgba(th.panel));
+        header = header
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(th.accent))
+                    .child(format!("{name}{}", if dirty { "*" } else { "" })),
+            )
+            .child(div().text_xs().text_color(rgba(th.text_faint)).child(path_txt))
+            .child(div().flex_1());
+        header = header.child(
+            div()
+                .id(ElementId::Name("chip-convert".into()))
+                .px_2()
+                .py_1()
+                .rounded(rad(th, 0.375))
+                .bg(rgba(th.chip_bg))
+                .border_1()
+                .border_color(rgba(th.border_strong))
+                .text_xs()
+                .text_color(rgba(th.text_body))
+                .cursor_pointer()
+                .hover(|st| st.bg(rgba(th.hover)))
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(Box::new(ConvertToFactory), cx);
+                })
+                .child("Convert to Factory"),
+        );
+        div()
+            .id(ElementId::Name("textpane".into()))
+            .relative()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .id(ElementId::Name("text-content".into()))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .text_xs()
+                    .text_color(rgba(th.output_text))
+                    .bg(rgba(th.panel_deep))
+                    .child(self.text.content.clone()),
+            )
+    }
+
     /// Settings surface — an in-window panel (not a modal), per the doctrine:
     /// settings never interrupt the canvas. Shown in place of the inspector.
     fn settings_panel(&self, this: &Entity<Self>) -> Div {
@@ -1345,13 +2050,68 @@ impl FactoryView {
             )
             .into_any_element()]));
 
-        // about
-        let path_txt = self
-            .model
-            .path
+        // workspace chrome (session-only — not persisted in any sidecar)
+        p = p
+            .child(Self::section_label(th, "Workspace (session)"))
+            .child(Self::row(vec![
+                Self::chip(this, th, "set-tabs", "Tab bar", self.ws.show_tabs, |v, _| {
+                    v.do_toggle_tabs();
+                })
+                .into_any_element(),
+                Self::chip(this, th, "set-tree", "Project tree", self.ws.show_tree, |v, _| {
+                    v.do_toggle_tree();
+                })
+                .into_any_element(),
+            ]));
+
+        // agent config for Convert to Factory (session-only; never in graph/sidecar)
+        let agent_txt = self
+            .ws
+            .agent_config
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "unsaved".to_string());
+            .unwrap_or_else(|| "none".to_string());
+        p = p
+            .child(Self::section_label(
+                th,
+                "Agent config (Convert to Factory; session-only)",
+            ))
+            .child(Self::row(vec![
+                div()
+                    .id(ElementId::Name("chip-set-agent".into()))
+                    .px_2()
+                    .py_1()
+                    .rounded(rad(th, 0.375))
+                    .bg(rgba(th.chip_bg))
+                    .border_1()
+                    .border_color(rgba(th.border_strong))
+                    .text_xs()
+                    .text_color(rgba(th.text_body))
+                    .cursor_pointer()
+                    .hover(|st| st.bg(rgba(th.hover)))
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(PickAgentConfig), cx);
+                    })
+                    .child("Set…")
+                    .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(rgba(th.text_muted))
+                    .overflow_hidden()
+                    .child(agent_txt)
+                    .into_any_element(),
+            ]));
+
+        // about
+        let ws_txt = format!(
+            "{} document(s) open · project: {}",
+            self.ws.docs.len(),
+            self.ws
+                .root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_string())
+        );
         p = p
             .child(Self::section_label(th, "About"))
             .child(
@@ -1360,7 +2120,7 @@ impl FactoryView {
                     .text_color(rgba(th.text_body))
                     .child("DataFactory 0.1.0 — GPUI desktop host over the canonical graph format.".to_string()),
             )
-            .child(div().text_xs().text_color(rgba(th.text_muted)).child(format!("graph: {path_txt}")))
+            .child(div().text_xs().text_color(rgba(th.text_muted)).child(ws_txt))
             .child(
                 div()
                     .text_xs()

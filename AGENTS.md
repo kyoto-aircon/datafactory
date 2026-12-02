@@ -9,7 +9,7 @@ machines (nodes) wired by belts, stored in one canonical graph format. AI fulfil
 nodes behind a test gate; compilers turn the graph into real code. The graph is the
 source of truth; code and docs are disposable projections.
 
-## Workspace layout (Rust workspace, `cargo test --workspace` — 93 tests)
+## Workspace layout (Rust workspace, `cargo test --workspace` — 107 tests)
 
 | Crate | Layer | Role |
 |---|---|---|

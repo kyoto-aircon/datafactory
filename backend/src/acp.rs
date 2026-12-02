@@ -232,6 +232,11 @@ impl Agent for AcpAgent {
         let reply = session.prompt(&request)?;
         extract_implementation(&reply, target)
     }
+
+    fn convert(&self, request: &str) -> Result<String, AgentError> {
+        let mut session = AcpSession::start(&self.config)?;
+        session.prompt(request)
+    }
 }
 
 /// Build the fulfillment request sent to the agent. The reply contract: exactly
@@ -280,7 +285,7 @@ pub fn extract_implementation(text: &str, target: &str) -> Result<Implementation
     })
 }
 
-fn extract_json_object(text: &str) -> Option<String> {
+pub fn extract_json_object(text: &str) -> Option<String> {
     let fenced = text
         .split("```")
         .find(|b| b.trim_start().starts_with("json"))

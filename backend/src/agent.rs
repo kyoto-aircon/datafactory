@@ -19,6 +19,15 @@ pub trait Agent {
         tests: &[TestCase],
         examples: &[Example],
     ) -> Result<Implementation, AgentError>;
+
+    /// Analyze source text and reply with a complete canonical graph JSON
+    /// document (the reply contract is described by `convert::build_convert_prompt`).
+    /// Default: unsupported.
+    fn convert(&self, _request: &str) -> Result<String, AgentError> {
+        Err(AgentError::Failed(
+            "this agent cannot convert text to a factory graph".to_string(),
+        ))
+    }
 }
 
 pub struct MockAgent;
@@ -42,5 +51,20 @@ impl Agent for MockAgent {
             target: target.to_string(),
             function,
         })
+    }
+
+    fn convert(&self, _request: &str) -> Result<String, AgentError> {
+        // canned source -> sink graph, valid against the format
+        Ok(r#"{
+  "format_version": 2,
+  "nodes": {
+    "src-1": { "id": "src-1", "kind": "source", "word": "read the input rows (mock)" },
+    "snk-1": { "id": "snk-1", "kind": "sink", "word": "write the output (mock)" }
+  },
+  "belts": [
+    { "from": { "node": "src-1", "port": "out" }, "to": { "node": "snk-1", "port": "in" } }
+  ]
+}"#
+        .to_string())
     }
 }

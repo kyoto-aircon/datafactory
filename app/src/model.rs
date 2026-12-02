@@ -141,6 +141,8 @@ pub struct EditorModel {
     pub theme: ThemeId,
     pub natural_scroll: Option<bool>,
     pub snap_to_grid: bool,
+    /// Unsaved-changes marker (drives the tab `*` and the close confirm strip).
+    pub dirty: bool,
 }
 
 impl EditorModel {
@@ -162,6 +164,7 @@ impl EditorModel {
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
+            dirty: false,
         }
     }
 
@@ -203,17 +206,19 @@ impl EditorModel {
         m.snap_to_grid = snap;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
+        m.dirty = false;
         Ok(m)
     }
 
     /// Save the canonical graph to `path` and the view state to the sidecar.
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&mut self) -> Result<(), String> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| "no file path — start the app with a file argument or use Open".to_string())?;
         let text = self.graph.to_json().map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        self.dirty = false;
         let vs = ViewState {
             positions: self.positions.clone(),
             ui_scale: self.ui_scale,
@@ -227,6 +232,16 @@ impl EditorModel {
             let _ = std::fs::write(view_path(&path), v);
         }
         Ok(())
+    }
+
+    /// Save to a specific path (Save As for untitled docs), then behave as saved.
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        self.path = Some(path);
+        let r = self.save();
+        if r.is_ok() {
+            self.dirty = false;
+        }
+        r
     }
 
     pub fn unique_id(&self, kind: &NodeKind) -> NodeId {
@@ -260,6 +275,7 @@ impl EditorModel {
         self.positions
             .insert(id.clone(), if self.snap_to_grid { snap(raw) } else { raw });
         self.selected = Some(id.clone());
+        self.dirty = true;
         self.status = format!("stamped {id} — select it and type to set its word");
         id
     }
@@ -277,6 +293,7 @@ impl EditorModel {
                 },
             )
             .map_err(|_| format!("belt {from} -> {to} already exists"))?;
+        self.dirty = true;
         self.status = format!("wired {from} -> {to}");
         Ok(())
     }
@@ -293,17 +310,20 @@ impl EditorModel {
         if self.connect_from.as_deref() == Some(id.as_str()) {
             self.connect_from = None;
         }
+        self.dirty = true;
         self.status = format!("deleted {id}");
     }
 
     pub fn set_word(&mut self, id: &NodeId, word: String) {
         if let Some(n) = self.graph.nodes.get_mut(id) {
             n.word = word;
+            self.dirty = true;
         }
     }
 
     pub fn move_node(&mut self, id: &NodeId, pos: Pos) {
         self.positions.insert(id.clone(), pos);
+        self.dirty = true;
     }
 
     pub fn validate_status(&self) -> Result<(), String> {
@@ -532,6 +552,322 @@ pub fn auto_layout(graph: &Graph) -> BTreeMap<NodeId, Pos> {
     positions
 }
 
+
+/* ---------- workspace: files, folders, tabs (pure, unit-tested) ---------- */
+
+/// What a file opens as: a factory iff it parses as a canonical graph JSON,
+/// otherwise a plain text document. No extension rules — the graph is the
+/// source of truth.
+pub fn classify_text(text: &str) -> DocKind {
+    if Graph::from_json(text).is_ok() {
+        DocKind::Factory
+    } else {
+        DocKind::Text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocKind {
+    Factory,
+    Text,
+}
+
+/// A parked (non-active) open document. The active tab is `Doc::Active` — its
+/// live state is checked out into the view so the existing editor code keeps
+/// working unchanged.
+pub enum Doc {
+    Factory(Box<EditorModel>),
+    Text(TextDoc),
+    /// Placeholder for the active tab (state lives in `FactoryView`).
+    Active,
+}
+
+impl Doc {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Doc::Factory(m) => m.path.as_deref(),
+            Doc::Text(t) => t.path.as_deref(),
+            Doc::Active => None,
+        }
+    }
+}
+
+/// A plain-text document tab.
+pub struct TextDoc {
+    pub path: Option<PathBuf>,
+    pub content: String,
+    pub dirty: bool,
+}
+
+impl TextDoc {
+    pub fn untitled() -> Self {
+        TextDoc {
+            path: None,
+            content: String::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn new(path: PathBuf, content: String) -> Self {
+        TextDoc {
+            path: Some(path),
+            content,
+            dirty: false,
+        }
+    }
+
+    /// Lite editing (same model as node words): append one char.
+    pub fn type_char(&mut self, c: char) {
+        self.content.push(c);
+        self.dirty = true;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.content.pop().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let p = self
+            .path
+            .clone()
+            .ok_or_else(|| "untitled — use Save As (pick a path)".to_string())?;
+        std::fs::write(&p, &self.content).map_err(|e| format!("write {}: {e}", p.display()))?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        self.path = Some(path);
+        self.save()
+    }
+}
+
+/// Outcome of trying to close a tab. (Used by tests; the view checks the
+/// live active tab's dirty flag and calls `close_tab_force` directly.)
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTab {
+    Closed,
+    /// Tab is dirty — confirm first (inline strip, never a modal).
+    NeedsConfirm,
+}
+
+/// The app workspace: open documents (tabs), optional project folder, and
+/// session-only chrome (tree/tab visibility, expanded dirs, agent config).
+pub struct Workspace {
+    /// Project root when opened as a folder.
+    pub root: Option<PathBuf>,
+    pub docs: Vec<Doc>,
+    /// Parallel to `docs` (the active entry is `Doc::Active` but keeps its kind).
+    pub kinds: Vec<DocKind>,
+    pub active: usize,
+    pub show_tree: bool,
+    pub show_tabs: bool,
+    /// Expanded directories in the project tree (session-only).
+    pub expanded: std::collections::BTreeSet<PathBuf>,
+    /// Path to an ACP agent config JSON (session-only; never in graph/sidecar).
+    pub agent_config: Option<PathBuf>,
+}
+
+impl Workspace {
+    pub fn new() -> Self {
+        Workspace {
+            root: None,
+            docs: Vec::new(),
+            kinds: Vec::new(),
+            active: 0,
+            show_tree: true,
+            show_tabs: true,
+            expanded: std::collections::BTreeSet::new(),
+            agent_config: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    pub fn kind(&self, i: usize) -> DocKind {
+        self.kinds[i]
+    }
+
+    /// Open a file as a document tab (factory iff it parses as a graph).
+    /// If the file is already open, just point `active` at it.
+    pub fn open_file(&mut self, path: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if let Some(i) = self.docs.iter().position(|d| d.path() == Some(path)) {
+            self.active = i;
+            return Ok(());
+        }
+        let (doc, kind) = match classify_text(&text) {
+            DocKind::Factory => (
+                Doc::Factory(Box::new(EditorModel::open(path)?)),
+                DocKind::Factory,
+            ),
+            DocKind::Text => (Doc::Text(TextDoc::new(path.to_path_buf(), text)), DocKind::Text),
+        };
+        self.docs.push(doc);
+        self.kinds.push(kind);
+        self.active = self.docs.len() - 1;
+        Ok(())
+    }
+
+    /// Open a folder as a project (tree sidebar appears).
+    pub fn open_folder(&mut self, dir: &Path) -> Result<(), String> {
+        if !dir.is_dir() {
+            return Err(format!("not a directory: {}", dir.display()));
+        }
+        self.root = Some(dir.to_path_buf());
+        self.expanded.insert(dir.to_path_buf());
+        Ok(())
+    }
+
+    /// CLI-arg entry: file or folder.
+    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        if path.is_dir() {
+            self.open_folder(path)
+        } else {
+            self.open_file(path)
+        }
+    }
+
+    /// Push a new untitled factory tab and make it active.
+    pub fn new_factory_tab(&mut self) {
+        let mut m = EditorModel::new_empty();
+        m.dirty = true; // unsaved until Save As
+        self.docs.push(Doc::Factory(Box::new(m)));
+        self.kinds.push(DocKind::Factory);
+        self.active = self.docs.len() - 1;
+    }
+
+    /// Push a converted graph as an unsaved factory tab and make it active.
+    pub fn push_converted(&mut self, graph: Graph, source_name: &str) {
+        let mut m = EditorModel::new_empty();
+        m.graph = graph;
+        m.positions = auto_layout(&m.graph);
+        m.path = None;
+        m.dirty = true;
+        m.status = format!(
+            "converted from {source_name} — unsaved; Save (Ctrl+S) to write it to a file"
+        );
+        self.docs.push(Doc::Factory(Box::new(m)));
+        self.kinds.push(DocKind::Factory);
+        self.active = self.docs.len() - 1;
+    }
+
+    pub fn dirty(&self, i: usize) -> bool {
+        match &self.docs[i] {
+            Doc::Factory(m) => m.dirty,
+            Doc::Text(t) => t.dirty,
+            Doc::Active => false, // live state lives in the view; the view checks it
+        }
+    }
+
+    /// Tab label: file name, or "untitled".
+    pub fn tab_name(&self, i: usize) -> String {
+        match &self.docs[i] {
+            Doc::Factory(m) => m
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled factory".to_string()),
+            Doc::Text(t) => t
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled text".to_string()),
+            Doc::Active => "…".to_string(),
+        }
+    }
+
+    /// Close tab `i` if it is clean; report `NeedsConfirm` when dirty.
+    /// Adjusts `active` after removal.
+    #[cfg(test)]
+    pub fn close_tab(&mut self, i: usize) -> CloseTab {
+        if self.dirty(i) {
+            return CloseTab::NeedsConfirm;
+        }
+        self.close_tab_force(i);
+        CloseTab::Closed
+    }
+
+    /// Close without asking (after a confirm-strip "Don't save").
+    pub fn close_tab_force(&mut self, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        self.docs.remove(i);
+        self.kinds.remove(i);
+        if self.docs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.docs.len() {
+            self.active = self.docs.len() - 1;
+        } else if self.active > i {
+            self.active -= 1;
+        }
+    }
+}
+
+/// One row of the project tree sidebar.
+pub struct TreeEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+}
+
+/// Names never shown in the tree.
+fn tree_skip(name: &str) -> bool {
+    name.starts_with('.') || name == "target" || name == "node_modules"
+}
+
+/// Recursive listing of `root` following `expanded` (the root itself is always
+/// expanded). Dirs first, then files, each alphabetically (case-insensitive).
+pub fn scan_tree(root: &Path, expanded: &std::collections::BTreeSet<PathBuf>) -> Vec<TreeEntry> {
+    let mut out = Vec::new();
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        expanded: &std::collections::BTreeSet<PathBuf>,
+        out: &mut Vec<TreeEntry>,
+    ) {
+        let mut entries: Vec<(String, PathBuf, bool)> = match std::fs::read_dir(dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let is_dir = p.is_dir();
+                    (name, p, is_dir)
+                })
+                .filter(|(name, _, _)| !tree_skip(name))
+                .collect(),
+            Err(_) => return,
+        };
+        entries.sort_by(|a, b| {
+            b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        for (name, path, is_dir) in entries {
+            out.push(TreeEntry {
+                path: path.clone(),
+                name,
+                depth,
+                is_dir,
+            });
+            if is_dir && expanded.contains(&path) {
+                walk(&path, depth + 1, expanded, out);
+            }
+        }
+    }
+    walk(root, 0, expanded, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,4 +1094,182 @@ mod tests {
         let pos = auto_layout(&g);
         assert!(pos["s"].x < pos["t"].x && pos["t"].x < pos["k"].x);
     }
+    fn test_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "df-ws-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn classify_text_factory_vs_text() {
+        let graph_json = r#"{"format_version":2,"nodes":{},"belts":[]}"#;
+        assert_eq!(classify_text(graph_json), DocKind::Factory);
+        assert_eq!(classify_text("fn main() { println!(\"hi\"); }"), DocKind::Text);
+        assert_eq!(classify_text(""), DocKind::Text);
+        assert_eq!(classify_text("{\"not\": \"a graph\"}"), DocKind::Text);
+    }
+
+    #[test]
+    fn workspace_open_file_classifies_and_reuses_tabs() {
+        let d = test_dir("open");
+        let fjson = d.join("a.json");
+        let frs = d.join("b.rs");
+        std::fs::write(&fjson, r#"{"format_version":2,"nodes":{},"belts":[]}"#).unwrap();
+        std::fs::write(&frs, "fn main() {}").unwrap();
+        let mut ws = Workspace::new();
+        ws.open_file(&fjson).unwrap();
+        ws.open_file(&frs).unwrap();
+        assert_eq!(ws.docs.len(), 2);
+        assert_eq!(ws.kind(0), DocKind::Factory);
+        assert_eq!(ws.kind(1), DocKind::Text);
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.tab_name(1), "b.rs");
+        // reopening the same file activates the existing tab instead of duplicating
+        ws.open_file(&fjson).unwrap();
+        assert_eq!(ws.docs.len(), 2);
+        assert_eq!(ws.active, 0);
+    }
+
+    #[test]
+    fn workspace_open_path_dispatches_file_vs_folder() {
+        let d = test_dir("path");
+        let f = d.join("x.txt");
+        std::fs::write(&f, "hello").unwrap();
+        let mut ws = Workspace::new();
+        ws.open_path(&d).unwrap();
+        assert_eq!(ws.root.as_deref(), Some(d.as_path()));
+        assert!(ws.docs.is_empty());
+        ws.open_path(&f).unwrap();
+        assert_eq!(ws.docs.len(), 1);
+        assert!(ws.open_path(&d.join("missing")).is_err());
+    }
+
+    #[test]
+    fn workspace_close_tab_dirty_rules() {
+        let d = test_dir("close");
+        let f = d.join("t.txt");
+        std::fs::write(&f, "abc").unwrap();
+        let mut ws = Workspace::new();
+        ws.open_file(&f).unwrap();
+        // parked text doc starts clean; closing works
+        assert_eq!(ws.close_tab(0), CloseTab::Closed);
+        assert!(ws.is_empty());
+        // dirty parked doc needs confirm
+        ws.open_file(&f).unwrap();
+        if let Doc::Text(t) = &mut ws.docs[0] {
+            t.type_char('x');
+        }
+        assert!(ws.dirty(0));
+        assert_eq!(ws.close_tab(0), CloseTab::NeedsConfirm);
+        assert_eq!(ws.docs.len(), 1, "dirty tab is not closed without confirm");
+        ws.close_tab_force(0);
+        assert!(ws.is_empty());
+    }
+
+    #[test]
+    fn text_doc_edit_and_save_round_trip() {
+        let d = test_dir("edit");
+        let f = d.join("edit.rs");
+        std::fs::write(&f, "fn main() {}").unwrap();
+        let mut t = TextDoc::new(f.clone(), std::fs::read_to_string(&f).unwrap());
+        assert!(!t.dirty);
+        t.type_char('!');
+        t.backspace();
+        t.type_char(' ');
+        assert!(t.dirty);
+        assert_eq!(t.content, "fn main() {} ");
+        t.save().unwrap();
+        assert!(!t.dirty);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn main() {} ");
+        // untitled needs Save As
+        let mut u = TextDoc::untitled();
+        u.type_char('a');
+        assert!(u.save().is_err());
+        let target = d.join("out.txt");
+        u.save_as(target.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a");
+        assert_eq!(u.path.as_deref(), Some(target.as_path()));
+    }
+
+    #[test]
+    fn scan_tree_skips_and_sorts_and_follows_expansion() {
+        let d = test_dir("tree");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::create_dir_all(d.join("target")).unwrap();
+        std::fs::create_dir_all(d.join("node_modules")).unwrap();
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+        std::fs::write(d.join("b.rs"), "").unwrap();
+        std::fs::write(d.join("a.rs"), "").unwrap();
+        std::fs::write(d.join("src").join("main.rs"), "").unwrap();
+        std::fs::write(d.join("docs").join("x.md"), "").unwrap();
+        std::fs::write(d.join(".hidden"), "").unwrap();
+        let mut expanded = std::collections::BTreeSet::new();
+        expanded.insert(d.clone());
+        let tree = scan_tree(&d, &expanded);
+        let names: Vec<&str> = tree.iter().map(|e| e.name.as_str()).collect();
+        // dirs first (alpha), then files (alpha); hidden/build dirs skipped
+        assert_eq!(names, ["docs", "src", "a.rs", "b.rs"]);
+        assert!(tree.iter().all(|e| e.depth == 0));
+        // expand src -> its child appears at depth 1
+        expanded.insert(d.join("src"));
+        let tree = scan_tree(&d, &expanded);
+        let main = tree.iter().find(|e| e.name == "main.rs").unwrap();
+        assert_eq!(main.depth, 1);
+        assert!(!main.is_dir);
+        // collapsed docs shows no x.md
+        assert!(!tree.iter().any(|e| e.name == "x.md"));
+    }
+
+    #[test]
+    fn factory_dirty_flag_set_on_mutations_and_cleared_on_save() {
+        let d = test_dir("dirty");
+        let f = d.join("f.json");
+        let mut m = EditorModel::new_empty();
+        m.path = Some(f.clone());
+        assert!(!m.dirty);
+        let a = m.stamp(NodeKind::Source, 10.0, 10.0);
+        assert!(m.dirty, "stamp marks dirty");
+        m.save().unwrap();
+        assert!(!m.dirty, "save clears dirty");
+        let b = m.stamp(NodeKind::Sink, 200.0, 10.0);
+        m.connect(&a, &b).unwrap();
+        assert!(m.dirty);
+        m.set_word(&a, "read rows".into());
+        m.move_node(&a, Pos { x: 1.0, y: 2.0 });
+        m.delete_node(&b);
+        assert!(m.dirty);
+        // save_as sets the path and clears dirty
+        let mut u = EditorModel::new_empty();
+        u.stamp(NodeKind::Source, 0.0, 0.0);
+        assert!(u.dirty && u.path.is_none());
+        u.save_as(f.clone()).unwrap();
+        assert!(!u.dirty);
+        assert!(f.exists());
+    }
+
+    #[test]
+    fn push_converted_adds_unsaved_factory_tab() {
+        let mut ws = Workspace::new();
+        let mut g = Graph::new();
+        g.add_node(Node { id: "s".into(), kind: NodeKind::Source, word: "read".into(), contract: None }).unwrap();
+        ws.push_converted(g, "main.rs");
+        assert_eq!(ws.docs.len(), 1);
+        assert_eq!(ws.kind(0), DocKind::Factory);
+        assert_eq!(ws.active, 0);
+        match &ws.docs[0] {
+            Doc::Factory(m) => {
+                assert!(m.dirty);
+                assert!(m.path.is_none());
+                assert_eq!(m.positions.len(), 1, "auto layout ran");
+                assert!(m.status.contains("main.rs"));
+            }
+            _ => panic!("expected factory doc"),
+        }
+    }
+
 }

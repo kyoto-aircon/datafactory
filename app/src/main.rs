@@ -1,7 +1,9 @@
 //! DataFactory desktop app — first GUI host over the canonical graph format.
 //! See docs/UI.md (design doctrine) and docs/PLAN.md (roadmap, Phase 1).
 //!
-//! Usage: `datafactory [factory.json]`
+//! Usage: `datafactory [file-or-folder]` — a file opens as a factory iff it
+//! parses as a canonical graph JSON, otherwise as a text document; a folder
+//! opens as a project (tree sidebar).
 
 mod actions;
 mod model;

@@ -8,6 +8,7 @@ description = "First GUI host: GPUI desktop app over the canonical graph format.
 datafactory-format = { path = "../format" }
 datafactory-compilers = { path = "../compilers" }
 datafactory-cli = { path = "../cli" }
+datafactory-backend = { path = "../backend" }
 gpui = "=0.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -11,15 +11,17 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
   (Windows/Linux/macOS; system deps only on Linux CI). No webview, no
   gpui-component in v1 (it pins gpui 0.3.x via git — deferred until it lands on
   crates.io). Status: Phase 1 GUI scaffolding.
-- One window, one screen: the factory editor. No routing, no modals in v1.
+- One window, one workspace: open documents (factory graphs and plain text
+  files) as closable tabs, optionally inside a project folder with a tree
+  sidebar. No routing, no modals in v1.
 
 ## UI architecture
 
 | File | Role |
 |---|---|
-| `app/src/main.rs` | Entry: `Application::new().run(...)`, registers menus + keymap, one window, optional file arg |
+| `app/src/main.rs` | Entry: `Application::new().run(...)`, registers menus + keymap, one window, optional file-or-folder CLI arg |
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
-| `app/src/model.rs` | `EditorModel` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command` |
+| `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
 | `app/src/ui.rs` | `FactoryView` (gpui `Render`): single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 
@@ -47,10 +49,17 @@ Adding a screen later: new `Entity` + `Render` impl in `app/src/`, opened via
   Unverified AI nodes render BLOCKED and block compile; the inspector says so.
 - Validation: `datafactory_format::validate(&graph)` on demand (Validate button,
   status bar).
-- Files: factory path from CLI arg or Open (gpui `prompt_for_paths`). Save =
-  `graph.to_json()` to the file + positions to sidecar `<file>.view.json`.
-  The sidecar is interface-local and disposable — positions NEVER enter the
-  canonical graph (format invariant 1).
+- Files: CLI arg or File → Open… accepts any **file** (a factory iff it parses
+  as a canonical graph JSON, otherwise a text document); File → Open Folder…
+  (gpui `prompt_for_paths`, directories) opens a **project**. Save = factory:
+  `graph.to_json()` to the file + view state to sidecar `<file>.view.json`;
+  text doc: write the buffer back. Untitled docs (New, converted) get Save As
+  via the same native path dialog. The sidecar is interface-local and
+  disposable — positions/prefs NEVER enter the canonical graph (invariant 1).
+- Convert to Factory (text docs): runs the ACP agent (config path set in
+  Settings, session-only — agent identity never enters graph or sidecar) and
+  opens the resulting graph as an **unsaved** factory tab; nothing is written
+  to the source file. Backend: `datafactory_backend::convert_source`.
 
 ## Menus & settings
 
@@ -82,10 +91,11 @@ What we ship:
   have no keybinds), target chips, Output, the UI-scale stepper, and Settings.
   On macOS the native menu bar plays the menu role and the top bar is chips-only.
   The bar wraps (flex-wrap) at high UI scale instead of clipping.
-- **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/Save),
-  Edit (Delete Selected Node, Cancel, Settings…), View (UI Zoom In/Out/Reset,
-  Toggle Output Panel, Toggle Inspector, Reset Stage View, Theme ▸, Natural
-  Scrolling ▸), Factory (Validate/Compile/Run, Compile Target ▸, Tool ▸),
+- **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
+  Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
+  (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
+  Project Tree, Tab Bar, Theme ▸, Natural Scrolling ▸, Snap to Grid ▸),
+  Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
   Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
   without measuring; dropdowns are painted last (gpui 0.2.2 has no z-index — paint
   order is tree order).
@@ -95,9 +105,11 @@ What we ship:
 - **Settings:** an in-window panel that replaces the inspector (not a modal),
   opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
   About. Holds: theme, UI scale stepper, natural scrolling, compile target,
-  panel toggles, stage reset, snap-to-grid, About block. Persisted per factory in
+  panel toggles, stage reset, snap-to-grid, tab bar / project tree toggles,
+  agent-config path (session-only), About block. Persisted per factory in
   the sidecar (`theme`, `ui_scale`, `natural_scroll`, `snap_to_grid`, `show_output`,
-  `show_inspector`); whether the panel is open is transient.
+  `show_inspector`); whether the panel is open, the tab bar/tree toggles, and
+  the agent-config path are session state.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
@@ -200,8 +212,10 @@ Interactions (mirror the prototype):
 - Zoom: wheel, anchored at cursor, clamp 30%–250% (direction follows the natural
   scrolling setting).
 - Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
-- Typing: with a node selected, keystrokes edit its `word`; with nothing
-  selected, they edit the run input. Backspace edits, Del deletes the node.
+- Typing: in a factory doc, with a node selected, keystrokes edit its `word`;
+  with nothing selected, they edit the run input. In a text doc, keystrokes
+  append to the buffer and Backspace deletes the last char (no cursor model in
+  v1 — same lite editing as node words). Del deletes the selected node.
 - UI scale (chrome only): top bar `UI −` / `<pct>` (click resets) / `UI +`, or
   Ctrl+= / Ctrl+- / Ctrl+0. Steps of ×1.25, clamped 50%–250%. Applied as the
   gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
@@ -220,15 +234,58 @@ Rules:
   submenu arrows are ASCII ">"; "…" appears only on dialog-opening menu items).
 - Every interactive element: hover state + pointer cursor.
 - Machine word truncated to 15 chars + `…` on the tile; full word in inspector.
-- Status bar always shows: status message · tool + contextual mouse hint · target ·
-  zoom · ui scale · snap on/off · run input.
+- Status bar always shows: status message · active document (name + `*` when
+  unsaved) · tool + contextual mouse hint (factory docs) · target · zoom ·
+  ui scale · snap on/off · run input.
 - One top bar (in-app menus on Windows/Linux, native menu bar on macOS). Left to
   right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
   (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
   (JS/PY/RS) → Output → UI scale (UI −, pct, UI +) → Settings. New/Open…/Save are
   NOT duplicated as chips — they live in the File menu with their keystrokes shown
   right-aligned. The bar wraps instead of clipping at high UI scale.
-  Dropdown items show their keystroke right-aligned.
+  Dropdown items show their keystroke right-aligned. Factory-only chips
+  (Validate…Delete, targets, Output) hide while a text document is active.
+
+## Workspace (files, folders, tabs)
+
+Model (all pure, in `model.rs`): `Workspace { root, docs, kinds, active,
+show_tree, show_tabs, expanded, agent_config }`; `Doc::Factory(EditorModel) |
+Doc::Text(TextDoc) | Doc::Active` — the active tab's live state is checked out
+into the view (`FactoryView.model` / `.text`) so all existing editor code keeps
+working; parked tabs hold their full state in `docs`. `scan_tree` builds the
+sidebar.
+
+- **What opens as what:** a file is a **factory iff it parses as a canonical
+  graph JSON** (`Graph::from_json`), otherwise a **text document** — no
+  extension rules; the graph is the source of truth. CLI arg, File → Open…
+  (any file), and tree clicks all go through `Workspace::open_file`. File →
+  Open Folder… (or a directory CLI arg) opens a **project**: `root` is set and
+  the tree sidebar appears.
+- **Project tree** (left sidebar, Zed-style): recursive listing of the folder,
+  skipping hidden entries, `.git`, `target`, `node_modules`. Dirs sort first,
+  then files, alphabetically; click a dir to expand/collapse (state in
+  `expanded`, session-only), click a file to open it as a tab. Toggle: View →
+  Project Tree or Settings; only shown when a project is open.
+- **Tab bar** (below the top bar, ON by default; View → Tab Bar / Settings to
+  hide): one closable tab per open document, name = file name (or "untitled"),
+  unsaved marker `*`, click to activate, `x` to close.
+- **Unsaved changes (copied from Zed):** switching tabs NEVER prompts — a dirty
+  document stays open with its `*`. Closing a dirty tab asks via a **non-modal
+  inline strip** under the tab bar ("unsaved changes in <name> — Save / Don't
+  save / Cancel"): Zed shows a dialog, we adapt to the no-modals doctrine with
+  an in-flow strip. Quitting with dirty tabs is a documented v1 limit (no
+  prompt on window close).
+- **Text documents** are editable-lite: type appends, Backspace deletes the last
+  char; Save (secondary-s) writes the file back; untitled text gets Save As.
+  The text pane header carries a **Convert to Factory** chip (also Factory →
+  Convert to Factory): runs the configured ACP agent over the file and opens
+  the resulting graph as an unsaved factory tab — nothing is written to the
+  source file. Agent config path is set in Settings or via the
+  `DATAFACTORY_AGENT_CONFIG` env var, is session-only, and never enters the
+  graph or the sidecar (invariant: no agent identity in the format).
+- Dirty tracking: factories set `dirty` on any mutation (stamp/connect/delete/
+  move/word edit), cleared on open/save; text docs set `dirty` on edit, cleared
+  on save.
 
 ## Anti-LLM-UI doctrine (do not regress these)
 
@@ -298,3 +355,9 @@ Rules:
   vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
   (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
   in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
+- 2026-12-03 — workspace (see "Workspace"): the app opens any file (factory iff it parses as a
+  canonical graph, else a text document) or a folder as a project (Zed-style tree sidebar +
+  closable tab bar, tab bar on by default, both toggleable in View/Settings). Dirty-change rules
+  copied from Zed: switching tabs never prompts; closing a dirty tab asks via a non-modal inline
+  strip. Text docs are editable-lite; "Convert to Factory" runs the ACP agent (config path from
+  Settings, session-only) and opens the graph as an unsaved tab without writing anything.
