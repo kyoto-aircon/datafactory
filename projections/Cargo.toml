@@ -1,6 +1,6 @@
 [package]
 name = "datafactory-projections"
-version = "0.1.0"
+version = "0.1.0-alpha"
 edition = "2021"
 description = "Deterministic projections of the canonical graph: documentation and diagrams. Both compile from one source, so they cannot drift."
 
