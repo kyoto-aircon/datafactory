@@ -9,7 +9,7 @@ machines (nodes) wired by belts, stored in one canonical graph format. AI fulfil
 nodes behind a test gate; compilers turn the graph into real code. The graph is the
 source of truth; code and docs are disposable projections.
 
-## Workspace layout (Rust workspace, `cargo test --workspace` — 75 tests)
+## Workspace layout (Rust workspace, `cargo test --workspace` — 76 tests)
 
 | Crate | Layer | Role |
 |---|---|---|
@@ -19,11 +19,11 @@ source of truth; code and docs are disposable projections.
 | `cli/` | Interface | `df` binary: `new/add/connect/validate/compile/gate/run/doc/diagram`; `gate` takes `--agent-config <path.json>` to use a real ACP agent |
 | `mcp/` | Interface | `df-mcp`: MCP server over stdio exposing the `df` CLI as one `factory` tool |
 | `projections/` | Format | Graph → Markdown docs + Mermaid diagrams |
-| `app/` | Interface | `datafactory` GPUI desktop app (first GUI host; design doctrine in `docs/UI.md`); positions live in a `<file>.view.json` sidecar, never in the graph |
+| `app/` | Interface | `datafactory` GPUI desktop app (first GUI host; design doctrine in `docs/UI.md`); positions + UI scale live in a `<file>.view.json` sidecar, never in the graph |
 
 ## Commands
 
-- `cargo test --workspace` — all tests (75)
+- `cargo test --workspace` — all tests (76)
 - `cargo build` — binaries at `target/debug/df`, `target/debug/df-mcp`, and `target/debug/datafactory` (GUI, needs a display)
 - Smoke: `df new /tmp/f.json && df add /tmp/f.json src source "read rows" && df add /tmp/f.json sink sink "write csv" && df connect /tmp/f.json src sink && df validate /tmp/f.json`
 - Agent config (never stored in the graph): `{"command": "opencode", "args": ["acp"]}` → `df gate f.json ai-1 rust --agent-config agent.json`

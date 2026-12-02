@@ -90,6 +90,13 @@ Interactions (mirror the prototype):
 - Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
 - Typing: with a node selected, keystrokes edit its `word`; with nothing
   selected, they edit the run input. Backspace edits, Del deletes the node.
+- UI scale (chrome only): toolbar `UI −` / `<pct>` (click resets) / `UI +`, or
+  Ctrl+= / Ctrl+- / Ctrl+0. Steps of ×1.25, clamped 50%–250%. Applied as the
+  gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
+  `text_*`, radius) is rem-based, so the whole chrome scales like zooming a
+  web page. The stage is NOT affected: machine tiles, belts, grid stay in
+  world px and keep their own wheel zoom. `ui_scale` persists per factory in
+  the view sidecar (old sidecars default to 1.0). Toolbar wraps at high scale.
 - Ctrl/Cmd+S saves. Errors go to the status bar, never a modal.
 
 Rules:
@@ -97,9 +104,10 @@ Rules:
 - No emoji icons in the native app — text labels only (kind names are words).
 - Every interactive element: hover state + pointer cursor.
 - Machine word truncated to 15 chars + `…` on the tile; full word in inspector.
-- Status bar always shows: status message · tool · target · zoom · run input.
+- Status bar always shows: status message · tool · target · zoom · ui scale · run input.
 - Toolbar order: file ops (New/Open/Save) → graph ops (Validate/Compile/Run) →
-  tools (Select, 5 machine kinds, Connect, Delete) → targets (JS/PY/RS) → Output.
+  tools (Select, 5 machine kinds, Connect, Delete) → targets (JS/PY/RS) → Output →
+  UI scale (UI −, pct, UI +). Toolbar wraps instead of clipping.
 
 ## Anti-LLM-UI doctrine (do not regress these)
 
@@ -127,3 +135,8 @@ Rules:
   two canvases.
 - 2026-12-02 — single window; Open via native path dialog; cross-platform CI
   (`.github/workflows/ci.yml`) builds + tests on Windows/macOS/Ubuntu.
+- 2026-12-03 — UI scaling via `Window::set_rem_size` (gpui's sanctioned knob: "adjusting
+  this value allows the UI to scale, just like zooming a web page"). Chrome sizes that
+  should scale (inspector width, output panel height) are `rems(...)`; machine tiles stay
+  `px(...)` because they are stage content. `ui_scale` lives in the view sidecar; toolbar
+  got `flex_wrap` so high scales wrap instead of clipping.

@@ -17,6 +17,14 @@ pub const MACHINE_H: f32 = 52.0;
 pub const PORT_R: f32 = 10.0;
 pub const BELT_W: f32 = 6.0;
 
+/// UI scale (chrome only — the stage keeps its own wheel zoom). Applied as the
+/// gpui window rem size; all gpui shorthands (`px_*`, `p_*`, `gap_*`, `text_*`)
+/// are rem-based, so this scales the whole UI like zooming a web page.
+pub const REM_BASE: f32 = 16.0;
+pub const MIN_UI_SCALE: f32 = 0.5;
+pub const MAX_UI_SCALE: f32 = 2.5;
+pub const UI_SCALE_STEP: f32 = 1.25;
+
 /// World-space position of a machine's top-left corner (pre-zoom, pre-pan).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pos {
@@ -32,11 +40,26 @@ pub enum Tool {
     Delete,
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 /// Sidecar view state. Never written into the canonical graph file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewState {
     #[serde(default)]
     pub positions: BTreeMap<NodeId, Pos>,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        ViewState {
+            positions: BTreeMap::new(),
+            ui_scale: default_ui_scale(),
+        }
+    }
 }
 
 pub fn view_path(path: &Path) -> PathBuf {
@@ -97,6 +120,7 @@ pub struct EditorModel {
     pub target: String,
     pub input: String,
     pub output: String,
+    pub ui_scale: f32,
 }
 
 impl EditorModel {
@@ -112,20 +136,24 @@ impl EditorModel {
             target: "javascript".to_string(),
             input: "[]".to_string(),
             output: String::new(),
+            ui_scale: default_ui_scale(),
         }
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let graph = Graph::from_json(&text).map_err(|e| e.to_string())?;
-        let positions = std::fs::read_to_string(view_path(path))
+        let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
-            .and_then(|t| serde_json::from_str::<ViewState>(&t).ok())
-            .map(|v| v.positions)
-            .unwrap_or_else(|| auto_layout(&graph));
+            .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
+        let (positions, ui_scale) = match sidecar {
+            Some(v) => (v.positions, v.ui_scale),
+            None => (auto_layout(&graph), default_ui_scale()),
+        };
         let mut m = Self::new_empty();
         m.graph = graph;
         m.positions = positions;
+        m.ui_scale = ui_scale;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         Ok(m)
@@ -141,6 +169,7 @@ impl EditorModel {
         std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
         let vs = ViewState {
             positions: self.positions.clone(),
+            ui_scale: self.ui_scale,
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -257,6 +286,21 @@ impl EditorModel {
 }
 
 /* ---------- pure geometry (unit-tested) ---------- */
+
+pub fn clamp_ui_scale(s: f32) -> f32 {
+    s.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+}
+
+/// One UI-scale step up (x1.25) or down (/1.25), clamped to [MIN, MAX].
+pub fn step_ui_scale(s: f32, up: bool) -> f32 {
+    let next = if up { s * UI_SCALE_STEP } else { s / UI_SCALE_STEP };
+    clamp_ui_scale(next)
+}
+
+/// The gpui window rem size for a given UI scale.
+pub fn rem_px(ui_scale: f32) -> f32 {
+    REM_BASE * clamp_ui_scale(ui_scale)
+}
 
 pub fn snap(p: Pos) -> Pos {
     Pos {
@@ -460,17 +504,35 @@ mod tests {
         let mut m = EditorModel::new_empty();
         m.path = Some(f.clone());
         let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        m.ui_scale = 1.5;
         m.save().unwrap();
-        // canonical file holds no positions
+        // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
         assert!(!raw.contains("positions"));
+        assert!(!raw.contains("ui_scale"));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
         let m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
+        assert!((m2.ui_scale - 1.5).abs() < 1e-6);
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ui_scale_steps_clamp_and_defaults() {
+        assert!((step_ui_scale(1.0, true) - 1.25).abs() < 1e-6);
+        assert!((step_ui_scale(1.25, false) - 1.0).abs() < 1e-6);
+        assert_eq!(step_ui_scale(MAX_UI_SCALE, true), MAX_UI_SCALE);
+        assert_eq!(step_ui_scale(MIN_UI_SCALE, false), MIN_UI_SCALE);
+        assert_eq!(clamp_ui_scale(99.0), MAX_UI_SCALE);
+        assert!((rem_px(1.0) - REM_BASE).abs() < 1e-6);
+        assert!((rem_px(2.0) - 32.0).abs() < 1e-6);
+        // sidecars written before ui_scale existed deserialize to 1.0
+        let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
+        assert_eq!(old.ui_scale, 1.0);
+        assert_eq!(ViewState::default().ui_scale, 1.0);
     }
 
     #[test]

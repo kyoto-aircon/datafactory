@@ -17,6 +17,7 @@ pub struct FactoryView {
     zoom: f32,
     drag: Option<Drag>,
     show_output: bool,
+    applied_ui_scale: f32,
 }
 
 enum Drag {
@@ -42,6 +43,7 @@ impl FactoryView {
             zoom: 1.0,
             drag: None,
             show_output: false,
+            applied_ui_scale: 1.0,
         }
     }
 
@@ -176,6 +178,16 @@ impl FactoryView {
             cx.notify();
             return;
         }
+        if modded {
+            match key {
+                "=" | "+" => self.model.ui_scale = step_ui_scale(self.model.ui_scale, true),
+                "-" => self.model.ui_scale = step_ui_scale(self.model.ui_scale, false),
+                "0" => self.model.ui_scale = 1.0,
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         match key {
             "escape" => {
                 self.model.connect_from = None;
@@ -197,9 +209,6 @@ impl FactoryView {
                 }
             }
             _ => {
-                if modded {
-                    return;
-                }
                 if let Some(ch) = &ks.key_char {
                     if ch.chars().count() == 1 {
                         let c = ch.chars().next().unwrap();
@@ -337,15 +346,24 @@ fn grid_lines(size: Size<Pixels>, pan: (f32, f32), zoom: f32) -> Vec<((f32, f32)
 }
 
 impl Render for FactoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().clone();
         let stage_origin = Rc::new(Cell::new(point(px(0.0), px(0.0))));
+
+        // UI scale = window rem size. gpui's shorthands are all rem-based, so
+        // this scales the chrome (toolbar/inspector/status); the stage keeps its
+        // own wheel zoom and machine tiles stay in world px.
+        if (self.applied_ui_scale - self.model.ui_scale).abs() > 1e-6 {
+            window.set_rem_size(px(rem_px(self.model.ui_scale)));
+            self.applied_ui_scale = self.model.ui_scale;
+        }
 
         /* ----- toolbar ----- */
         let mut toolbar = div()
             .id(ElementId::Name("toolbar".into()))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .px_2()
@@ -463,6 +481,19 @@ impl Render for FactoryView {
         toolbar = toolbar.child(Self::chip(&this, "output", "Output", self.show_output, |v, _| {
             v.show_output = !v.show_output;
         }));
+
+        // UI scale group: UI − · <pct> (click resets) · UI +
+        let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
+        toolbar = toolbar
+            .child(Self::chip(&this, "ui-out", "UI −", false, |v, _| {
+                v.model.ui_scale = step_ui_scale(v.model.ui_scale, false);
+            }))
+            .child(Self::chip(&this, "ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
+                v.model.ui_scale = 1.0;
+            }))
+            .child(Self::chip(&this, "ui-in", "UI +", false, |v, _| {
+                v.model.ui_scale = step_ui_scale(v.model.ui_scale, true);
+            }));
 
         /* ----- stage ----- */
         let this_grid = this.clone();
@@ -614,11 +645,12 @@ impl Render for FactoryView {
             .child(format!("tool: {}", tool_name(&self.model.tool)))
             .child(format!("target: {}", self.model.target))
             .child(format!("zoom: {:.0}%", self.zoom * 100.0))
+            .child(format!("ui: {:.0}%", self.model.ui_scale * 100.0))
             .child(format!("run input: {}", self.model.input));
 
         let output_panel = if self.show_output {
             div()
-                .h(px(180.0))
+                .h(rems(11.25))
                 .w_full()
                 .overflow_hidden()
                 .border_t_1()
@@ -633,7 +665,7 @@ impl Render for FactoryView {
             div().into_any_element()
         };
 
-        let hint = "stamp: pick a machine tool, click the grid · wire: Connect tool, click out-port then in-port · pan: drag empty space · zoom: wheel · Del: delete selection · typing edits the selected node's word (or the run input when nothing is selected) · Ctrl+S saves";
+        let hint = "stamp: pick a machine tool, click the grid · wire: Connect tool, click out-port then in-port · pan: drag empty space · zoom: wheel · Del: delete selection · typing edits the selected node's word (or the run input when nothing is selected) · Ctrl+S saves · Ctrl +/−/0: UI scale";
 
         div()
             .id(ElementId::Name("root".into()))
@@ -682,7 +714,7 @@ fn tool_name(t: &Tool) -> String {
 impl FactoryView {
     fn inspector_panel(&self, this: &Entity<Self>) -> Div {
         let mut panel = div()
-            .w(px(300.0))
+            .w(rems(18.75))
             .h_full()
             .flex()
             .flex_col()
