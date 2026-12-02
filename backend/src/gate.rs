@@ -29,17 +29,23 @@ pub fn run_gate(contract: &NodeContract, target: &str) -> Result<GateReport, Gat
         .iter()
         .find(|i| i.target == target)
         .ok_or_else(|| GateError::MissingImplementation(target.to_string()))?;
-    let (runner, script) = match target {
-        "javascript" => ("node", js_gate_script(&implementation.function)),
-        "python" => ("python3", py_gate_script(&implementation.function)),
-        other => return Err(GateError::UnsupportedTarget(other.to_string())),
-    };
     let cases: Vec<(Value, Value)> = contract
         .tests
         .iter()
         .map(|t| (t.input.clone(), t.expected.clone()))
         .collect();
-    let failures = run_cases(runner, &script, &cases)?;
+    let failures = match target {
+        "javascript" => {
+            let script = js_gate_script(&implementation.function);
+            run_cases("node", &["-e", &script], &cases)?
+        }
+        "python" => {
+            let script = py_gate_script(&implementation.function);
+            run_cases("python3", &["-c", &script], &cases)?
+        }
+        "rust" => run_cases_rust(&implementation.function, &cases)?,
+        other => return Err(GateError::UnsupportedTarget(other.to_string())),
+    };
     Ok(GateReport {
         target: target.to_string(),
         passed: failures.is_empty(),
@@ -59,11 +65,9 @@ pub fn freeze_node(contract: &mut NodeContract) {
     });
 }
 
-fn run_cases(runner: &str, script: &str, cases: &[(Value, Value)]) -> Result<Vec<String>, GateError> {
-    let flag = if runner == "python3" { "-c" } else { "-e" };
+fn run_cases(runner: &str, args: &[&str], cases: &[(Value, Value)]) -> Result<Vec<String>, GateError> {
     let mut child = Command::new(runner)
-        .arg(flag)
-        .arg(script)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -95,6 +99,70 @@ fn run_cases(runner: &str, script: &str, cases: &[(Value, Value)]) -> Result<Vec
 struct GateCaseResult {
     passed: bool,
     failure: String,
+}
+
+/// The gate harness for the rust target: the implementation is compiled with
+/// plain `rustc` (the embedded json module needs no external crates), then run
+/// against the cases on stdin. The gate still runs in the app, never in the agent.
+fn run_cases_rust(function: &str, cases: &[(Value, Value)]) -> Result<Vec<String>, GateError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "df-gate-rust-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| GateError::RunnerFailed(e.to_string()))?;
+    let src = dir.join("gate.rs");
+    std::fs::write(&src, rs_gate_harness(function))
+        .map_err(|e| GateError::RunnerFailed(e.to_string()))?;
+    let bin = dir.join(if cfg!(windows) { "gate.exe" } else { "gate" });
+    let compiled = Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .map_err(|_| GateError::MissingRunner("rustc".to_string()))?;
+    if !compiled.status.success() {
+        let stderr = String::from_utf8_lossy(&compiled.stderr).trim().to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        return Err(GateError::RunnerFailed(stderr));
+    }
+    let result = run_cases(&bin.to_string_lossy(), &[], cases);
+    std::fs::remove_dir_all(&dir).ok();
+    result
+}
+
+fn rs_gate_harness(function: &str) -> String {
+    let harness = r#"#[allow(dead_code)]
+__JSON_MODULE__
+use json::Value;
+
+fn main() {
+    let f: fn(Value) -> Value = __FUNCTION__;
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).unwrap();
+    let cases = json::parse(buf.trim()).unwrap();
+    let mut results: Vec<String> = Vec::new();
+    for pair in cases.as_array() {
+        let inp = pair[0].clone();
+        let expected = pair[1].clone();
+        let got = f(inp.clone());
+        let passed = got.to_string() == expected.to_string();
+        let failure = if passed { String::new() } else { format!("input {}: expected {}, got {}", inp, expected, got) };
+        let mut entry = String::from("{\"passed\":");
+        entry.push_str(if passed { "true" } else { "false" });
+        entry.push_str(",\"failure\":");
+        entry.push_str(&Value::String(failure).to_string());
+        entry.push('}');
+        results.push(entry);
+    }
+    println!("[{}]", results.join(","));
+}
+"#;
+    harness
+        .replace("__JSON_MODULE__", datafactory_compilers::RUST_JSON_MODULE)
+        .replace("__FUNCTION__", function)
 }
 
 fn js_gate_script(function: &str) -> String {

@@ -103,9 +103,19 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
             let path = arg(args, 1)?;
             let node = arg(args, 2)?;
             let target = arg(args, 3)?;
+            let agent_config = optional_flag(args, "--agent-config")?;
             let mut g = load(Path::new(&path))?;
-            let report =
-                fulfill_and_gate(&MockAgent, &mut g, &node, &target).map_err(|e| CliError::Backend(e.to_string()))?;
+            let report = match &agent_config {
+                Some(cfg) => {
+                    let config = datafactory_backend::AgentConfig::load(Path::new(cfg))
+                        .map_err(|e| CliError::Backend(e.to_string()))?;
+                    let agent = datafactory_backend::AcpAgent::new(config);
+                    fulfill_and_gate(&agent, &mut g, &node, &target)
+                        .map_err(|e| CliError::Backend(e.to_string()))?
+                }
+                None => fulfill_and_gate(&MockAgent, &mut g, &node, &target)
+                    .map_err(|e| CliError::Backend(e.to_string()))?,
+            };
             save(Path::new(&path), &g)?;
             if report.passed {
                 Ok(format!("node '{node}' passed the gate and is frozen"))
@@ -139,37 +149,93 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
 }
 
 fn run_code(target: &str, code: &str, input: &str) -> Result<String, String> {
-    let dir = std::env::temp_dir().join(format!("df-run-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "df-run-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let (file, runner, flag) = match target {
-        "javascript" => ("factory.js", "node", "-e"),
-        "python" => ("factory.py", "python3", "-c"),
+    let result = match target {
+        "javascript" => {
+            let path = dir.join("factory.js");
+            std::fs::write(&path, code).map_err(|e| e.to_string())?;
+            let script = format!(
+                "const m = require({:?}); console.log(JSON.stringify(m.run({input})));",
+                path
+            );
+            exec("node", &["-e", &script], "")
+        }
+        "python" => {
+            let path = dir.join("factory.py");
+            std::fs::write(&path, code).map_err(|e| e.to_string())?;
+            let script = format!(
+                "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('f', {:?}); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(json.dumps(m.run(json.loads({input:?}))))",
+                path
+            );
+            exec("python3", &["-c", &script], "")
+        }
+        "rust" => {
+            let src = dir.join("factory.rs");
+            let bin = dir.join(if cfg!(windows) { "factory.exe" } else { "factory" });
+            std::fs::write(&src, code).map_err(|e| e.to_string())?;
+            let compiled = std::process::Command::new("rustc")
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .map_err(|e| format!("rustc is not available: {e}"))?;
+            if !compiled.status.success() {
+                let stderr = String::from_utf8_lossy(&compiled.stderr).trim().to_string();
+                std::fs::remove_dir_all(&dir).ok();
+                return Err(stderr);
+            }
+            exec(&bin.to_string_lossy(), &[], input)
+        }
         other => return Err(format!("no runner for target '{other}'")),
     };
-    let path = dir.join(file);
-    std::fs::write(&path, code).map_err(|e| e.to_string())?;
-    let script = match target {
-        "javascript" => format!(
-            "const m = require({:?}); console.log(JSON.stringify(m.run({input})));",
-            path
-        ),
-        "python" => format!(
-            "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('f', {:?}); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(json.dumps(m.run(json.loads({input:?}))))",
-            path
-        ),
-        _ => unreachable!(),
-    };
-    let output = std::process::Command::new(runner)
-        .arg(flag)
-        .arg(script)
-        .output()
-        .map_err(|e| e.to_string())?;
     std::fs::remove_dir_all(&dir).ok();
+    result
+}
+
+fn exec(runner: &str, args: &[&str], stdin_data: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(runner)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin_data.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
+}
+
+fn optional_flag(args: &[String], flag: &str) -> Result<Option<String>, CliError> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args
+                .get(i + 1)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| CliError::Usage(usage()));
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 fn arg(args: &[String], i: usize) -> Result<String, CliError> {
@@ -185,8 +251,8 @@ fn usage() -> String {
      \x20 add <file> <id> <source|filter|transform|ai|sink> <word...>\n\
      \x20 connect <file> <from-id> <to-id>\n\
      \x20 validate <file>\n\
-     \x20 compile <file> <javascript|python>\n\
-     \x20 gate <file> <node-id> <target>\n\
+     \x20 compile <file> <javascript|python|rust>\n\
+     \x20 gate <file> <node-id> <target> [--agent-config <path.json>]\n\
      \x20 run <file> <target> <input-json>\n\
      \x20 doc <file>\n\
      \x20 diagram <file>"

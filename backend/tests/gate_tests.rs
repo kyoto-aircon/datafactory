@@ -76,6 +76,62 @@ fn gate_passes_for_correct_python_implementation() {
 }
 
 #[test]
+fn gate_passes_for_correct_rust_implementation() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return; // no rust toolchain on this host
+    }
+    let c = contract(
+        "rust",
+        "|x: Value| Value::String(x.as_string().to_uppercase())",
+        vec![TestCase {
+            input: json!("abc"),
+            expected: json!("ABC"),
+        }],
+    );
+    let report = run_gate(&c, "rust").unwrap();
+    assert!(report.passed, "failures: {:?}", report.failures);
+    assert!(report.failures.is_empty());
+}
+
+#[test]
+fn gate_fails_for_wrong_rust_implementation_with_visible_failure() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return;
+    }
+    let c = contract(
+        "rust",
+        "|x: Value| x",
+        vec![TestCase {
+            input: json!("abc"),
+            expected: json!("ABC"),
+        }],
+    );
+    let report = run_gate(&c, "rust").unwrap();
+    assert!(!report.passed);
+    assert_eq!(report.failures.len(), 1);
+    assert!(report.failures[0].contains("expected"));
+}
+
+#[test]
+fn gate_fails_when_rust_implementation_does_not_compile() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return;
+    }
+    let c = contract(
+        "rust",
+        "|x: Value| this is not rust",
+        vec![TestCase {
+            input: json!(1),
+            expected: json!(1),
+        }],
+    );
+    assert!(matches!(
+        run_gate(&c, "rust"),
+        Err(GateError::RunnerFailed(_))
+    ));
+}
+
+#[test]
 fn gate_rejects_unsupported_target() {
     let c = contract(
         "cobol",

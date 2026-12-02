@@ -1,14 +1,17 @@
 mod js;
+mod json_runtime;
 mod plan;
 mod py;
+mod rs;
 mod topo;
 
+pub use json_runtime::RUST_JSON_MODULE;
 pub use topo::topo_order;
 
 use datafactory_format::Graph;
 use thiserror::Error;
 
-pub const SUPPORTED_TARGETS: &[&str] = &["javascript", "python"];
+pub const SUPPORTED_TARGETS: &[&str] = &["javascript", "python", "rust"];
 
 #[derive(Debug, Error, PartialEq)]
 pub enum CompileError {
@@ -25,6 +28,7 @@ pub fn compile(graph: &Graph, target: &str) -> Result<String, CompileError> {
     match target {
         "javascript" => js::compile(graph),
         "python" => py::compile(graph),
+        "rust" => rs::compile(graph),
         other => Err(CompileError::UnsupportedTarget(other.to_string())),
     }
 }

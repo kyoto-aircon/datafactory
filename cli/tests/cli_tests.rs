@@ -67,6 +67,40 @@ fn compile_and_doc_commands() {
 }
 
 #[test]
+fn run_rust_target_compiles_and_executes() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return;
+    }
+    let f = tmpfile("rust-run.json");
+    let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(c(&["new", &f]).is_ok());
+    assert!(c(&["add", &f, "src", "source", "read rows"]).is_ok());
+    assert!(c(&["add", &f, "ai", "ai", "shout the value"]).is_ok());
+    assert!(c(&["add", &f, "sink", "sink", "write csv"]).is_ok());
+    assert!(c(&["connect", &f, "src", "ai"]).is_ok());
+    assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
+    let out = c(&["gate", &f, "ai", "rust"]).unwrap();
+    assert!(out.contains("frozen"), "gate output: {out}");
+    assert_eq!(c(&["validate", &f]).unwrap(), "valid");
+    let out = c(&["run", &f, "rust", "\"hey\""]).unwrap();
+    assert_eq!(out, "\"hey!\"");
+}
+
+#[test]
+fn gate_with_missing_agent_config_errors_cleanly() {
+    let f = build_sample_factory();
+    let out = run_command(&[
+        "gate".to_string(),
+        f,
+        "ai".to_string(),
+        "javascript".to_string(),
+        "--agent-config".to_string(),
+        "/nonexistent/agent.json".to_string(),
+    ]);
+    assert!(matches!(out, Err(datafactory_cli::CliError::Backend(_))));
+}
+
+#[test]
 fn unknown_command_shows_usage() {
     let out = run_command(&["frobnicate".to_string()]);
     assert!(matches!(out, Err(datafactory_cli::CliError::Usage(_))));
