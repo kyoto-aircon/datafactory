@@ -95,9 +95,9 @@ What we ship:
 - **Settings:** an in-window panel that replaces the inspector (not a modal),
   opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
   About. Holds: theme, UI scale stepper, natural scrolling, compile target,
-  panel toggles, stage reset, About block. Persisted per factory in the sidecar
-  (`theme`, `ui_scale`, `natural_scroll`, `show_output`, `show_inspector`);
-  whether the panel is open is transient.
+  panel toggles, stage reset, snap-to-grid, About block. Persisted per factory in
+  the sidecar (`theme`, `ui_scale`, `natural_scroll`, `snap_to_grid`, `show_output`,
+  `show_inspector`); whether the panel is open is transient.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
@@ -161,7 +161,16 @@ theme re-skins the same token list in `app/src/theme.rs`.
 | type | system-ui; machine kind label 9px bold, machine word 8px, UI 11–13px, status/hint 11px |
 
 Geometry (world units, `model.rs` constants): grid cell 120×88, machine 76×52,
-port dot r=10 on left/right edge centers, snap-to-grid on drop.
+port dot r=10 on left/right edge centers. The grid is drawn at cell **corners**
+(lines in base, pixel dots in pixel theme — both at the same intersections, so
+what you see is exactly what snap uses). Line spacing is adaptive: when a cell
+would be narrower than ~44px on screen, lines step to 2×/4×/… cells so the grid
+never turns to mush at low zoom (`grid_step`). In the pixel theme a faint
+hairline grid is drawn under the dots, so the grid structure stays visible.
+**Snapping is optional and OFF by default** (`snap_to_grid` in the sidecar):
+with it off, machines drop exactly where released (stamping centers on the
+cursor); with it on, positions snap to cell corners — live while dragging, not
+just on release — and the hovered target cell is outlined in accent color.
 
 Component inventory (all in `app/src/ui.rs`):
 
@@ -171,16 +180,20 @@ Component inventory (all in `app/src/ui.rs`):
 | machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge; pixel theme adds a hard offset shadow div behind it | one per node |
 | port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
 | belt | painted filled bezier polygon (base) / stepped right-angle polygon (pixel) in belts canvas | one per graph belt |
-| grid | painted lines (base) / painted pixel-dot field with dithered diagonal beams (pixel) in grid canvas | stage background |
+| grid | painted lines at cell corners with adaptive step (both themes); pixel theme adds the pixel-dot/beam field at the same corners plus a faint hairline grid underneath | stage background |
+| cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
 
 ## Conventions
 
 Interactions (mirror the prototype):
 
-- Stamp: pick a machine tool in the top bar, click empty grid.
+- Stamp: pick a machine tool in the top bar, click empty grid (centers on the
+  cursor; snaps to the cell only if snap is on).
 - Wire: Connect tool → click out-port (or machine) → click in-port.
-- Select: click machine. Move: drag machine (snaps on release). Pan: drag empty
-  space. Zoom: wheel, anchored at cursor, clamp 30%–250%.
+- Select: click machine. Move: drag machine (snaps live while dragging when snap
+  is on, free placement when off — the default). Pan: drag empty space.
+- Zoom: wheel, anchored at cursor, clamp 30%–250% (direction follows the natural
+  scrolling setting).
 - Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
 - Typing: with a node selected, keystrokes edit its `word`; with nothing
   selected, they edit the run input. Backspace edits, Del deletes the node.
@@ -203,7 +216,7 @@ Rules:
 - Every interactive element: hover state + pointer cursor.
 - Machine word truncated to 15 chars + `…` on the tile; full word in inspector.
 - Status bar always shows: status message · tool + contextual mouse hint · target ·
-  zoom · ui scale · run input.
+  zoom · ui scale · snap on/off · run input.
 - One top bar (in-app menus on Windows/Linux, native menu bar on macOS). Left to
   right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
   (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
@@ -254,6 +267,11 @@ Rules:
   in-window panel replacing the inspector (never a modal). No plain-letter keybindings (they
   would eat word typing) — enforced by test. Dropdowns paint last because gpui 0.2.2 has no
   z-index.
+- 2026-12-03 — grid feel: snapping is now optional and OFF by default (sidecar
+  `snap_to_grid`); when on it snaps live during drag and outlines the hovered cell.
+  Pixel dots moved from cell centers to cell corners so dots, lines, and snap all
+  share one grid math; lines use an adaptive step (>= ~44px on screen) so the grid
+  stays readable at low zoom; pixel theme draws a faint hairline grid under the dots.
 - 2026-12-03 — single top bar: the in-app menu row and the chip toolbar were merged
   into one bar (menus left, separator, then chips). File ops (New/Open…/Save) are no
   longer duplicated as chips — they live in the File menu with keystroke labels. The bar

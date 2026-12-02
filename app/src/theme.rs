@@ -180,7 +180,7 @@ pub static PIXEL: Theme = Theme {
     chip_bg: 0x131218ff,
     chip_active_bg: 0xfc6d2626,
     hover: 0x1e1b28ff,
-    grid: 0x0c0b10ff, // unused in pixel mode (dots instead)
+    grid: 0xf7f7f50d, // faint hairline grid under the pixel dots
     belt: 0xfca326ff,
     port_out: 0x94c25eff,     // data-viz green-700
     port_in: 0x7992f5ff,      // data-viz blue-600

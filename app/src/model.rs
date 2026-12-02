@@ -68,6 +68,10 @@ pub struct ViewState {
     /// on/off. Sidecars written before this field existed get `None` (system).
     #[serde(default)]
     pub natural_scroll: Option<bool>,
+    /// Snap machine placement to the grid. Off by default (free placement);
+    /// sidecars written before this field existed get `false`.
+    #[serde(default)]
+    pub snap_to_grid: bool,
 }
 
 impl Default for ViewState {
@@ -79,6 +83,7 @@ impl Default for ViewState {
             show_inspector: true,
             theme: default_theme(),
             natural_scroll: None,
+            snap_to_grid: false,
         }
     }
 }
@@ -135,6 +140,7 @@ pub struct EditorModel {
     pub show_inspector: bool,
     pub theme: ThemeId,
     pub natural_scroll: Option<bool>,
+    pub snap_to_grid: bool,
 }
 
 impl EditorModel {
@@ -155,6 +161,7 @@ impl EditorModel {
             show_inspector: true,
             theme: default_theme(),
             natural_scroll: None,
+            snap_to_grid: false,
         }
     }
 
@@ -164,7 +171,7 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale, show_output, show_inspector, theme, natural_scroll) =
+        let (positions, ui_scale, show_output, show_inspector, theme, natural_scroll, snap) =
             match sidecar {
                 Some(v) => (
                     v.positions,
@@ -173,6 +180,7 @@ impl EditorModel {
                     v.show_inspector,
                     v.theme,
                     v.natural_scroll,
+                    v.snap_to_grid,
                 ),
                 None => (
                     auto_layout(&graph),
@@ -181,6 +189,7 @@ impl EditorModel {
                     true,
                     default_theme(),
                     None,
+                    false,
                 ),
             };
         let mut m = Self::new_empty();
@@ -191,6 +200,7 @@ impl EditorModel {
         m.show_inspector = show_inspector;
         m.theme = theme;
         m.natural_scroll = natural_scroll;
+        m.snap_to_grid = snap;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         Ok(m)
@@ -211,6 +221,7 @@ impl EditorModel {
             show_inspector: self.show_inspector,
             theme: self.theme,
             natural_scroll: self.natural_scroll,
+            snap_to_grid: self.snap_to_grid,
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -241,13 +252,13 @@ impl EditorModel {
                 contract: None,
             })
             .expect("unique id");
-        self.positions.insert(
-            id.clone(),
-            snap(Pos {
-                x: wx - MACHINE_W / 2.0,
-                y: wy - MACHINE_H / 2.0,
-            }),
-        );
+        // snap only when the setting is on; otherwise free placement centered on cursor
+        let raw = Pos {
+            x: wx - MACHINE_W / 2.0,
+            y: wy - MACHINE_H / 2.0,
+        };
+        self.positions
+            .insert(id.clone(), if self.snap_to_grid { snap(raw) } else { raw });
         self.selected = Some(id.clone());
         self.status = format!("stamped {id} — select it and type to set its word");
         id
@@ -394,6 +405,21 @@ pub fn snap(p: Pos) -> Pos {
         x: (p.x / CELL_W).round() * CELL_W,
         y: (p.y / CELL_H).round() * CELL_H,
     }
+}
+
+/// The grid cell index containing a world point (cells are anchored at 0,0).
+pub fn cell_of(wx: f32, wy: f32) -> (i64, i64) {
+    ((wx / CELL_W).floor() as i64, (wy / CELL_H).floor() as i64)
+}
+
+/// Adaptive grid-line step in cells: powers of two that keep on-screen line
+/// spacing >= ~44px, so the grid never turns to mush when zoomed out.
+pub fn grid_step(cell_world: f32, zoom: f32) -> i64 {
+    let mut step = 1i64;
+    while cell_world * zoom * (step as f32) < 44.0 {
+        step *= 2;
+    }
+    step
 }
 
 pub fn out_port(p: Pos) -> (f32, f32) {
@@ -596,6 +622,7 @@ mod tests {
         m.show_inspector = false;
         m.theme = ThemeId::Base;
         m.natural_scroll = Some(true);
+        m.snap_to_grid = true;
         m.save().unwrap();
         // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
@@ -604,6 +631,7 @@ mod tests {
         assert!(!raw.contains("show_output"));
         assert!(!raw.contains("\"theme\""));
         assert!(!raw.contains("natural_scroll"));
+        assert!(!raw.contains("snap_to_grid"));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
@@ -613,6 +641,7 @@ mod tests {
         assert!(!m2.show_output && !m2.show_inspector);
         assert_eq!(m2.theme, ThemeId::Base);
         assert_eq!(m2.natural_scroll, Some(true));
+        assert!(m2.snap_to_grid);
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -632,11 +661,52 @@ mod tests {
         assert!(old.show_output && old.show_inspector);
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
         assert_eq!(old.natural_scroll, None, "old sidecars default to system");
+        assert!(!old.snap_to_grid, "old sidecars default to free placement");
         assert_eq!(ViewState::default().ui_scale, 1.0);
         assert_eq!(ViewState::default().theme, ThemeId::Pixel);
         assert_eq!(ViewState::default().natural_scroll, None);
+        assert!(!ViewState::default().snap_to_grid);
         assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
         assert_eq!(EditorModel::new_empty().natural_scroll, None);
+        assert!(!EditorModel::new_empty().snap_to_grid);
+    }
+
+    #[test]
+    fn grid_step_keeps_lines_readable_at_any_zoom() {
+        assert_eq!(grid_step(CELL_W, 1.0), 1);
+        assert_eq!(grid_step(CELL_W, 0.3), 2, "36px cells step up to 72px");
+        assert_eq!(grid_step(CELL_H, 0.3), 2, "26px cells step up to 53px");
+        assert_eq!(grid_step(CELL_W, 0.1), 4, "12px cells step to 48px");
+        assert_eq!(grid_step(CELL_W, 2.5), 1, "never subdivide when zoomed in");
+        // spacing invariant
+        for z in [0.3, 0.5, 1.0, 1.7, 2.5] {
+            let s = grid_step(CELL_W, z);
+            assert!(CELL_W * z * s as f32 >= 44.0 || s == 1);
+            assert_eq!(s & (s - 1), 0, "step must be a power of two");
+        }
+    }
+
+    #[test]
+    fn stamp_respects_the_snap_setting() {
+        let mut m = EditorModel::new_empty();
+        // default: free placement, centered on cursor, no snap
+        let a = m.stamp(NodeKind::Source, 130.0, 90.0);
+        let p = m.positions[&a];
+        assert!((p.x - (130.0 - MACHINE_W / 2.0)).abs() < 1e-4);
+        assert!((p.y - (90.0 - MACHINE_H / 2.0)).abs() < 1e-4);
+        // snap on: rounds to the cell corner
+        m.snap_to_grid = true;
+        let b = m.stamp(NodeKind::Sink, 130.0, 90.0);
+        assert_eq!(m.positions[&b], snap(Pos { x: 130.0 - MACHINE_W / 2.0, y: 90.0 - MACHINE_H / 2.0 }));
+        assert_eq!(m.positions[&b], Pos { x: 120.0, y: 88.0 });
+    }
+
+    #[test]
+    fn cell_of_anchors_at_origin() {
+        assert_eq!(cell_of(0.0, 0.0), (0, 0));
+        assert_eq!(cell_of(119.9, 87.9), (0, 0));
+        assert_eq!(cell_of(120.0, 88.0), (1, 1));
+        assert_eq!(cell_of(-1.0, -1.0), (-1, -1));
     }
 
     #[test]

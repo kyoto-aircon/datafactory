@@ -33,6 +33,8 @@ pub struct FactoryView {
     menu_open: Option<usize>,
     sub_open: Option<usize>,
     applied_ui_scale: f32,
+    /// Grid cell under the cursor (for the snap-target highlight).
+    hover_cell: Option<(i64, i64)>,
 }
 
 enum Drag {
@@ -61,6 +63,7 @@ impl FactoryView {
             menu_open: None,
             sub_open: None,
             applied_ui_scale: 1.0,
+            hover_cell: None,
         }
     }
 
@@ -231,6 +234,11 @@ impl FactoryView {
         };
     }
 
+    fn do_set_snap(&mut self, on: bool) {
+        self.model.snap_to_grid = on;
+        self.model.status = format!("snap to grid: {}", if on { "on" } else { "off" });
+    }
+
     /* ---------- event handlers (called via this.update) ---------- */
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
@@ -288,6 +296,15 @@ impl FactoryView {
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
         let local = (ev.position.x - origin.x, ev.position.y - origin.y);
         let (lx, ly): (f32, f32) = (local.0.into(), local.1.into());
+        let (wx, wy) = screen_to_world(lx, ly, self.pan, self.zoom);
+        // track the hovered grid cell for the snap-target highlight
+        let cell = cell_of(wx, wy);
+        if self.hover_cell != Some(cell) {
+            self.hover_cell = Some(cell);
+            if self.drag.is_none() {
+                cx.notify();
+            }
+        }
         match self.drag.take() {
             Some(Drag::Pan { last }) => {
                 self.pan = (
@@ -297,9 +314,12 @@ impl FactoryView {
                 self.drag = Some(Drag::Pan { last: ev.position });
             }
             Some(Drag::Move { id, grab_dx, grab_dy }) => {
-                let (wx, wy) = screen_to_world(lx, ly, self.pan, self.zoom);
-                self.model
-                    .move_node(&id, Pos { x: wx - grab_dx, y: wy - grab_dy });
+                // snap live while dragging when the setting is on
+                let mut p = Pos { x: wx - grab_dx, y: wy - grab_dy };
+                if self.model.snap_to_grid {
+                    p = snap(p);
+                }
+                self.model.move_node(&id, p);
                 self.drag = Some(Drag::Move { id, grab_dx, grab_dy });
             }
             None => return,
@@ -309,9 +329,13 @@ impl FactoryView {
 
     fn on_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some(Drag::Move { id, .. }) = self.drag.take() {
-            if let Some(p) = self.model.positions.get(&id).copied() {
-                let s = snap(p);
-                self.model.move_node(&id, s);
+            // snap on release only when the setting is on (live snap already
+            // applied during the drag); otherwise free placement
+            if self.model.snap_to_grid {
+                if let Some(p) = self.model.positions.get(&id).copied() {
+                    let s = snap(p);
+                    self.model.move_node(&id, s);
+                }
             }
         }
         self.drag = None;
@@ -487,28 +511,36 @@ impl FactoryView {
     }
 }
 
+/// Grid lines at cell corners, with an adaptive step so on-screen spacing stays
+/// readable at any zoom (`grid_step`). Shared by both themes (the pixel theme
+/// draws them faint under the dots).
 fn grid_lines(size: Size<Pixels>, pan: (f32, f32), zoom: f32) -> Vec<((f32, f32), (f32, f32))> {
     let mut lines = Vec::new();
     let w: f32 = size.width.into();
     let h: f32 = size.height.into();
-    let x0 = -(pan.0 / (CELL_W * zoom)).floor() as i32;
-    let x1 = ((w - pan.0) / (CELL_W * zoom)).ceil() as i32;
+    let sx = grid_step(CELL_W, zoom) as f32;
+    let sy = grid_step(CELL_H, zoom) as f32;
+    let cw = CELL_W * zoom * sx;
+    let ch = CELL_H * zoom * sy;
+    let x0 = (-(pan.0 / cw)).floor() as i32;
+    let x1 = ((w - pan.0) / cw).ceil() as i32;
     for k in x0..=x1 {
-        let x = k as f32 * CELL_W * zoom + pan.0;
+        let x = k as f32 * cw + pan.0;
         lines.push(((x, 0.0), (x, h)));
     }
-    let y0 = -(pan.1 / (CELL_H * zoom)).floor() as i32;
-    let y1 = ((h - pan.1) / (CELL_H * zoom)).ceil() as i32;
+    let y0 = (-(pan.1 / ch)).floor() as i32;
+    let y1 = ((h - pan.1) / ch).ceil() as i32;
     for k in y0..=y1 {
-        let y = k as f32 * CELL_H * zoom + pan.1;
+        let y = k as f32 * ch + pan.1;
         lines.push(((0.0, y), (w, y)));
     }
     lines
 }
 
-/// Pixel-theme stage backdrop: one small square per grid cell, colored by the
-/// deterministic beam field (`themes::pixel_cell_color`) — faint dots plus
-/// dithered diagonal color beams. Returns screen-space (cx, cy, side, rgba).
+/// Pixel-theme stage backdrop: one small square per grid **corner** (the same
+/// intersections the lines and snap use), colored by the deterministic beam
+/// field (`themes::pixel_cell_color`) — faint dots plus dithered diagonal beams.
+/// Returns screen-space (cx, cy, side, rgba).
 fn grid_marks(
     size: Size<Pixels>,
     pan: (f32, f32),
@@ -525,7 +557,7 @@ fn grid_marks(
     let side = (4.0 * zoom).clamp(2.0, 10.0);
     for k in x0..=x1 {
         for l in y0..=y1 {
-            let (wx, wy) = ((k as f32 + 0.5) * CELL_W, (l as f32 + 0.5) * CELL_H);
+            let (wx, wy) = (k as f32 * CELL_W, l as f32 * CELL_H);
             let (sx, sy) = world_to_screen(wx, wy, pan, zoom);
             marks.push((sx, sy, side, themes::pixel_cell_color(th, k, l)));
         }
@@ -683,19 +715,27 @@ impl Render for FactoryView {
                 origin_grid.set(bounds.origin);
                 let v = this_grid.read(cx);
                 let th = themes::theme(v.model.theme);
-                let lines = if th.pixel {
-                    Vec::new()
-                } else {
-                    grid_lines(bounds.size, v.pan, v.zoom)
-                };
+                // lines in both themes (faint under the dots in pixel theme)
+                let lines = grid_lines(bounds.size, v.pan, v.zoom);
                 let marks = if th.pixel {
                     grid_marks(bounds.size, v.pan, v.zoom, th)
                 } else {
                     Vec::new()
                 };
-                (bounds.origin, lines, th.grid, marks)
+                // snap-target highlight: hovered cell, only when snapping is on
+                let hl = if v.model.snap_to_grid { v.hover_cell } else { None };
+                (
+                    bounds.origin,
+                    lines,
+                    th.grid,
+                    marks,
+                    hl,
+                    th.accent,
+                    v.pan,
+                    v.zoom,
+                )
             },
-            |_bounds, (origin, lines, grid_color, marks), window, _cx| {
+            |_bounds, (origin, lines, grid_color, marks, hl, hl_color, pan, zoom), window, _cx| {
                 for (a, b) in lines {
                     let mut p = Path::new(point(origin.x + px(a.0), origin.y + px(a.1)));
                     p.line_to(point(origin.x + px(b.0), origin.y + px(b.1)));
@@ -711,6 +751,20 @@ impl Render for FactoryView {
                         rgba(color),
                         px(0.0),
                         rgba(0),
+                        BorderStyle::Solid,
+                    ));
+                }
+                if let Some((cx, cy)) = hl {
+                    let (sx, sy) = world_to_screen(cx as f32 * CELL_W, cy as f32 * CELL_H, pan, zoom);
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(origin.x + px(sx), origin.y + px(sy)),
+                            size: size(px(CELL_W * zoom), px(CELL_H * zoom)),
+                        },
+                        px(0.0),
+                        rgba(0),
+                        px(1.5),
+                        rgba(hl_color),
                         BorderStyle::Solid,
                     ));
                 }
@@ -885,6 +939,7 @@ impl Render for FactoryView {
             .child(format!("target: {}", self.model.target))
             .child(format!("zoom: {:.0}%", self.zoom * 100.0))
             .child(format!("ui: {:.0}%", self.model.ui_scale * 100.0))
+            .child(format!("snap: {}", if self.model.snap_to_grid { "on" } else { "off" }))
             .child(format!("run input: {}", self.model.input));
 
         let output_panel = if self.model.show_output {
@@ -981,6 +1036,8 @@ impl Render for FactoryView {
         let root = bind!(root, NaturalScrollSystem, do_set_natural_scroll, None);
         let root = bind!(root, NaturalScrollOn, do_set_natural_scroll, Some(true));
         let root = bind!(root, NaturalScrollOff, do_set_natural_scroll, Some(false));
+        let root = bind!(root, SnapToGridOn, do_set_snap, true);
+        let root = bind!(root, SnapToGridOff, do_set_snap, false);
         let root = bind!(root, About, do_about);
 
         let mut root = root;
@@ -1209,6 +1266,21 @@ impl FactoryView {
         p = p
             .child(Self::section_label(th, "Natural scrolling (stage wheel)"))
             .child(Self::row(scroll_chips));
+
+        // snap to grid: off by default (free placement)
+        let snap_chips: Vec<AnyElement> = [(false, "Off (default)"), (true, "On")]
+            .iter()
+            .map(|(v, label)| {
+                let v = *v;
+                Self::chip(this, th, &format!("set-snap-{v}"), label, self.model.snap_to_grid == v, move |vw, _| {
+                    vw.do_set_snap(v);
+                })
+                .into_any_element()
+            })
+            .collect();
+        p = p
+            .child(Self::section_label(th, "Snap to grid (machine placement)"))
+            .child(Self::row(snap_chips));
 
         // UI scale
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
