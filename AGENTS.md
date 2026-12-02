@@ -9,22 +9,23 @@ machines (nodes) wired by belts, stored in one canonical graph format. AI fulfil
 nodes behind a test gate; compilers turn the graph into real code. The graph is the
 source of truth; code and docs are disposable projections.
 
-## Workspace layout (Rust workspace, `cargo test --workspace` — 51 tests)
+## Workspace layout (Rust workspace, `cargo test --workspace` — 66 tests)
 
 | Crate | Layer | Role |
 |---|---|---|
 | `format/` | Format (the language) | Canonical graph v2: nodes, belts, ports, contracts, frozen records, validation |
-| `compilers/` | Format | Deterministic `compile(graph, "javascript"\|"python")`; pure function of the graph, no AI |
-| `backend/` | Backend | `Agent` trait (ACP stdio agent plugs in), `MockAgent`, test gate via node/python3, node freezing |
-| `cli/` | Interface | `df` binary: `new/add/connect/validate/compile/gate/run/doc/diagram` |
+| `compilers/` | Format | Deterministic `compile(graph, "javascript"\|"python"\|"rust")`; pure function of the graph, no AI. Rust target emits self-contained code that builds with plain `rustc` |
+| `backend/` | Backend | `Agent` trait, `MockAgent`, `AcpAgent` (ACP stdio JSON-RPC client, config-driven subprocess), test gate via node/python3/rustc, node freezing |
+| `cli/` | Interface | `df` binary: `new/add/connect/validate/compile/gate/run/doc/diagram`; `gate` takes `--agent-config <path.json>` to use a real ACP agent |
 | `mcp/` | Interface | `df-mcp`: MCP server over stdio exposing the `df` CLI as one `factory` tool |
 | `projections/` | Format | Graph → Markdown docs + Mermaid diagrams |
 
 ## Commands
 
-- `cargo test --workspace` — all tests (51)
+- `cargo test --workspace` — all tests (66)
 - `cargo build` — binaries at `target/debug/df` and `target/debug/df-mcp`
 - Smoke: `df new /tmp/f.json && df add /tmp/f.json src source "read rows" && df add /tmp/f.json sink sink "write csv" && df connect /tmp/f.json src sink && df validate /tmp/f.json`
+- Agent config (never stored in the graph): `{"command": "opencode", "args": ["acp"]}` → `df gate f.json ai-1 rust --agent-config agent.json`
 - MCP client config: `{"mcpServers": {"datafactory": {"command": "<abs path>/target/debug/df-mcp"}}}`
 
 ## Invariants (do not break)
@@ -37,8 +38,9 @@ source of truth; code and docs are disposable projections.
 
 ## Current status / next steps
 
-Done: format v2, CLI, compilers (JS/Python), gate, projections, MCP server. Open PR #1
+Done: format v2, CLI, compilers (JS/Python/Rust), gate (node/python3/rustc), real ACP
+agent subprocess (`AcpAgent`, config-driven), projections, MCP server. Open PR #1
 (`vibe/format-layer-cc565f`, draft, closes #2). Remaining: GPUI desktop app (`app/` crate,
-first GUI host — needs a real display), real ACP agent subprocess in `backend/`, typed
-ports + Rust/WGSL targets, live execution (Phase 4), prose extraction (Phase 6),
+first GUI host — needs a real display), raw-model agent tier + gate-failure repair loop,
+typed ports + WGSL target, live execution (Phase 4), prose extraction (Phase 6),
 self-hosting (Phase 7). See `docs/PLAN.md` roadmap for the phase-by-phase detail.

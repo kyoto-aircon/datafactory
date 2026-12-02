@@ -67,8 +67,10 @@ what `Graph::to_json` produces.
 - `prompt`, `tests`, `examples` — the language-neutral identity of the node: what it
   means, pinned by visible tests and examples.
 - `implementations` — one or more `{ target, function }` entries. `target` is the
-  language of `function` (e.g. `javascript`, later `python`, `rust`); each target
-  appears at most once per node. Every implementation is gated by the same `tests`.
+  language of `function` (`javascript` → arrow function, `python` → lambda,
+  `rust` → closure over the generated program's embedded `json::Value`); each
+  target appears at most once per node. Every implementation is gated by the
+  same `tests`.
 - `frozen` — present only once the node passed its test gate. `contract_hash` is
   SHA-256 over `prompt`, `tests`, `examples` only (NUL-separated, tests/examples as
   compact JSON) — deliberately language-neutral, so adding an implementation for a

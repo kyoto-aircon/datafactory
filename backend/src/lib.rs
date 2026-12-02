@@ -1,6 +1,10 @@
+mod acp;
 mod agent;
 mod gate;
 
+pub use acp::{
+    extract_implementation, read_message, write_message, AcpAgent, AcpSession, AgentConfig,
+};
 pub use agent::{Agent, AgentError, MockAgent};
 pub use gate::{freeze_node, run_gate, GateError, GateReport};
 
