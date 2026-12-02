@@ -3,6 +3,7 @@
 //! state only — never written into the graph file.
 
 use crate::actions::*;
+use crate::icons;
 use crate::model::*;
 use crate::theme::{self as themes, Theme, ThemeId};
 use datafactory_format::{Graph, NodeId, NodeKind};
@@ -725,9 +726,31 @@ impl FactoryView {
         active: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        Self::chip_x(this, th, id, Some(label), active, None, None, action)
+    }
+
+    /// Chip with an optional inline vector icon and/or a color swatch.
+    /// Convention (docs/UI.md): an icon marks a tool/action; a swatch marks a
+    /// machine kind (the colored tile it stamps).
+    #[allow(clippy::too_many_arguments)]
+    fn chip_x(
+        this: &Entity<Self>,
+        th: &Theme,
+        id: &str,
+        label: Option<&str>,
+        active: bool,
+        icon: Option<&'static str>,
+        swatch: Option<u32>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         let this = this.clone();
-        div()
+        let icon_color = if active { th.accent_bright } else { th.text_muted };
+        let mut c = div()
             .id(ElementId::Name(format!("chip-{id}").into()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
             .px_2()
             .py_1()
             .rounded(rad(th, 0.375))
@@ -745,8 +768,38 @@ impl FactoryView {
                     v.sub_open = None;
                     cx.notify();
                 });
-            })
-            .child(label.to_string())
+            });
+        if let Some(d) = icon {
+            c = c.child(svg().path(d).size(px(11.0)).text_color(rgba(icon_color)));
+        }
+        if let Some(color) = swatch {
+            c = c.child(
+                div()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded(if th.pixel { px(0.0) } else { px(2.0) })
+                    .bg(rgba(color)),
+            );
+        }
+        if let Some(l) = label {
+            c = c.child(l.to_string());
+        }
+        c
+    }
+
+    /// Hairline vertical divider between top-bar groups.
+    fn vdiv(th: &Theme) -> Div {
+        div().w(px(1.0)).h(rems(1.25)).mx_1().bg(rgba(th.border))
+    }
+
+    /// Tiny uppercase label naming a top-bar group ("tools", "stamp", ...).
+    fn glabel(th: &Theme, text: &str) -> Div {
+        div()
+            .px_1()
+            .text_size(px(9.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgba(th.text_muted))
+            .child(text.to_uppercase())
     }
 
     fn machine_div(&self, id: &NodeId, pos: Pos) -> Div {
@@ -908,6 +961,9 @@ impl Render for FactoryView {
         /* ----- single top bar: menus (Win/Linux) | separator | chips ----- */
         let th = themes::theme(self.model.theme);
         let active_factory = self.active_is_factory();
+        // Narrow window: drop group labels and chip text (icons/swatches remain),
+        // so the bar stays ONE row instead of wrapping into a second bar.
+        let compact = f32::from(window.bounds().size.width) < 1500.0;
         let show_menubar = cfg!(not(target_os = "macos"));
         let rem = rem_px(self.model.ui_scale);
         let specs = menu_specs();
@@ -954,7 +1010,7 @@ impl Render for FactoryView {
                 );
             }
             // separator between the menus and the chips
-            topbar = topbar.child(div().w(px(1.0)).h(rems(1.25)).mx_1().bg(rgba(th.border)));
+            topbar = topbar.child(Self::vdiv(th));
         }
         // dropdown panels paint last (gpui has no z-index; order is tree order)
         let mut dropdowns: Vec<AnyElement> = Vec::new();
@@ -971,74 +1027,82 @@ impl Render for FactoryView {
             }
         }
 
-        /* ----- top-bar chips -----
+        /* ----- top-bar chips, grouped (docs/UI.md) -----
            New/Open…/Save are NOT duplicated here — they live in the File menu
-           with their keystrokes shown. The bar carries what has no menu home or
-           is used constantly: graph ops, tools (no keybinds), targets, panels. */
-        // factory-only chips hide while a text document is active
+           with their keystrokes shown. One bar, four labeled groups separated
+           by hairlines: TOOLS (modes; icon) · STAMP (machine kinds; kind-color
+           swatch) · PROJECT (Validate/Compile/Run + target) · VIEW (Output,
+           UI scale, Settings). Factory-only groups hide on text docs. */
+        // group label only on wide windows (compact mode keeps one row)
+        let gl = |t: &str| -> Option<gpui::Div> {
+            if compact { None } else { Some(Self::glabel(th, t)) }
+        };
+        // chip label only on wide windows when an icon/swatch carries the meaning
+        let lab = |t: &'static str| -> Option<&'static str> {
+            if compact { None } else { Some(t) }
+        };
         if active_factory {
+            let current_tool = self.model.tool.clone();
+            // tools: modes, no keybinds — icon (+ label on wide windows)
             topbar = topbar
-                .child(Self::chip(&this, th, "validate", "Validate", false, |v, _| v.do_validate()))
-                .child(Self::chip(&this, th, "compile", "Compile", false, |v, _| v.do_compile()))
-                .child(Self::chip(&this, th, "run", "Run", false, |v, _| v.do_run()));
+                .child(Self::vdiv(th))
+                .children(gl("tools"))
+                .child(Self::chip_x(&this, th, "tool-select", lab("Select"), current_tool == Tool::Select, Some(icons::SELECT), None, |v, _| {
+                    v.do_set_tool(Tool::Select);
+                }))
+                .child(Self::chip_x(&this, th, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some(icons::CONNECT), None, |v, _| {
+                    v.do_set_tool(Tool::Connect);
+                }))
+                .child(Self::chip_x(&this, th, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some(icons::DELETE), None, |v, _| {
+                    v.do_set_tool(Tool::Delete);
+                }));
+            // stamp: machine kinds — kind-color swatch (+ label on wide windows)
+            topbar = topbar.child(Self::vdiv(th)).children(gl("stamp"));
+            for (id, label, kind) in [
+                ("tool-src", "Source", NodeKind::Source),
+                ("tool-flt", "Filter", NodeKind::Filter),
+                ("tool-trn", "Transform", NodeKind::Transform),
+                ("tool-ai", "AI Node", NodeKind::Ai),
+                ("tool-snk", "Sink", NodeKind::Sink),
+            ] {
+                let active = current_tool == Tool::Stamp(kind.clone());
+                let swatch = th.kind_color(&kind);
+                topbar = topbar.child(Self::chip_x(&this, th, id, lab(label), active, None, Some(swatch), move |v, _| {
+                    v.do_set_tool(Tool::Stamp(kind.clone()));
+                }));
+            }
+            // project: graph ops + compile target
+            topbar = topbar
+                .child(Self::vdiv(th))
+                .children(gl("project"))
+                .child(Self::chip_x(&this, th, "validate", lab("Validate"), false, Some(icons::VALIDATE), None, |v, _| v.do_validate()))
+                .child(Self::chip_x(&this, th, "compile", lab("Compile"), false, Some(icons::COMPILE), None, |v, _| v.do_compile()))
+                .child(Self::chip_x(&this, th, "run", lab("Run"), false, Some(icons::RUN), None, |v, _| v.do_run()));
+            for (label, target) in [("JS", "javascript"), ("PY", "python"), ("RS", "rust")] {
+                let active = self.model.target == target;
+                let target = target.to_string();
+                topbar = topbar.child(Self::chip(&this, th, &format!("tgt-{label}"), label, active, move |v, _| {
+                    v.do_set_target(&target);
+                }));
+            }
+            topbar = topbar.child(Self::chip_x(&this, th, "output", lab("Output"), self.model.show_output, Some(icons::OUTPUT), None, |v, _| {
+                v.do_toggle_output();
+            }));
         }
 
-        // tool chips
-        if active_factory {
-        let current_tool = self.model.tool.clone();
-        topbar = topbar
-            .child(Self::chip(&this, th, "tool-select", "Select", current_tool == Tool::Select, |v, _| {
-                v.do_set_tool(Tool::Select);
-            }))
-            .child(Self::chip(&this, th, "tool-src", "Source", current_tool == Tool::Stamp(NodeKind::Source), |v, _| {
-                v.do_set_tool(Tool::Stamp(NodeKind::Source));
-            }))
-            .child(Self::chip(&this, th, "tool-flt", "Filter", current_tool == Tool::Stamp(NodeKind::Filter), |v, _| {
-                v.do_set_tool(Tool::Stamp(NodeKind::Filter));
-            }))
-            .child(Self::chip(&this, th, "tool-trn", "Transform", current_tool == Tool::Stamp(NodeKind::Transform), |v, _| {
-                v.do_set_tool(Tool::Stamp(NodeKind::Transform));
-            }))
-            .child(Self::chip(&this, th, "tool-ai", "AI Node", current_tool == Tool::Stamp(NodeKind::Ai), |v, _| {
-                v.do_set_tool(Tool::Stamp(NodeKind::Ai));
-            }))
-            .child(Self::chip(&this, th, "tool-snk", "Sink", current_tool == Tool::Stamp(NodeKind::Sink), |v, _| {
-                v.do_set_tool(Tool::Stamp(NodeKind::Sink));
-            }))
-            .child(Self::chip(&this, th, "tool-connect", "Connect", current_tool == Tool::Connect, |v, _| {
-                v.do_set_tool(Tool::Connect);
-            }))
-            .child(Self::chip(&this, th, "tool-delete", "Delete", current_tool == Tool::Delete, |v, _| {
-                v.do_set_tool(Tool::Delete);
-            }));
-
-        // target chips
-        for (label, target) in [("JS", "javascript"), ("PY", "python"), ("RS", "rust")] {
-            let active = self.model.target == target;
-            let target = target.to_string();
-            topbar = topbar.child(Self::chip(&this, th, &format!("tgt-{label}"), label, active, move |v, _| {
-                v.do_set_target(&target);
-            }));
-        }
-
-        topbar = topbar.child(Self::chip(&this, th, "output", "Output", self.model.show_output, |v, _| {
-            v.do_toggle_output();
-        }));
-        } // /factory-only chips
-
-        // UI scale group: UI − · <pct> (click resets) · UI +
+        // view group: always visible — UI − · <pct> (click resets) · UI + · Settings
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
         topbar = topbar
-            .child(Self::chip(&this, th, "ui-out", "UI −", false, |v, _| v.do_ui_zoom_out()))
+            .child(Self::vdiv(th))
+            .children(gl("view"))
+            .child(Self::chip_x(&this, th, "ui-out", lab("UI −"), false, Some(icons::MINUS), None, |v, _| v.do_ui_zoom_out()))
             .child(Self::chip(&this, th, "ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
                 v.do_ui_zoom_reset();
             }))
-            .child(Self::chip(&this, th, "ui-in", "UI +", false, |v, _| v.do_ui_zoom_in()));
-
-        // settings chip
-        topbar = topbar.child(Self::chip(&this, th, "settings", "Settings", self.settings_open, |v, _| {
-            v.do_settings();
-        }));
+            .child(Self::chip_x(&this, th, "ui-in", lab("UI +"), false, Some(icons::PLUS), None, |v, _| v.do_ui_zoom_in()))
+            .child(Self::chip_x(&this, th, "settings", lab("Settings"), self.settings_open, Some(icons::SETTINGS), None, |v, _| {
+                v.do_settings();
+            }));
 
         /* ----- stage ----- */
         let this_grid = this.clone();

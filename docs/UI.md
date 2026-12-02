@@ -91,6 +91,22 @@ What we ship:
   have no keybinds), target chips, Output, the UI-scale stepper, and Settings.
   On macOS the native menu bar plays the menu role and the top bar is chips-only.
   The bar wraps (flex-wrap) at high UI scale instead of clipping.
+- **The top bar is grouped, not a flat strip.** Chips sit in labeled clusters
+  separated by hairline dividers with a tiny uppercase label: `TOOLS` (Select /
+  Connect / Delete — modes), `STAMP` (Source / Filter / Transform / AI Node /
+  Sink — the machine kinds), `PROJECT` (Validate / Compile / Run + JS/PY/RS
+  target), `VIEW` (Output, UI-scale stepper, Settings). Factory-only groups hide
+  on text docs. So "which chips are tools vs buildings vs settings" is answered
+  by position and label, not by reading every chip.
+- **Icons, not emoji, and not text-only.** Frequent tools/actions carry a small
+  inline vector icon (Heroicons v2 solid, MIT, embedded as SVG path data in
+  `app/src/icons.rs` — no binary assets, identical rendering on every platform,
+  gpui fills the path with the current text color). Visual convention: an icon
+  marks a tool/action; a kind-color swatch marks a machine kind (the same color
+  as the tile it stamps on the stage). Language-neutral: no words needed to
+  recognize Select/Connect/Delete/Run. On narrow windows (< 1500 px) the bar
+  goes compact — group labels and chip text drop, icons/swatches remain — so it
+  stays ONE row instead of wrapping into a second bar.
 - **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
   Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
   (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
@@ -359,6 +375,9 @@ sidebar.
   vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
   (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
   in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
+- 2026-12-03 — top bar regrouped into labeled clusters (tools / stamp / project / view)
+  with hairline dividers; Heroicons v2 solid (MIT) path data embedded in app/src/icons.rs
+  gives the common tools inline icons; stamp chips show the machine kind-color swatch.
 - 2026-12-03 — status bar slimmed to status message + contextual tool hint +
   zoom + run input; doc name/dirty moved to the tab itself, target/UI%/snap
   readouts removed (already shown as top-bar chips / View menu / cell outline).

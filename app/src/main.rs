@@ -6,6 +6,7 @@
 //! opens as a project (tree sidebar).
 
 mod actions;
+mod icons;
 mod model;
 mod theme;
 mod ui;
@@ -14,7 +15,9 @@ use gpui::*;
 
 fn main() {
     let file = std::env::args().nth(1);
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(icons::EmbeddedAssets)
+        .run(move |cx: &mut App| {
         // Native menu bar + keymap. Menu items show their bound keystroke
         // automatically; chips in the top bar call the same action handlers.
         cx.set_menus(actions::app_menus());
