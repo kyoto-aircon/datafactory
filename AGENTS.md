@@ -9,7 +9,7 @@ machines (nodes) wired by belts, stored in one canonical graph format. AI fulfil
 nodes behind a test gate; compilers turn the graph into real code. The graph is the
 source of truth; code and docs are disposable projections.
 
-## Workspace layout (Rust workspace, `cargo test --workspace` — 88 tests)
+## Workspace layout (Rust workspace, `cargo test --workspace` — 90 tests)
 
 | Crate | Layer | Role |
 |---|---|---|
@@ -23,7 +23,7 @@ source of truth; code and docs are disposable projections.
 
 ## Commands
 
-- `cargo test --workspace` — all tests (88)
+- `cargo test --workspace` — all tests (90)
 - `cargo build` — binaries at `target/debug/df`, `target/debug/df-mcp`, and `target/debug/datafactory` (GUI, needs a display)
 - Smoke: `df new /tmp/f.json && df add /tmp/f.json src source "read rows" && df add /tmp/f.json sink sink "write csv" && df connect /tmp/f.json src sink && df validate /tmp/f.json`
 - Agent config (never stored in the graph): `{"command": "opencode", "args": ["acp"]}` → `df gate f.json ai-1 rust --agent-config agent.json`

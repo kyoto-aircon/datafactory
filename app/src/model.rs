@@ -64,6 +64,10 @@ pub struct ViewState {
     /// default to the default theme (pixel).
     #[serde(default = "default_theme")]
     pub theme: ThemeId,
+    /// Natural scrolling: `None` = follow the system, `Some(true/false)` =
+    /// on/off. Sidecars written before this field existed get `None` (system).
+    #[serde(default)]
+    pub natural_scroll: Option<bool>,
 }
 
 impl Default for ViewState {
@@ -74,6 +78,7 @@ impl Default for ViewState {
             show_output: true,
             show_inspector: true,
             theme: default_theme(),
+            natural_scroll: None,
         }
     }
 }
@@ -129,6 +134,7 @@ pub struct EditorModel {
     pub show_output: bool,
     pub show_inspector: bool,
     pub theme: ThemeId,
+    pub natural_scroll: Option<bool>,
 }
 
 impl EditorModel {
@@ -148,6 +154,7 @@ impl EditorModel {
             show_output: true,
             show_inspector: true,
             theme: default_theme(),
+            natural_scroll: None,
         }
     }
 
@@ -157,22 +164,25 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale, show_output, show_inspector, theme) = match sidecar {
-            Some(v) => (
-                v.positions,
-                v.ui_scale,
-                v.show_output,
-                v.show_inspector,
-                v.theme,
-            ),
-            None => (
-                auto_layout(&graph),
-                default_ui_scale(),
-                true,
-                true,
-                default_theme(),
-            ),
-        };
+        let (positions, ui_scale, show_output, show_inspector, theme, natural_scroll) =
+            match sidecar {
+                Some(v) => (
+                    v.positions,
+                    v.ui_scale,
+                    v.show_output,
+                    v.show_inspector,
+                    v.theme,
+                    v.natural_scroll,
+                ),
+                None => (
+                    auto_layout(&graph),
+                    default_ui_scale(),
+                    true,
+                    true,
+                    default_theme(),
+                    None,
+                ),
+            };
         let mut m = Self::new_empty();
         m.graph = graph;
         m.positions = positions;
@@ -180,6 +190,7 @@ impl EditorModel {
         m.show_output = show_output;
         m.show_inspector = show_inspector;
         m.theme = theme;
+        m.natural_scroll = natural_scroll;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         Ok(m)
@@ -199,6 +210,7 @@ impl EditorModel {
             show_output: self.show_output,
             show_inspector: self.show_inspector,
             theme: self.theme,
+            natural_scroll: self.natural_scroll,
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -329,6 +341,52 @@ pub fn step_ui_scale(s: f32, up: bool) -> f32 {
 /// The gpui window rem size for a given UI scale.
 pub fn rem_px(ui_scale: f32) -> f32 {
     REM_BASE * clamp_ui_scale(ui_scale)
+}
+
+/// The OS-level "natural scrolling" preference, resolved once and cached.
+/// macOS: `defaults read -g com.apple.swipescrolldirection` (1 = natural; the key
+/// is absent by default and macOS ships with natural ON, so a missing key = true).
+/// Windows/Linux have no user-facing wheel-direction preference → false.
+pub fn system_natural_scroll() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("defaults")
+                .args(["read", "-g", "com.apple.swipescrolldirection"])
+                .output()
+                .ok()
+                .map(|o| {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    if o.status.success() {
+                        !txt.trim().ends_with('0')
+                    } else {
+                        true // key absent: macOS default is natural on
+                    }
+                })
+                .unwrap_or(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    })
+}
+
+/// Resolve the tri-state setting: `None` = follow the system.
+pub fn effective_natural_scroll(setting: Option<bool>) -> bool {
+    setting.unwrap_or_else(system_natural_scroll)
+}
+
+/// Stage zoom after a wheel event. `delta_y` > 0 = scroll down. Traditional
+/// direction: scroll up zooms in; natural inverts that (see docs/UI.md).
+pub fn wheel_zoom(zoom: f32, delta_y: f32, natural_scroll: Option<bool>) -> f32 {
+    let dy = if effective_natural_scroll(natural_scroll) {
+        -delta_y
+    } else {
+        delta_y
+    };
+    (zoom * (1.0 - dy * 0.0015)).clamp(0.3, 2.5)
 }
 
 pub fn snap(p: Pos) -> Pos {
@@ -537,6 +595,7 @@ mod tests {
         m.show_output = false;
         m.show_inspector = false;
         m.theme = ThemeId::Base;
+        m.natural_scroll = Some(true);
         m.save().unwrap();
         // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
@@ -544,6 +603,7 @@ mod tests {
         assert!(!raw.contains("ui_scale"));
         assert!(!raw.contains("show_output"));
         assert!(!raw.contains("\"theme\""));
+        assert!(!raw.contains("natural_scroll"));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
@@ -552,6 +612,7 @@ mod tests {
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
         assert!(!m2.show_output && !m2.show_inspector);
         assert_eq!(m2.theme, ThemeId::Base);
+        assert_eq!(m2.natural_scroll, Some(true));
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -570,9 +631,50 @@ mod tests {
         assert_eq!(old.ui_scale, 1.0);
         assert!(old.show_output && old.show_inspector);
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
+        assert_eq!(old.natural_scroll, None, "old sidecars default to system");
         assert_eq!(ViewState::default().ui_scale, 1.0);
         assert_eq!(ViewState::default().theme, ThemeId::Pixel);
+        assert_eq!(ViewState::default().natural_scroll, None);
         assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
+        assert_eq!(EditorModel::new_empty().natural_scroll, None);
+    }
+
+    #[test]
+    fn natural_scroll_tri_state_resolves() {
+        // explicit on/off always win
+        assert!(effective_natural_scroll(Some(true)));
+        assert!(!effective_natural_scroll(Some(false)));
+        // None follows the system (cached; on this CI host: false, on macOS: the pref)
+        assert_eq!(effective_natural_scroll(None), system_natural_scroll());
+        // serialization: null = system
+        assert_eq!(
+            serde_json::to_string(&None::<bool>).unwrap(),
+            "null"
+        );
+        let v: ViewState = serde_json::from_str(r#"{"natural_scroll":null}"#).unwrap();
+        assert_eq!(v.natural_scroll, None);
+        let v: ViewState = serde_json::from_str(r#"{"natural_scroll":false}"#).unwrap();
+        assert_eq!(v.natural_scroll, Some(false));
+    }
+
+    #[test]
+    fn wheel_zoom_direction_follows_the_setting() {
+        // scroll up = delta_y < 0: traditional zooms in, natural zooms out
+        let up = -72.0;
+        let down = 72.0;
+        assert!(wheel_zoom(1.0, up, Some(false)) > 1.0, "traditional: up = in");
+        assert!(wheel_zoom(1.0, up, Some(true)) < 1.0, "natural: up = out");
+        assert!(wheel_zoom(1.0, down, Some(false)) < 1.0, "traditional: down = out");
+        assert!(wheel_zoom(1.0, down, Some(true)) > 1.0, "natural: down = in");
+        // None resolves through the system pref (on this host: off/traditional)
+        assert_eq!(
+            wheel_zoom(1.0, up, None) > 1.0,
+            !system_natural_scroll(),
+            "system None must match the OS pref"
+        );
+        // clamped
+        assert_eq!(wheel_zoom(2.5, up, Some(false)), 2.5);
+        assert_eq!(wheel_zoom(0.3, down, Some(false)), 0.3);
     }
 
     #[test]

@@ -222,6 +222,15 @@ impl FactoryView {
         self.model.status = format!("theme: {}", t.name());
     }
 
+    fn do_set_natural_scroll(&mut self, v: Option<bool>) {
+        self.model.natural_scroll = v;
+        self.model.status = match v {
+            None => format!("natural scrolling: system ({})", if system_natural_scroll() { "on" } else { "off" }),
+            Some(true) => "natural scrolling: on".to_string(),
+            Some(false) => "natural scrolling: off".to_string(),
+        };
+    }
+
     /* ---------- event handlers (called via this.update) ---------- */
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
@@ -314,7 +323,8 @@ impl FactoryView {
             ScrollDelta::Lines(p) => p.y * 24.0,
             ScrollDelta::Pixels(p) => p.y.into(),
         };
-        let new_zoom = (self.zoom * (1.0 - delta_y * 0.0015)).clamp(0.3, 2.5);
+        // natural scrolling flips the wheel direction (pure fn, unit-tested)
+        let new_zoom = wheel_zoom(self.zoom, delta_y, self.model.natural_scroll);
         if (new_zoom - self.zoom).abs() < 1e-6 {
             return;
         }
@@ -978,6 +988,9 @@ impl Render for FactoryView {
         let root = bind!(root, ToolDelete, do_set_tool, Tool::Delete);
         let root = bind!(root, SetThemeBase, do_set_theme, ThemeId::Base);
         let root = bind!(root, SetThemePixel, do_set_theme, ThemeId::Pixel);
+        let root = bind!(root, NaturalScrollSystem, do_set_natural_scroll, None);
+        let root = bind!(root, NaturalScrollOn, do_set_natural_scroll, Some(true));
+        let root = bind!(root, NaturalScrollOff, do_set_natural_scroll, Some(false));
         let root = bind!(root, About, do_about);
 
         let mut root = root;
@@ -1189,6 +1202,26 @@ impl FactoryView {
         p = p
             .child(Self::section_label(th, "Theme"))
             .child(Self::row(theme_chips));
+
+        // natural scrolling: system (default) / on / off
+        let scroll_opts: [(Option<bool>, &str); 3] = [
+            (None, "System (default)"),
+            (Some(true), "On"),
+            (Some(false), "Off"),
+        ];
+        let scroll_chips: Vec<AnyElement> = scroll_opts
+            .iter()
+            .map(|(v, label)| {
+                let v = *v;
+                Self::chip(this, th, &format!("set-scroll-{v:?}"), label, self.model.natural_scroll == v, move |vw, _| {
+                    vw.do_set_natural_scroll(v);
+                })
+                .into_any_element()
+            })
+            .collect();
+        p = p
+            .child(Self::section_label(th, "Natural scrolling (stage wheel)"))
+            .child(Self::row(scroll_chips));
 
         // UI scale
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);

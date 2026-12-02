@@ -40,6 +40,9 @@ actions!(
         ResetStageView,
         SetThemeBase,
         SetThemePixel,
+        NaturalScrollSystem,
+        NaturalScrollOn,
+        NaturalScrollOff,
         // Factory
         Validate,
         Compile,
@@ -125,6 +128,14 @@ pub fn menu_specs() -> Vec<MenuSpec> {
                     items: vec![
                         item!("Pixel (default)", None, SetThemePixel),
                         item!("Base", None, SetThemeBase),
+                    ],
+                },
+                SpecItem::Sub {
+                    label: "Natural Scrolling",
+                    items: vec![
+                        item!("System (default)", None, NaturalScrollSystem),
+                        item!("On", None, NaturalScrollOn),
+                        item!("Off", None, NaturalScrollOff),
                     ],
                 },
             ],
@@ -306,15 +317,25 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(subs, [("Theme", vec!["Pixel (default)", "Base"])]);
-        // theme switching is menu-only: no keybinds (plain keys type into words)
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0], ("Theme", vec!["Pixel (default)", "Base"]));
+        assert_eq!(
+            subs[1],
+            ("Natural Scrolling", vec!["System (default)", "On", "Off"])
+        );
+        // theme + scroll switching are menu-only: no keybinds (plain keys type into words)
         for m in &specs {
             let mut leaves = Vec::new();
             flatten(&m.items, &mut leaves);
             for leaf in leaves {
                 if let SpecItem::Item { label, key, .. } = leaf {
-                    if label.contains("Pixel") || *label == "Base" {
-                        assert!(key.is_none(), "theme item {label} must not be key-bound");
+                    if label.contains("Pixel")
+                        || *label == "Base"
+                        || label.contains("System")
+                        || *label == "On"
+                        || *label == "Off"
+                    {
+                        assert!(key.is_none(), "view item {label} must not be key-bound");
                     }
                 }
             }

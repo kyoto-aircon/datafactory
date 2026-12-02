@@ -85,14 +85,24 @@ What we ship:
   (enforced by a unit test).
 - **Settings:** an in-window panel that replaces the inspector (not a modal),
   opened from Edit → Settings… (secondary-,), the toolbar chip, or Help →
-  About. Holds: UI scale stepper, compile target, panel toggles, stage reset,
-  About block. Persisted per factory in the sidecar (`ui_scale`, `show_output`,
-  `show_inspector`); whether the panel is open is transient.
+  About. Holds: theme, UI scale stepper, natural scrolling, compile target,
+  panel toggles, stage reset, About block. Persisted per factory in the sidecar
+  (`theme`, `ui_scale`, `natural_scroll`, `show_output`, `show_inspector`);
+  whether the panel is open is transient.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
   View → Theme ▸, persisted in the sidecar as `theme`, default **pixel**; it never
   enters the canonical graph file.
+- **Natural scrolling** is a tri-state setting: `system` (the default), `on`, `off`.
+  It inverts the stage wheel-zoom direction (traditional: scroll up = zoom in;
+  natural: scroll up = zoom out, matching the OS "natural" scroll direction).
+  `system` resolves at runtime: on macOS it reads the OS preference
+  (`defaults read -g com.apple.swipescrolldirection`, absent key = macOS default =
+  natural on); on Windows/Linux there is no user-facing wheel-direction preference,
+  so system = off (traditional). Persisted in the sidecar as `natural_scroll`
+  (`null` = system); menu-only entry (View → Natural Scrolling ▸), no keybind —
+  plain keys type into words.
 
 ## Themes
 
@@ -234,6 +244,10 @@ Rules:
   in-window panel replacing the inspector (never a modal). No plain-letter keybindings (they
   would eat word typing) — enforced by test. Dropdowns paint last because gpui 0.2.2 has no
   z-index.
+- 2026-12-03 — natural scrolling: tri-state `natural_scroll` in the sidecar
+  (`null` = system, the default; macOS reads `com.apple.swipescrolldirection`, other
+  OSes fall back to traditional/off). It flips the sign of the wheel delta in the
+  stage zoom handler. Settings chips + View → Natural Scrolling ▸, menu-only.
 - 2026-12-03 — themes (see "Themes"): all UI colors moved from hardcoded `rgb(0x…)` in `ui.rs`
   into `app/src/theme.rs` as pure data (`ThemeId` + `Theme`). **Base** = the prototype-anchored
   palette, zero decoration; **Pixel** = rebased.gitlab.com-inspired and is the **default** —
