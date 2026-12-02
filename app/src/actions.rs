@@ -1,5 +1,5 @@
 //! Actions, menus, and the keymap. One action = one command, reachable from the
-//! menu bar, the keymap, and (where frequent) the toolbar chip.
+//! menu bar, the keymap, and (where frequent) the top-bar chip.
 //!
 //! Two menu front-ends share one spec (`menu_specs`):
 //! - macOS: `cx.set_menus(app_menus())` renders a real native menu bar (gpui 0.2.2

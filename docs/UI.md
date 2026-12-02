@@ -21,11 +21,11 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command` |
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
-| `app/src/ui.rs` | `FactoryView` (gpui `Render`): menu bar / toolbar / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
+| `app/src/ui.rs` | `FactoryView` (gpui `Render`): single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 
-Screen layout (top to bottom): menu bar → toolbar → main row (stage flex-1 + right
-panel) → output panel (toggle) → status bar. No hint bar — keybinds live in the
-menus, mouse hints live in the status bar.
+Screen layout (top to bottom): **one top bar** (menus + action chips, see below) →
+main row (stage flex-1 + right panel) → output panel (toggle) → status bar.
+No hint bar — keybinds live in the menus, mouse hints live in the status bar.
 
 Stage layers, bottom to top: grid canvas → machine tiles (positioned divs) →
 belts+ports canvas. Canvases are pointer-transparent; all hit-testing is done in
@@ -72,19 +72,28 @@ What we ship:
   Windows/Linux get an **in-app menu bar** drawn from the same spec (gpui 0.2.2
   stores but never renders native menus there); its items dispatch the same
   actions via `window.dispatch_action`, and show the keystroke label
-  right-aligned (Ctrl on Win/Linux, Cmd on macOS). Toolbar chips call the same
+  right-aligned (Ctrl on Win/Linux, Cmd on macOS). Top-bar chips call the same
   `do_*` handlers — menu, key, and chip can never drift apart.
-- **Menus:** File (New/Open…/Save), Edit (Delete Selected Node, Cancel,
-  Settings…), View (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle
-  Inspector, Reset Stage View), Factory (Validate/Compile/Run, Compile Target
-  ▸, Tool ▸), Help (About). Top-level buttons are fixed-width so dropdowns can
-  be positioned without measuring; dropdowns are painted last (gpui 0.2.2 has
-  no z-index — paint order is tree order).
+- **One top bar, not two.** The menu row and the chip row are a single bar
+  (menus left, then a separator, then chips) — two stacked bars with overlapping
+  commands read as messy. The bar keeps only chips that earn their place: the bar
+  does NOT duplicate File-menu commands (New/Open…/Save live in the File menu with
+  their keystrokes shown); it carries Validate/Compile/Run, the tool chips (they
+  have no keybinds), target chips, Output, the UI-scale stepper, and Settings.
+  On macOS the native menu bar plays the menu role and the top bar is chips-only.
+  The bar wraps (flex-wrap) at high UI scale instead of clipping.
+- **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/Save),
+  Edit (Delete Selected Node, Cancel, Settings…), View (UI Zoom In/Out/Reset,
+  Toggle Output Panel, Toggle Inspector, Reset Stage View, Theme ▸, Natural
+  Scrolling ▸), Factory (Validate/Compile/Run, Compile Target ▸, Tool ▸),
+  Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
+  without measuring; dropdowns are painted last (gpui 0.2.2 has no z-index — paint
+  order is tree order).
 - **Keymap:** `cx.bind_keys` with `secondary-…` (Cmd on macOS, Ctrl elsewhere).
   Never bind plain letters — those keys type into the selected node's word
   (enforced by a unit test).
 - **Settings:** an in-window panel that replaces the inspector (not a modal),
-  opened from Edit → Settings… (secondary-,), the toolbar chip, or Help →
+  opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
   About. Holds: theme, UI scale stepper, natural scrolling, compile target,
   panel toggles, stage reset, About block. Persisted per factory in the sidecar
   (`theme`, `ui_scale`, `natural_scroll`, `show_output`, `show_inspector`);
@@ -127,8 +136,7 @@ Themes are **pure data** in `app/src/theme.rs` (`ThemeId` + `Theme`: color token
   in code on the canvas, never an image asset. In pixel theme: ports are squares,\r
   belts are stepped (bezier quantized to an 8-unit grid, drawn as right-angle\r
   segments), machine tiles are square with a hard offset pixel shadow, and machine\r
-  kinds use vivid data-viz colors (green/amber/orange/purple/aqua). Chrome (menu,\r
-  toolbar, panels, chips) stays flat tiles + hairlines even in pixel theme — the\r
+  kinds use vivid data-viz colors (green/amber/orange/purple/aqua). Chrome (top bar, panels, chips) stays flat tiles + hairlines even in the pixel theme — the\r
   pixel art lives on the stage canvas only.
 - Selection: Settings panel → Theme chips, or View → Theme ▸ (menu only, no keybind —
   plain keys type into words). Persisted per factory in the sidecar as `theme`\r
@@ -142,7 +150,7 @@ theme re-skins the same token list in `app/src/theme.rs`.
 | Token | Value |
 |---|---|
 | canvas bg | `#17161d` |
-| panel bg | `#201f27` (toolbar), `#1b1a21` (inspector/hint), `#14131a` (output) |
+| panel bg | `#201f27` (top bar), `#1b1a21` (inspector/hint), `#14131a` (output) |
 | border | `#33313d` / `#2a2833`, 1px |
 | text | `#e8e4da`, muted `#8f8a9c`, faint `#6f6a7d` |
 | accent (amber) | `#e6a23c`, hover/bright `#ffd27a` |
@@ -159,7 +167,7 @@ Component inventory (all in `app/src/ui.rs`):
 
 | Component | Definition | Used for |
 |---|---|---|
-| `chip` | toolbar button, border 1px, radius 6px (base) / square (pixel), active = accent border + tinted bg | all toolbar actions + settings |
+| `chip` | top-bar chip, border 1px, radius 6px (base) / square (pixel), active = accent border + tinted bg | top-bar actions + settings panel |
 | machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge; pixel theme adds a hard offset shadow div behind it | one per node |
 | port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
 | belt | painted filled bezier polygon (base) / stepped right-angle polygon (pixel) in belts canvas | one per graph belt |
@@ -169,20 +177,20 @@ Component inventory (all in `app/src/ui.rs`):
 
 Interactions (mirror the prototype):
 
-- Stamp: pick a machine tool in the toolbar, click empty grid.
+- Stamp: pick a machine tool in the top bar, click empty grid.
 - Wire: Connect tool → click out-port (or machine) → click in-port.
 - Select: click machine. Move: drag machine (snaps on release). Pan: drag empty
   space. Zoom: wheel, anchored at cursor, clamp 30%–250%.
 - Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
 - Typing: with a node selected, keystrokes edit its `word`; with nothing
   selected, they edit the run input. Backspace edits, Del deletes the node.
-- UI scale (chrome only): toolbar `UI −` / `<pct>` (click resets) / `UI +`, or
+- UI scale (chrome only): top bar `UI −` / `<pct>` (click resets) / `UI +`, or
   Ctrl+= / Ctrl+- / Ctrl+0. Steps of ×1.25, clamped 50%–250%. Applied as the
   gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
   `text_*`, radius) is rem-based, so the whole chrome scales like zooming a
   web page. The stage is NOT affected: machine tiles, belts, grid stay in
   world px and keep their own wheel zoom. `ui_scale` persists per factory in
-  the view sidecar (old sidecars default to 1.0). Toolbar wraps at high scale.
+  the view sidecar (old sidecars default to 1.0). Top bar wraps at high scale.
 - Ctrl/Cmd+S saves (and New/Open/Settings, zoom, targets have menu keybinds —
   see the menu bar; no keybind list at the bottom of the window).
 - Errors go to the status bar, never a modal. Settings live in the right-side
@@ -196,11 +204,13 @@ Rules:
 - Machine word truncated to 15 chars + `…` on the tile; full word in inspector.
 - Status bar always shows: status message · tool + contextual mouse hint · target ·
   zoom · ui scale · run input.
-- Menu bar (in-app on Windows/Linux, native on macOS): File · Edit · View ·
-  Factory · Help. Dropdown items show their keystroke right-aligned.
-- Toolbar order: file ops (New/Open/Save) → graph ops (Validate/Compile/Run) →
-  tools (Select, 5 machine kinds, Connect, Delete) → targets (JS/PY/RS) → Output →
-  UI scale (UI −, pct, UI +) → Settings. Toolbar wraps instead of clipping.
+- One top bar (in-app menus on Windows/Linux, native menu bar on macOS). Left to
+  right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
+  (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
+  (JS/PY/RS) → Output → UI scale (UI −, pct, UI +) → Settings. New/Open…/Save are
+  NOT duplicated as chips — they live in the File menu with their keystrokes shown
+  right-aligned. The bar wraps instead of clipping at high UI scale.
+  Dropdown items show their keystroke right-aligned.
 
 ## Anti-LLM-UI doctrine (do not regress these)
 
@@ -209,7 +219,7 @@ Rules:
 - No uniform card grids — the canvas is the layout; machines sit where placed.
 - No new button/panel styles — reuse `chip`; extend the table if a new component
   is truly needed.
-- No hidden state — toolbar/status/inspector always reflect the model.
+- No hidden state — top bar/status/inspector always reflect the model.
 - No modal dialogs in v1 — status bar carries errors and hints.
 - Base theme: don't "modernize" the prototype's look; the GUI must feel like the prototype.
 - Pixel theme: pixel art is drawn in code on the stage canvas only, and it is
@@ -235,7 +245,7 @@ Rules:
 - 2026-12-03 — UI scaling via `Window::set_rem_size` (gpui's sanctioned knob: "adjusting
   this value allows the UI to scale, just like zooming a web page"). Chrome sizes that
   should scale (inspector width, output panel height) are `rems(...)`; machine tiles stay
-  `px(...)` because they are stage content. `ui_scale` lives in the view sidecar; toolbar
+  `px(...)` because they are stage content. `ui_scale` lives in the view sidecar; the top bar
   got `flex_wrap` so high scales wrap instead of clipping.
 - 2026-12-03 — menus & settings (see "Menus & settings"): gpui 0.2.2 renders a native menu
   bar only on macOS, so Windows/Linux get an in-app menu bar drawn from the same action spec
@@ -244,6 +254,11 @@ Rules:
   in-window panel replacing the inspector (never a modal). No plain-letter keybindings (they
   would eat word typing) — enforced by test. Dropdowns paint last because gpui 0.2.2 has no
   z-index.
+- 2026-12-03 — single top bar: the in-app menu row and the chip toolbar were merged
+  into one bar (menus left, separator, then chips). File ops (New/Open…/Save) are no
+  longer duplicated as chips — they live in the File menu with keystroke labels. The bar
+  keeps Validate/Compile/Run, tools (no keybinds), targets, Output, UI scale, Settings;
+  wraps at high UI scale; dropdown x positions unchanged (menus stay first, fixed width).
 - 2026-12-03 — natural scrolling: tri-state `natural_scroll` in the sidecar
   (`null` = system, the default; macOS reads `com.apple.swipescrolldirection`, other
   OSes fall back to traditional/off). It flips the sign of the wheel delta in the

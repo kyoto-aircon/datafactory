@@ -77,7 +77,7 @@ impl FactoryView {
         }
     }
 
-    /* ---------- actions (menu / keymap / toolbar chips all land here) ---------- */
+    /* ---------- actions (menu / keymap / top-bar chips all land here) ---------- */
 
     fn do_new(&mut self) {
         let p = self.model.path.clone();
@@ -98,7 +98,7 @@ impl FactoryView {
     }
 
     /// Open needs the App-level dialog + spawn, so the root binds `Open`
-    /// manually (see render); the toolbar chip calls this via the same action.
+    /// manually (see render); the File menu dispatches the same action.
     fn open_dialog(this: &Entity<Self>, cx: &mut App) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -539,56 +539,62 @@ impl Render for FactoryView {
         let stage_origin = Rc::new(Cell::new(point(px(0.0), px(0.0))));
 
         // UI scale = window rem size. gpui's shorthands are all rem-based, so
-        // this scales the chrome (toolbar/inspector/status); the stage keeps its
+        // this scales the chrome (top bar/inspector/status); the stage keeps its
         // own wheel zoom and machine tiles stay in world px.
         if (self.applied_ui_scale - self.model.ui_scale).abs() > 1e-6 {
             window.set_rem_size(px(rem_px(self.model.ui_scale)));
             self.applied_ui_scale = self.model.ui_scale;
         }
 
-        /* ----- in-app menu bar (Windows/Linux; macOS gets the native one) ----- */
+        /* ----- single top bar: menus (Win/Linux) | separator | chips ----- */
         let th = themes::theme(self.model.theme);
         let show_menubar = cfg!(not(target_os = "macos"));
         let rem = rem_px(self.model.ui_scale);
         let specs = menu_specs();
-        let menu_h = 2.0 * rem + 1.0; // rems(2.0) row + 1px bottom border
-        let mut menubar = div()
-            .id(ElementId::Name("menubar".into()))
+        // dropdown top = bar height: py_1 (2x .25rem) + menu button 1.75rem + 1px border
+        let menu_h = 2.25 * rem + 1.0;
+        let mut topbar = div()
+            .id(ElementId::Name("topbar".into()))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .px_2()
-            .h(rems(2.0))
+            .py_1()
             .bg(rgba(th.panel))
             .border_b_1()
             .border_color(rgba(th.border));
-        for (i, spec) in specs.iter().enumerate() {
-            let open = self.menu_open == Some(i);
-            let this_mb = this.clone();
-            menubar = menubar.child(
-                div()
-                    .id(ElementId::Name(format!("menu-{i}").into()))
-                    .w(rems(5.0))
-                    .px_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .rounded(rad(th, 0.125))
-                    .bg(if open { rgba(th.chip_active_bg) } else { rgba(th.panel) })
-                    .text_xs()
-                    .text_color(if open { rgba(th.accent) } else { rgba(th.text_body) })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(th.hover)))
-                    .on_click(move |_, _, cx| {
-                        this_mb.update(cx, |v, cx| {
-                            v.menu_open = if v.menu_open == Some(i) { None } else { Some(i) };
-                            v.sub_open = None;
-                            cx.notify();
-                        });
-                    })
-                    .child(spec.name.to_string()),
-            );
+        if show_menubar {
+            for (i, spec) in specs.iter().enumerate() {
+                let open = self.menu_open == Some(i);
+                let this_mb = this.clone();
+                topbar = topbar.child(
+                    div()
+                        .id(ElementId::Name(format!("menu-{i}").into()))
+                        .w(rems(5.0))
+                        .px_1()
+                        .h(rems(1.75))
+                        .flex()
+                        .items_center()
+                        .rounded(rad(th, 0.125))
+                        .bg(if open { rgba(th.chip_active_bg) } else { rgba(th.panel) })
+                        .text_xs()
+                        .text_color(if open { rgba(th.accent) } else { rgba(th.text_body) })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(th.hover)))
+                        .on_click(move |_, _, cx| {
+                            this_mb.update(cx, |v, cx| {
+                                v.menu_open = if v.menu_open == Some(i) { None } else { Some(i) };
+                                v.sub_open = None;
+                                cx.notify();
+                            });
+                        })
+                        .child(spec.name.to_string()),
+                );
+            }
+            // separator between the menus and the chips
+            topbar = topbar.child(div().w(px(1.0)).h(rems(1.25)).mx_1().bg(rgba(th.border)));
         }
         // dropdown panels paint last (gpui has no z-index; order is tree order)
         let mut dropdowns: Vec<AnyElement> = Vec::new();
@@ -605,34 +611,18 @@ impl Render for FactoryView {
             }
         }
 
-        /* ----- toolbar ----- */
-        let mut toolbar = div()
-            .id(ElementId::Name("toolbar".into()))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .bg(rgba(th.panel))
-            .border_b_1()
-            .border_color(rgba(th.border));
-
-        toolbar = toolbar
-            .child(Self::chip(&this, th, "new", "New", false, |v, _| v.do_new()))
-            .child(Self::chip(&this, th, "open", "Open", false, |_, cx| {
-                let e = cx.entity();
-                FactoryView::open_dialog(&e, cx);
-            }))
-            .child(Self::chip(&this, th, "save", "Save", false, |v, _| v.do_save()))
+        /* ----- top-bar chips -----
+           New/Open…/Save are NOT duplicated here — they live in the File menu
+           with their keystrokes shown. The bar carries what has no menu home or
+           is used constantly: graph ops, tools (no keybinds), targets, panels. */
+        topbar = topbar
             .child(Self::chip(&this, th, "validate", "Validate", false, |v, _| v.do_validate()))
             .child(Self::chip(&this, th, "compile", "Compile", false, |v, _| v.do_compile()))
             .child(Self::chip(&this, th, "run", "Run", false, |v, _| v.do_run()));
 
         // tool chips
         let current_tool = self.model.tool.clone();
-        toolbar = toolbar
+        topbar = topbar
             .child(Self::chip(&this, th, "tool-select", "Select", current_tool == Tool::Select, |v, _| {
                 v.do_set_tool(Tool::Select);
             }))
@@ -662,18 +652,18 @@ impl Render for FactoryView {
         for (label, target) in [("JS", "javascript"), ("PY", "python"), ("RS", "rust")] {
             let active = self.model.target == target;
             let target = target.to_string();
-            toolbar = toolbar.child(Self::chip(&this, th, &format!("tgt-{label}"), label, active, move |v, _| {
+            topbar = topbar.child(Self::chip(&this, th, &format!("tgt-{label}"), label, active, move |v, _| {
                 v.do_set_target(&target);
             }));
         }
 
-        toolbar = toolbar.child(Self::chip(&this, th, "output", "Output", self.model.show_output, |v, _| {
+        topbar = topbar.child(Self::chip(&this, th, "output", "Output", self.model.show_output, |v, _| {
             v.do_toggle_output();
         }));
 
         // UI scale group: UI − · <pct> (click resets) · UI +
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
-        toolbar = toolbar
+        topbar = topbar
             .child(Self::chip(&this, th, "ui-out", "UI −", false, |v, _| v.do_ui_zoom_out()))
             .child(Self::chip(&this, th, "ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
                 v.do_ui_zoom_reset();
@@ -681,7 +671,7 @@ impl Render for FactoryView {
             .child(Self::chip(&this, th, "ui-in", "UI +", false, |v, _| v.do_ui_zoom_in()));
 
         // settings chip
-        toolbar = toolbar.child(Self::chip(&this, th, "settings", "Settings", self.settings_open, |v, _| {
+        topbar = topbar.child(Self::chip(&this, th, "settings", "Settings", self.settings_open, |v, _| {
             v.do_settings();
         }));
 
@@ -994,11 +984,8 @@ impl Render for FactoryView {
         let root = bind!(root, About, do_about);
 
         let mut root = root;
-        if show_menubar {
-            root = root.child(menubar);
-        }
         root = root
-            .child(toolbar)
+            .child(topbar)
             .child(
                 div()
                     .flex()
@@ -1374,7 +1361,7 @@ impl FactoryView {
                     div()
                         .text_xs()
                         .text_color(rgba(th.text_muted))
-                        .child("No machine selected. Stamp machines from the toolbar, wire them with belts, Save writes the canonical graph (positions live in a sidecar)."),
+                        .child("No machine selected. Stamp machines from the top bar, wire them with belts, Save writes the canonical graph (positions live in a sidecar)."),
                 );
             }
         }

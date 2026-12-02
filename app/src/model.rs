@@ -146,7 +146,7 @@ impl EditorModel {
             selected: None,
             connect_from: None,
             path: None,
-            status: "new factory — stamp machines from the toolbar, wire them with Connect".to_string(),
+            status: "new factory — stamp machines from the top bar, wire them with Connect".to_string(),
             target: "javascript".to_string(),
             input: "[]".to_string(),
             output: String::new(),

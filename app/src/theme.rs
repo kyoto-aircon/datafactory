@@ -52,7 +52,7 @@ pub struct Theme {
     pub pixel: bool,
     /* ----- chrome ----- */
     pub bg: u32,            // root background
-    pub panel: u32,         // menu bar, toolbar, dropdowns
+    pub panel: u32,         // top bar, dropdowns
     pub panel_alt: u32,     // inspector / settings / status bar
     pub panel_deep: u32,    // output panel
     pub border: u32,        // panel edges (strong-ish)
