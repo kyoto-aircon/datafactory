@@ -1327,7 +1327,7 @@ impl Render for FactoryView {
             self.text_pane(&this).into_any_element()
         };
 
-        /* ----- status + output ----- */
+        /* ----- status bar: only what has no other home (docs/UI.md) ----- */
         let mut status_bar = div()
             .flex()
             .flex_row()
@@ -1339,28 +1339,21 @@ impl Render for FactoryView {
             .bg(rgba(th.panel_alt))
             .border_t_1()
             .border_color(rgba(th.border_soft))
-            .child(format!("{}", self.model.status))
-            .child(if self.ws.is_empty() {
-                "doc: none".to_string()
-            } else {
-                format!(
-                    "doc: {}{}",
-                    self.active_doc_name(),
-                    if self.active_dirty() { "*" } else { "" }
-                )
-            });
+            .child(format!("{}", self.model.status));
         if active_factory {
+            // Doc name/dirty lives on the tab; target, UI scale and snap are in
+            // the top-bar chips / View menu. Here: contextual tool hint, zoom, run input.
             status_bar = status_bar
                 .child(format!(
-                    "tool: {} — {}",
+                    "{} — {}",
                     tool_name(&self.model.tool),
                     tool_hint(&self.model.tool)
                 ))
-                .child(format!("target: {}", self.model.target))
                 .child(format!("zoom: {:.0}%", self.zoom * 100.0))
-                .child(format!("ui: {:.0}%", self.model.ui_scale * 100.0))
-                .child(format!("snap: {}", if self.model.snap_to_grid { "on" } else { "off" }))
                 .child(format!("run input: {}", self.model.input));
+        } else if self.active_is_text() {
+            status_bar = status_bar
+                .child("text doc — type appends, Backspace deletes, Ctrl+S saves");
         }
 
         let output_panel = if self.model.show_output {

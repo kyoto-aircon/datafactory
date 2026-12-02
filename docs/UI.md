@@ -234,9 +234,13 @@ Rules:
   submenu arrows are ASCII ">"; "…" appears only on dialog-opening menu items).
 - Every interactive element: hover state + pointer cursor.
 - Machine word truncated to 15 chars + `…` on the tile; full word in inspector.
-- Status bar always shows: status message · active document (name + `*` when
-  unsaved) · tool + contextual mouse hint (factory docs) · target · zoom ·
-  ui scale · snap on/off · run input.
+- Status bar shows only what has no other home: the status message (errors go
+  here — no modals in v1) · the active tool's contextual mouse hint (factory
+  docs; text docs get an editing hint) · zoom · run input. It does NOT repeat
+  what is already visible elsewhere: doc name/`*` lives on the tab, target and
+  UI scale are the active chips in the top bar, snap is in View/Settings (and
+  shows as the hovered-cell outline). No keybinds at the bottom — they are in
+  the menu bar only.
 - One top bar (in-app menus on Windows/Linux, native menu bar on macOS). Left to
   right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
   (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
@@ -355,6 +359,10 @@ sidebar.
   vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
   (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
   in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
+- 2026-12-03 — status bar slimmed to status message + contextual tool hint +
+  zoom + run input; doc name/dirty moved to the tab itself, target/UI%/snap
+  readouts removed (already shown as top-bar chips / View menu / cell outline).
+  Keybinds were never at the bottom — menu bar only.
 - 2026-12-03 — belts render as constant-width segment quads + joint caps
   (`belt_polygons` in model.rs) instead of a miter offset polygon: the old
   `thick_polyline` spiked at the last point (wrap-around normal) and pinched at
