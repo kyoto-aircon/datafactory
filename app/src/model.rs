@@ -1,0 +1,487 @@
+//! Editor model: pure logic with no gpui types, so it is unit-testable headless.
+//!
+//! All graph semantics come from `datafactory-format` (the canonical layer).
+//! Machine positions are view state: they are kept OUT of the canonical graph
+//! and persisted in a sidecar `<file>.view.json`, which is interface-local and
+//! disposable — the format invariant "no rendering state in the format" holds.
+
+use datafactory_format::{Graph, Node, NodeId, NodeKind, PortRef};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const CELL_W: f32 = 120.0;
+pub const CELL_H: f32 = 88.0;
+pub const MACHINE_W: f32 = 76.0;
+pub const MACHINE_H: f32 = 52.0;
+pub const PORT_R: f32 = 10.0;
+pub const BELT_W: f32 = 6.0;
+
+/// World-space position of a machine's top-left corner (pre-zoom, pre-pan).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pos {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tool {
+    Select,
+    Stamp(NodeKind),
+    Connect,
+    Delete,
+}
+
+/// Sidecar view state. Never written into the canonical graph file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ViewState {
+    #[serde(default)]
+    pub positions: BTreeMap<NodeId, Pos>,
+}
+
+pub fn view_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_string_lossy().into_owned();
+    s.push_str(".view.json");
+    PathBuf::from(s)
+}
+
+pub fn kind_label(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Source => "Source",
+        NodeKind::Filter => "Filter",
+        NodeKind::Transform => "Transform",
+        NodeKind::Ai => "AI Node",
+        NodeKind::Sink => "Sink",
+    }
+}
+
+/// RGB hex used by the UI for each machine kind (mirrors prototype/index.html).
+pub fn kind_color(kind: &NodeKind) -> u32 {
+    match kind {
+        NodeKind::Source => 0x5d8a46,
+        NodeKind::Filter => 0xa08a2e,
+        NodeKind::Transform => 0xb06a1a,
+        NodeKind::Ai => 0x7a4fa0,
+        NodeKind::Sink => 0x3e6a7a,
+    }
+}
+
+pub fn kind_prefix(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Source => "src",
+        NodeKind::Filter => "flt",
+        NodeKind::Transform => "trn",
+        NodeKind::Ai => "ai",
+        NodeKind::Sink => "snk",
+    }
+}
+
+fn default_word(kind: &NodeKind) -> String {
+    match kind {
+        NodeKind::Source => "emit raw rows".to_string(),
+        NodeKind::Filter => "keep matching rows".to_string(),
+        NodeKind::Transform => "map each row".to_string(),
+        NodeKind::Ai => "describe what this machine does".to_string(),
+        NodeKind::Sink => "write the output".to_string(),
+    }
+}
+
+pub struct EditorModel {
+    pub graph: Graph,
+    pub positions: BTreeMap<NodeId, Pos>,
+    pub tool: Tool,
+    pub selected: Option<NodeId>,
+    pub connect_from: Option<NodeId>,
+    pub path: Option<PathBuf>,
+    pub status: String,
+    pub target: String,
+    pub input: String,
+    pub output: String,
+}
+
+impl EditorModel {
+    pub fn new_empty() -> Self {
+        EditorModel {
+            graph: Graph::new(),
+            positions: BTreeMap::new(),
+            tool: Tool::Select,
+            selected: None,
+            connect_from: None,
+            path: None,
+            status: "new factory — stamp machines from the toolbar, wire them with Connect".to_string(),
+            target: "javascript".to_string(),
+            input: "[]".to_string(),
+            output: String::new(),
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let graph = Graph::from_json(&text).map_err(|e| e.to_string())?;
+        let positions = std::fs::read_to_string(view_path(path))
+            .ok()
+            .and_then(|t| serde_json::from_str::<ViewState>(&t).ok())
+            .map(|v| v.positions)
+            .unwrap_or_else(|| auto_layout(&graph));
+        let mut m = Self::new_empty();
+        m.graph = graph;
+        m.positions = positions;
+        m.path = Some(path.to_path_buf());
+        m.status = format!("opened {}", path.display());
+        Ok(m)
+    }
+
+    /// Save the canonical graph to `path` and the view state to the sidecar.
+    pub fn save(&self) -> Result<(), String> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "no file path — start the app with a file argument or use Open".to_string())?;
+        let text = self.graph.to_json().map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        let vs = ViewState {
+            positions: self.positions.clone(),
+        };
+        if let Ok(v) = serde_json::to_string_pretty(&vs) {
+            let _ = std::fs::write(view_path(&path), v);
+        }
+        Ok(())
+    }
+
+    pub fn unique_id(&self, kind: &NodeKind) -> NodeId {
+        let prefix = kind_prefix(kind);
+        let mut n = 1;
+        loop {
+            let id = format!("{prefix}-{n}");
+            if !self.graph.nodes.contains_key(&id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn stamp(&mut self, kind: NodeKind, wx: f32, wy: f32) -> NodeId {
+        let id = self.unique_id(&kind);
+        let word = default_word(&kind);
+        self.graph
+            .add_node(Node {
+                id: id.clone(),
+                kind,
+                word,
+                contract: None,
+            })
+            .expect("unique id");
+        self.positions.insert(
+            id.clone(),
+            snap(Pos {
+                x: wx - MACHINE_W / 2.0,
+                y: wy - MACHINE_H / 2.0,
+            }),
+        );
+        self.selected = Some(id.clone());
+        self.status = format!("stamped {id} — select it and type to set its word");
+        id
+    }
+
+    pub fn connect(&mut self, from: &NodeId, to: &NodeId) -> Result<(), String> {
+        self.graph
+            .connect(
+                PortRef {
+                    node: from.clone(),
+                    port: "out".to_string(),
+                },
+                PortRef {
+                    node: to.clone(),
+                    port: "in".to_string(),
+                },
+            )
+            .map_err(|_| format!("belt {from} -> {to} already exists"))?;
+        self.status = format!("wired {from} -> {to}");
+        Ok(())
+    }
+
+    pub fn delete_node(&mut self, id: &NodeId) {
+        self.graph.nodes.remove(id);
+        self.graph
+            .belts
+            .retain(|b| b.from.node != *id && b.to.node != *id);
+        self.positions.remove(id);
+        if self.selected.as_deref() == Some(id.as_str()) {
+            self.selected = None;
+        }
+        if self.connect_from.as_deref() == Some(id.as_str()) {
+            self.connect_from = None;
+        }
+        self.status = format!("deleted {id}");
+    }
+
+    pub fn set_word(&mut self, id: &NodeId, word: String) {
+        if let Some(n) = self.graph.nodes.get_mut(id) {
+            n.word = word;
+        }
+    }
+
+    pub fn move_node(&mut self, id: &NodeId, pos: Pos) {
+        self.positions.insert(id.clone(), pos);
+    }
+
+    pub fn validate_status(&self) -> Result<(), String> {
+        datafactory_format::validate(&self.graph).map_err(|e| e.to_string())
+    }
+
+    /// Deterministic compile, same code path as the CLI. AI is never here.
+    pub fn compile(&mut self) -> Result<(), String> {
+        let code =
+            datafactory_compilers::compile(&self.graph, &self.target).map_err(|e| e.to_string())?;
+        self.output = code;
+        Ok(())
+    }
+
+    /// Run exactly what is saved on disk, through the same CLI code path.
+    pub fn run(&mut self) -> Result<(), String> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "save the factory first".to_string())?;
+        self.save()?;
+        let out = datafactory_cli::run_command(&[
+            "run".to_string(),
+            path.to_string_lossy().into_owned(),
+            self.target.clone(),
+            self.input.clone(),
+        ])
+        .map_err(|e| e.to_string())?;
+        self.output = out;
+        Ok(())
+    }
+}
+
+/* ---------- pure geometry (unit-tested) ---------- */
+
+pub fn snap(p: Pos) -> Pos {
+    Pos {
+        x: (p.x / CELL_W).round() * CELL_W,
+        y: (p.y / CELL_H).round() * CELL_H,
+    }
+}
+
+pub fn out_port(p: Pos) -> (f32, f32) {
+    (p.x + MACHINE_W, p.y + MACHINE_H / 2.0)
+}
+
+pub fn in_port(p: Pos) -> (f32, f32) {
+    (p.x, p.y + MACHINE_H / 2.0)
+}
+
+pub fn hit_machine(positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<NodeId> {
+    positions
+        .iter()
+        .filter(|(_, p)| {
+            wx >= p.x && wx <= p.x + MACHINE_W && wy >= p.y && wy <= p.y + MACHINE_H
+        })
+        .map(|(id, _)| id.clone())
+        .next()
+}
+
+/// Returns (node, is_out_port) when the world point is on a port dot.
+pub fn hit_port(positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<(NodeId, bool)> {
+    for (id, p) in positions {
+        let (ox, oy) = out_port(*p);
+        if (wx - ox).hypot(wy - oy) <= PORT_R {
+            return Some((id.clone(), true));
+        }
+        let (ix, iy) = in_port(*p);
+        if (wx - ix).hypot(wy - iy) <= PORT_R {
+            return Some((id.clone(), false));
+        }
+    }
+    None
+}
+
+pub fn screen_to_world(sx: f32, sy: f32, pan: (f32, f32), zoom: f32) -> (f32, f32) {
+    ((sx - pan.0) / zoom, (sy - pan.1) / zoom)
+}
+
+pub fn world_to_screen(wx: f32, wy: f32, pan: (f32, f32), zoom: f32) -> (f32, f32) {
+    (wx * zoom + pan.0, wy * zoom + pan.1)
+}
+
+/// Sampled cubic bezier from out-port to in-port with horizontal handles.
+pub fn belt_points(p1: (f32, f32), p2: (f32, f32)) -> Vec<(f32, f32)> {
+    let dx = ((p2.0 - p1.0).abs() * 0.5).max(48.0);
+    let c1 = (p1.0 + dx, p1.1);
+    let c2 = (p2.0 - dx, p2.1);
+    (0..=16)
+        .map(|i| {
+            let t = i as f32 / 16.0;
+            let mt = 1.0 - t;
+            let x = mt * mt * mt * p1.0 + 3.0 * mt * mt * t * c1.0 + 3.0 * mt * t * t * c2.0 + t * t * t * p2.0;
+            let y = mt * mt * mt * p1.1 + 3.0 * mt * mt * t * c1.1 + 3.0 * mt * t * t * c2.1 + t * t * t * p2.1;
+            (x, y)
+        })
+        .collect()
+}
+
+/// Offset polygon around a polyline (miter joins), for filling a thick belt.
+pub fn thick_polyline(points: &[(f32, f32)], width: f32) -> Vec<(f32, f32)> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    let half = width / 2.0;
+    let mut left = Vec::with_capacity(points.len());
+    let mut right = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        let prev = points[i.saturating_sub(1)];
+        let next = points[((i + 1) % points.len()).min(points.len() - 1)];
+        let dx = next.0 - prev.0;
+        let dy = next.1 - prev.1;
+        let len = dx.hypot(dy).max(1e-6);
+        let nx = -dy / len;
+        let ny = dx / len;
+        left.push((points[i].0 + nx * half, points[i].1 + ny * half));
+        right.push((points[i].0 - nx * half, points[i].1 - ny * half));
+    }
+    left.into_iter().chain(right.into_iter().rev()).collect()
+}
+
+/// Deterministic layout when no sidecar exists: topological depth → column.
+pub fn auto_layout(graph: &Graph) -> BTreeMap<NodeId, Pos> {
+    let order = datafactory_compilers::topo_order(graph);
+    let mut depth: BTreeMap<&str, i32> = BTreeMap::new();
+    for id in &order {
+        let d = graph
+            .belts
+            .iter()
+            .filter(|b| b.to.node == *id)
+            .map(|b| depth.get(b.from.node.as_str()).copied().unwrap_or(0) + 1)
+            .max()
+            .unwrap_or(0);
+        depth.insert(id, d);
+    }
+    let mut per_col: BTreeMap<i32, i32> = BTreeMap::new();
+    let mut positions = BTreeMap::new();
+    for id in &order {
+        let d = *depth.get(id.as_str()).unwrap_or(&0);
+        let row = per_col.entry(d).or_insert(0);
+        positions.insert(
+            id.clone(),
+            Pos {
+                x: 40.0 + d as f32 * (CELL_W + 40.0),
+                y: 40.0 + *row as f32 * (CELL_H + 24.0),
+            },
+        );
+        *row += 1;
+    }
+    positions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_rounds_to_grid() {
+        assert_eq!(snap(Pos { x: 130.0, y: 90.0 }), Pos { x: 120.0, y: 88.0 });
+        assert_eq!(snap(Pos { x: 0.0, y: 0.0 }), Pos { x: 0.0, y: 0.0 });
+    }
+
+    #[test]
+    fn hit_machine_and_ports() {
+        let mut pos = BTreeMap::new();
+        pos.insert("a".to_string(), Pos { x: 0.0, y: 0.0 });
+        assert_eq!(hit_machine(&pos, 10.0, 10.0), Some("a".to_string()));
+        assert_eq!(hit_machine(&pos, 200.0, 10.0), None);
+        assert_eq!(hit_port(&pos, MACHINE_W, MACHINE_H / 2.0), Some(("a".to_string(), true)));
+        assert_eq!(hit_port(&pos, 0.0, MACHINE_H / 2.0), Some(("a".to_string(), false)));
+        assert_eq!(hit_port(&pos, 40.0, 26.0), None);
+    }
+
+    #[test]
+    fn screen_world_round_trip() {
+        let pan = (30.0, -10.0);
+        let zoom = 1.5;
+        let (wx, wy) = (200.0, 80.0);
+        let (sx, sy) = world_to_screen(wx, wy, pan, zoom);
+        let (bx, by) = screen_to_world(sx, sy, pan, zoom);
+        assert!((bx - wx).abs() < 1e-4 && (by - wy).abs() < 1e-4);
+    }
+
+    #[test]
+    fn belt_points_endpoints_and_monotone_progress() {
+        let pts = belt_points((0.0, 0.0), (300.0, 100.0));
+        assert_eq!(pts.len(), 17);
+        assert_eq!(pts[0], (0.0, 0.0));
+        assert_eq!(pts[16], (300.0, 100.0));
+        for w in pts.windows(2) {
+            assert!(w[1].0 >= w[0].0 - 1e-4, "x should not go backwards");
+        }
+    }
+
+    #[test]
+    fn thick_polyline_brackets_the_line() {
+        let pts = vec![(0.0, 0.0), (100.0, 0.0)];
+        let poly = thick_polyline(&pts, 6.0);
+        assert_eq!(poly.len(), 4);
+        assert!(poly.iter().any(|p| (p.1 - 3.0).abs() < 1e-4));
+        assert!(poly.iter().any(|p| (p.1 + 3.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn stamp_connect_delete_through_the_format() {
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 300.0, 44.0);
+        assert!(m.connect(&a, &b).is_ok());
+        assert!(m.connect(&a, &b).is_err(), "duplicate belt rejected");
+        assert_eq!(m.graph.belts.len(), 1);
+        assert!(m.validate_status().is_ok());
+        m.delete_node(&a);
+        assert_eq!(m.graph.belts.len(), 0);
+        assert!(m.graph.nodes.get(&a).is_none());
+    }
+
+    #[test]
+    fn unverified_ai_node_blocks_validation() {
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let ai = m.stamp(NodeKind::Ai, 300.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 540.0, 44.0);
+        m.connect(&a, &ai).unwrap();
+        m.connect(&ai, &b).unwrap();
+        assert!(m.validate_status().is_err());
+        assert!(m.compile().is_err(), "unverified AI node blocks compile");
+    }
+
+    #[test]
+    fn save_and_open_round_trip_keeps_positions_in_sidecar_not_graph() {
+        let dir = std::env::temp_dir().join(format!("df-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("factory.json");
+        let mut m = EditorModel::new_empty();
+        m.path = Some(f.clone());
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        m.save().unwrap();
+        // canonical file holds no positions
+        let raw = std::fs::read_to_string(&f).unwrap();
+        assert!(!raw.contains("positions"));
+        assert!(raw.contains("format_version"));
+        // sidecar holds them
+        assert!(view_path(&f).exists());
+        let m2 = EditorModel::open(&f).unwrap();
+        assert_eq!(m2.positions.get(&a), m.positions.get(&a));
+        assert_eq!(m2.graph.nodes.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auto_layout_orders_by_depth() {
+        let mut g = Graph::new();
+        g.add_node(Node { id: "s".into(), kind: NodeKind::Source, word: "s".into(), contract: None }).unwrap();
+        g.add_node(Node { id: "t".into(), kind: NodeKind::Transform, word: "t".into(), contract: None }).unwrap();
+        g.add_node(Node { id: "k".into(), kind: NodeKind::Sink, word: "k".into(), contract: None }).unwrap();
+        g.connect(PortRef { node: "s".into(), port: "out".into() }, PortRef { node: "t".into(), port: "in".into() }).unwrap();
+        g.connect(PortRef { node: "t".into(), port: "out".into() }, PortRef { node: "k".into(), port: "in".into() }).unwrap();
+        let pos = auto_layout(&g);
+        assert!(pos["s"].x < pos["t"].x && pos["t"].x < pos["k"].x);
+    }
+}

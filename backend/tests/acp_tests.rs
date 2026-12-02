@@ -2,7 +2,7 @@ use datafactory_backend::{
     extract_implementation, read_message, write_message, AcpAgent, Agent, AgentConfig,
 };
 use datafactory_format::{Example, TestCase};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::io::Cursor;
 
 /// A mock ACP agent as a python3 script: Content-Length-framed JSON-RPC over
