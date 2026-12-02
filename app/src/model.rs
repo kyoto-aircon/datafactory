@@ -1,0 +1,1331 @@
+//! Editor model: pure logic with no gpui types, so it is unit-testable headless.
+//!
+//! All graph semantics come from `datafactory-format` (the canonical layer).
+//! Machine positions are view state: they are kept OUT of the canonical graph
+//! and persisted in a sidecar `<file>.view.json`, which is interface-local and
+//! disposable — the format invariant "no rendering state in the format" holds.
+
+use crate::theme::{ThemeId, default_theme};
+use datafactory_format::{Graph, Node, NodeId, NodeKind, PortRef};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const CELL_W: f32 = 120.0;
+pub const CELL_H: f32 = 88.0;
+pub const MACHINE_W: f32 = 76.0;
+pub const MACHINE_H: f32 = 52.0;
+pub const PORT_R: f32 = 10.0;
+pub const BELT_W: f32 = 6.0;
+
+/// UI scale (chrome only — the stage keeps its own wheel zoom). Applied as the
+/// gpui window rem size; all gpui shorthands (`px_*`, `p_*`, `gap_*`, `text_*`)
+/// are rem-based, so this scales the whole UI like zooming a web page.
+pub const REM_BASE: f32 = 16.0;
+pub const MIN_UI_SCALE: f32 = 0.5;
+pub const MAX_UI_SCALE: f32 = 2.5;
+pub const UI_SCALE_STEP: f32 = 1.25;
+
+/// World-space position of a machine's top-left corner (pre-zoom, pre-pan).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pos {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tool {
+    Select,
+    Stamp(NodeKind),
+    Connect,
+    Delete,
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Sidecar view state. Never written into the canonical graph file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewState {
+    #[serde(default)]
+    pub positions: BTreeMap<NodeId, Pos>,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_true")]
+    pub show_output: bool,
+    #[serde(default = "default_true")]
+    pub show_inspector: bool,
+    /// UI theme (see `theme.rs`). Sidecars written before themes existed
+    /// default to the default theme (pixel).
+    #[serde(default = "default_theme")]
+    pub theme: ThemeId,
+    /// Natural scrolling: `None` = follow the system, `Some(true/false)` =
+    /// on/off. Sidecars written before this field existed get `None` (system).
+    #[serde(default)]
+    pub natural_scroll: Option<bool>,
+    /// Snap machine placement to the grid. Off by default (free placement);
+    /// sidecars written before this field existed get `false`.
+    #[serde(default)]
+    pub snap_to_grid: bool,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        ViewState {
+            positions: BTreeMap::new(),
+            ui_scale: default_ui_scale(),
+            show_output: true,
+            show_inspector: true,
+            theme: default_theme(),
+            natural_scroll: None,
+            snap_to_grid: false,
+        }
+    }
+}
+
+pub fn view_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_string_lossy().into_owned();
+    s.push_str(".view.json");
+    PathBuf::from(s)
+}
+
+pub fn kind_label(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Source => "Source",
+        NodeKind::Filter => "Filter",
+        NodeKind::Transform => "Transform",
+        NodeKind::Ai => "AI Node",
+        NodeKind::Sink => "Sink",
+    }
+}
+
+pub fn kind_prefix(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Source => "src",
+        NodeKind::Filter => "flt",
+        NodeKind::Transform => "trn",
+        NodeKind::Ai => "ai",
+        NodeKind::Sink => "snk",
+    }
+}
+
+fn default_word(kind: &NodeKind) -> String {
+    match kind {
+        NodeKind::Source => "emit raw rows".to_string(),
+        NodeKind::Filter => "keep matching rows".to_string(),
+        NodeKind::Transform => "map each row".to_string(),
+        NodeKind::Ai => "describe what this machine does".to_string(),
+        NodeKind::Sink => "write the output".to_string(),
+    }
+}
+
+pub struct EditorModel {
+    pub graph: Graph,
+    pub positions: BTreeMap<NodeId, Pos>,
+    pub tool: Tool,
+    pub selected: Option<NodeId>,
+    pub connect_from: Option<NodeId>,
+    pub path: Option<PathBuf>,
+    pub status: String,
+    pub target: String,
+    pub input: String,
+    pub output: String,
+    pub ui_scale: f32,
+    pub show_output: bool,
+    pub show_inspector: bool,
+    pub theme: ThemeId,
+    pub natural_scroll: Option<bool>,
+    pub snap_to_grid: bool,
+    /// Unsaved-changes marker (drives the tab `*` and the close confirm strip).
+    pub dirty: bool,
+}
+
+impl EditorModel {
+    pub fn new_empty() -> Self {
+        EditorModel {
+            graph: Graph::new(),
+            positions: BTreeMap::new(),
+            tool: Tool::Select,
+            selected: None,
+            connect_from: None,
+            path: None,
+            status: "new factory — stamp machines from the top bar, wire them with Connect".to_string(),
+            target: "javascript".to_string(),
+            input: "[]".to_string(),
+            output: String::new(),
+            ui_scale: default_ui_scale(),
+            show_output: true,
+            show_inspector: true,
+            theme: default_theme(),
+            natural_scroll: None,
+            snap_to_grid: false,
+            dirty: false,
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let graph = Graph::from_json(&text).map_err(|e| e.to_string())?;
+        let sidecar = std::fs::read_to_string(view_path(path))
+            .ok()
+            .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
+        let (positions, ui_scale, show_output, show_inspector, theme, natural_scroll, snap) =
+            match sidecar {
+                Some(v) => (
+                    v.positions,
+                    v.ui_scale,
+                    v.show_output,
+                    v.show_inspector,
+                    v.theme,
+                    v.natural_scroll,
+                    v.snap_to_grid,
+                ),
+                None => (
+                    auto_layout(&graph),
+                    default_ui_scale(),
+                    true,
+                    true,
+                    default_theme(),
+                    None,
+                    false,
+                ),
+            };
+        let mut m = Self::new_empty();
+        m.graph = graph;
+        m.positions = positions;
+        m.ui_scale = ui_scale;
+        m.show_output = show_output;
+        m.show_inspector = show_inspector;
+        m.theme = theme;
+        m.natural_scroll = natural_scroll;
+        m.snap_to_grid = snap;
+        m.path = Some(path.to_path_buf());
+        m.status = format!("opened {}", path.display());
+        m.dirty = false;
+        Ok(m)
+    }
+
+    /// Save the canonical graph to `path` and the view state to the sidecar.
+    pub fn save(&mut self) -> Result<(), String> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "no file path — start the app with a file argument or use Open".to_string())?;
+        let text = self.graph.to_json().map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        self.dirty = false;
+        let vs = ViewState {
+            positions: self.positions.clone(),
+            ui_scale: self.ui_scale,
+            show_output: self.show_output,
+            show_inspector: self.show_inspector,
+            theme: self.theme,
+            natural_scroll: self.natural_scroll,
+            snap_to_grid: self.snap_to_grid,
+        };
+        if let Ok(v) = serde_json::to_string_pretty(&vs) {
+            let _ = std::fs::write(view_path(&path), v);
+        }
+        Ok(())
+    }
+
+    /// Save to a specific path (Save As for untitled docs), then behave as saved.
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        self.path = Some(path);
+        let r = self.save();
+        if r.is_ok() {
+            self.dirty = false;
+        }
+        r
+    }
+
+    pub fn unique_id(&self, kind: &NodeKind) -> NodeId {
+        let prefix = kind_prefix(kind);
+        let mut n = 1;
+        loop {
+            let id = format!("{prefix}-{n}");
+            if !self.graph.nodes.contains_key(&id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn stamp(&mut self, kind: NodeKind, wx: f32, wy: f32) -> NodeId {
+        let id = self.unique_id(&kind);
+        let word = default_word(&kind);
+        self.graph
+            .add_node(Node {
+                id: id.clone(),
+                kind,
+                word,
+                contract: None,
+            })
+            .expect("unique id");
+        // snap only when the setting is on; otherwise free placement centered on cursor
+        let raw = Pos {
+            x: wx - MACHINE_W / 2.0,
+            y: wy - MACHINE_H / 2.0,
+        };
+        self.positions
+            .insert(id.clone(), if self.snap_to_grid { snap(raw) } else { raw });
+        self.selected = Some(id.clone());
+        self.dirty = true;
+        self.status = format!("stamped {id} — select it and type to set its word");
+        id
+    }
+
+    pub fn connect(&mut self, from: &NodeId, to: &NodeId) -> Result<(), String> {
+        self.graph
+            .connect(
+                PortRef {
+                    node: from.clone(),
+                    port: "out".to_string(),
+                },
+                PortRef {
+                    node: to.clone(),
+                    port: "in".to_string(),
+                },
+            )
+            .map_err(|_| format!("belt {from} -> {to} already exists"))?;
+        self.dirty = true;
+        self.status = format!("wired {from} -> {to}");
+        Ok(())
+    }
+
+    pub fn delete_node(&mut self, id: &NodeId) {
+        self.graph.nodes.remove(id);
+        self.graph
+            .belts
+            .retain(|b| b.from.node != *id && b.to.node != *id);
+        self.positions.remove(id);
+        if self.selected.as_deref() == Some(id.as_str()) {
+            self.selected = None;
+        }
+        if self.connect_from.as_deref() == Some(id.as_str()) {
+            self.connect_from = None;
+        }
+        self.dirty = true;
+        self.status = format!("deleted {id}");
+    }
+
+    pub fn set_word(&mut self, id: &NodeId, word: String) {
+        if let Some(n) = self.graph.nodes.get_mut(id) {
+            n.word = word;
+            self.dirty = true;
+        }
+    }
+
+    pub fn move_node(&mut self, id: &NodeId, pos: Pos) {
+        self.positions.insert(id.clone(), pos);
+        self.dirty = true;
+    }
+
+    pub fn validate_status(&self) -> Result<(), String> {
+        datafactory_format::validate(&self.graph).map_err(|e| e.to_string())
+    }
+
+    /// Deterministic compile, same code path as the CLI. AI is never here.
+    pub fn compile(&mut self) -> Result<(), String> {
+        let code =
+            datafactory_compilers::compile(&self.graph, &self.target).map_err(|e| e.to_string())?;
+        self.output = code;
+        Ok(())
+    }
+
+    /// Run exactly what is saved on disk, through the same CLI code path.
+    pub fn run(&mut self) -> Result<(), String> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "save the factory first".to_string())?;
+        self.save()?;
+        let out = datafactory_cli::run_command(&[
+            "run".to_string(),
+            path.to_string_lossy().into_owned(),
+            self.target.clone(),
+            self.input.clone(),
+        ])
+        .map_err(|e| e.to_string())?;
+        self.output = out;
+        Ok(())
+    }
+}
+
+/* ---------- pure geometry (unit-tested) ---------- */
+
+pub fn clamp_ui_scale(s: f32) -> f32 {
+    s.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+}
+
+/// One UI-scale step up (x1.25) or down (/1.25), clamped to [MIN, MAX].
+pub fn step_ui_scale(s: f32, up: bool) -> f32 {
+    let next = if up { s * UI_SCALE_STEP } else { s / UI_SCALE_STEP };
+    clamp_ui_scale(next)
+}
+
+/// The gpui window rem size for a given UI scale.
+pub fn rem_px(ui_scale: f32) -> f32 {
+    REM_BASE * clamp_ui_scale(ui_scale)
+}
+
+/// The OS-level "natural scrolling" preference, resolved once and cached.
+/// macOS: `defaults read -g com.apple.swipescrolldirection` (1 = natural; the key
+/// is absent by default and macOS ships with natural ON, so a missing key = true).
+/// Windows/Linux have no user-facing wheel-direction preference → false.
+pub fn system_natural_scroll() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("defaults")
+                .args(["read", "-g", "com.apple.swipescrolldirection"])
+                .output()
+                .ok()
+                .map(|o| {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    if o.status.success() {
+                        !txt.trim().ends_with('0')
+                    } else {
+                        true // key absent: macOS default is natural on
+                    }
+                })
+                .unwrap_or(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    })
+}
+
+/// Resolve the tri-state setting: `None` = follow the system.
+pub fn effective_natural_scroll(setting: Option<bool>) -> bool {
+    setting.unwrap_or_else(system_natural_scroll)
+}
+
+/// Stage zoom after a wheel event. `delta_y` > 0 = scroll down. Traditional
+/// direction: scroll up zooms in; natural inverts that (see docs/UI.md).
+pub fn wheel_zoom(zoom: f32, delta_y: f32, natural_scroll: Option<bool>) -> f32 {
+    let dy = if effective_natural_scroll(natural_scroll) {
+        -delta_y
+    } else {
+        delta_y
+    };
+    (zoom * (1.0 - dy * 0.0015)).clamp(0.3, 2.5)
+}
+
+pub fn snap(p: Pos) -> Pos {
+    Pos {
+        x: (p.x / CELL_W).round() * CELL_W,
+        y: (p.y / CELL_H).round() * CELL_H,
+    }
+}
+
+/// The grid cell index containing a world point (cells are anchored at 0,0).
+pub fn cell_of(wx: f32, wy: f32) -> (i64, i64) {
+    ((wx / CELL_W).floor() as i64, (wy / CELL_H).floor() as i64)
+}
+
+/// Adaptive grid-line step in cells: powers of two that keep on-screen line
+/// spacing >= ~44px, so the grid never turns to mush when zoomed out.
+pub fn grid_step(cell_world: f32, zoom: f32) -> i64 {
+    let mut step = 1i64;
+    while cell_world * zoom * (step as f32) < 44.0 {
+        step *= 2;
+    }
+    step
+}
+
+pub fn out_port(p: Pos) -> (f32, f32) {
+    (p.x + MACHINE_W, p.y + MACHINE_H / 2.0)
+}
+
+pub fn in_port(p: Pos) -> (f32, f32) {
+    (p.x, p.y + MACHINE_H / 2.0)
+}
+
+pub fn hit_machine(positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<NodeId> {
+    positions
+        .iter()
+        .filter(|(_, p)| {
+            wx >= p.x && wx <= p.x + MACHINE_W && wy >= p.y && wy <= p.y + MACHINE_H
+        })
+        .map(|(id, _)| id.clone())
+        .next()
+}
+
+/// Returns (node, is_out_port) when the world point is on a port dot.
+pub fn hit_port(positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<(NodeId, bool)> {
+    for (id, p) in positions {
+        let (ox, oy) = out_port(*p);
+        if (wx - ox).hypot(wy - oy) <= PORT_R {
+            return Some((id.clone(), true));
+        }
+        let (ix, iy) = in_port(*p);
+        if (wx - ix).hypot(wy - iy) <= PORT_R {
+            return Some((id.clone(), false));
+        }
+    }
+    None
+}
+
+pub fn screen_to_world(sx: f32, sy: f32, pan: (f32, f32), zoom: f32) -> (f32, f32) {
+    ((sx - pan.0) / zoom, (sy - pan.1) / zoom)
+}
+
+pub fn world_to_screen(wx: f32, wy: f32, pan: (f32, f32), zoom: f32) -> (f32, f32) {
+    (wx * zoom + pan.0, wy * zoom + pan.1)
+}
+
+/// Sampled cubic bezier from out-port to in-port with horizontal handles.
+pub fn belt_points(p1: (f32, f32), p2: (f32, f32)) -> Vec<(f32, f32)> {
+    let dx = ((p2.0 - p1.0).abs() * 0.5).max(48.0);
+    let c1 = (p1.0 + dx, p1.1);
+    let c2 = (p2.0 - dx, p2.1);
+    (0..=16)
+        .map(|i| {
+            let t = i as f32 / 16.0;
+            let mt = 1.0 - t;
+            let x = mt * mt * mt * p1.0 + 3.0 * mt * mt * t * c1.0 + 3.0 * mt * t * t * c2.0 + t * t * t * p2.0;
+            let y = mt * mt * mt * p1.1 + 3.0 * mt * mt * t * c1.1 + 3.0 * mt * t * t * c2.1 + t * t * t * p2.1;
+            (x, y)
+        })
+        .collect()
+}
+
+/// One constant-width belt segment as a closed 4-corner quad polygon.
+pub fn seg_quad(a: (f32, f32), b: (f32, f32), half: f32) -> [(f32, f32); 4] {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy).max(1e-6);
+    let nx = -dy / len * half;
+    let ny = dx / len * half;
+    [
+        (a.0 + nx, a.1 + ny),
+        (b.0 + nx, b.1 + ny),
+        (b.0 - nx, b.1 - ny),
+        (a.0 - nx, a.1 - ny),
+    ]
+}
+
+/// Joint cap at `p`: a filled polygon — square in the pixel theme, otherwise a
+/// `sides`-gon approximating a disc of radius `half`.
+pub fn cap_polygon(p: (f32, f32), half: f32, sides: u32, pixel: bool) -> Vec<(f32, f32)> {
+    if pixel {
+        return vec![
+            (p.0 - half, p.1 - half),
+            (p.0 + half, p.1 - half),
+            (p.0 + half, p.1 + half),
+            (p.0 - half, p.1 + half),
+        ];
+    }
+    (0..sides.max(3))
+        .map(|i| {
+            let ang = i as f32 / sides.max(3) as f32 * std::f32::consts::TAU;
+            (p.0 + ang.cos() * half, p.1 + ang.sin() * half)
+        })
+        .collect()
+}
+
+/// A belt as filled polygons: one constant-width quad per centerline segment
+/// plus a cap at every joint, so the cable is exactly `width` thick everywhere
+/// (a miter offset polygon pinches at joints and spikes at the ends).
+pub fn belt_polygons(points: &[(f32, f32)], width: f32, pixel: bool) -> Vec<Vec<(f32, f32)>> {
+    let half = width / 2.0;
+    let mut out = Vec::new();
+    for w in points.windows(2) {
+        let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        if len > 1e-6 {
+            out.push(seg_quad(w[0], w[1], half).to_vec());
+        }
+    }
+    for p in points {
+        out.push(cap_polygon(*p, half, 12, pixel));
+    }
+    out
+}
+
+/// Deterministic layout when no sidecar exists: topological depth → column.
+pub fn auto_layout(graph: &Graph) -> BTreeMap<NodeId, Pos> {
+    let order = datafactory_compilers::topo_order(graph);
+    let mut depth: BTreeMap<&str, i32> = BTreeMap::new();
+    for id in &order {
+        let d = graph
+            .belts
+            .iter()
+            .filter(|b| b.to.node == *id)
+            .map(|b| depth.get(b.from.node.as_str()).copied().unwrap_or(0) + 1)
+            .max()
+            .unwrap_or(0);
+        depth.insert(id, d);
+    }
+    let mut per_col: BTreeMap<i32, i32> = BTreeMap::new();
+    let mut positions = BTreeMap::new();
+    for id in &order {
+        let d = *depth.get(id.as_str()).unwrap_or(&0);
+        let row = per_col.entry(d).or_insert(0);
+        positions.insert(
+            id.clone(),
+            Pos {
+                x: 40.0 + d as f32 * (CELL_W + 40.0),
+                y: 40.0 + *row as f32 * (CELL_H + 24.0),
+            },
+        );
+        *row += 1;
+    }
+    positions
+}
+
+
+/* ---------- workspace: files, folders, tabs (pure, unit-tested) ---------- */
+
+/// What a file opens as: a factory iff it parses as a canonical graph JSON,
+/// otherwise a plain text document. No extension rules — the graph is the
+/// source of truth.
+pub fn classify_text(text: &str) -> DocKind {
+    if Graph::from_json(text).is_ok() {
+        DocKind::Factory
+    } else {
+        DocKind::Text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocKind {
+    Factory,
+    Text,
+}
+
+/// A parked (non-active) open document. The active tab is `Doc::Active` — its
+/// live state is checked out into the view so the existing editor code keeps
+/// working unchanged.
+pub enum Doc {
+    Factory(Box<EditorModel>),
+    Text(TextDoc),
+    /// Placeholder for the active tab (state lives in `FactoryView`).
+    Active,
+}
+
+impl Doc {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Doc::Factory(m) => m.path.as_deref(),
+            Doc::Text(t) => t.path.as_deref(),
+            Doc::Active => None,
+        }
+    }
+}
+
+/// A plain-text document tab.
+pub struct TextDoc {
+    pub path: Option<PathBuf>,
+    pub content: String,
+    pub dirty: bool,
+}
+
+impl TextDoc {
+    pub fn untitled() -> Self {
+        TextDoc {
+            path: None,
+            content: String::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn new(path: PathBuf, content: String) -> Self {
+        TextDoc {
+            path: Some(path),
+            content,
+            dirty: false,
+        }
+    }
+
+    /// Lite editing (same model as node words): append one char.
+    pub fn type_char(&mut self, c: char) {
+        self.content.push(c);
+        self.dirty = true;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.content.pop().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let p = self
+            .path
+            .clone()
+            .ok_or_else(|| "untitled — use Save As (pick a path)".to_string())?;
+        std::fs::write(&p, &self.content).map_err(|e| format!("write {}: {e}", p.display()))?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        self.path = Some(path);
+        self.save()
+    }
+}
+
+/// Outcome of trying to close a tab. (Used by tests; the view checks the
+/// live active tab's dirty flag and calls `close_tab_force` directly.)
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTab {
+    Closed,
+    /// Tab is dirty — confirm first (inline strip, never a modal).
+    NeedsConfirm,
+}
+
+/// The app workspace: open documents (tabs), optional project folder, and
+/// session-only chrome (tree/tab visibility, expanded dirs, agent config).
+pub struct Workspace {
+    /// Project root when opened as a folder.
+    pub root: Option<PathBuf>,
+    pub docs: Vec<Doc>,
+    /// Parallel to `docs` (the active entry is `Doc::Active` but keeps its kind).
+    pub kinds: Vec<DocKind>,
+    pub active: usize,
+    pub show_tree: bool,
+    pub show_tabs: bool,
+    /// Expanded directories in the project tree (session-only).
+    pub expanded: std::collections::BTreeSet<PathBuf>,
+    /// Path to an ACP agent config JSON (session-only; never in graph/sidecar).
+    pub agent_config: Option<PathBuf>,
+}
+
+impl Workspace {
+    pub fn new() -> Self {
+        Workspace {
+            root: None,
+            docs: Vec::new(),
+            kinds: Vec::new(),
+            active: 0,
+            show_tree: true,
+            show_tabs: true,
+            expanded: std::collections::BTreeSet::new(),
+            agent_config: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    pub fn kind(&self, i: usize) -> DocKind {
+        self.kinds[i]
+    }
+
+    /// Open a file as a document tab (factory iff it parses as a graph).
+    /// If the file is already open, just point `active` at it.
+    pub fn open_file(&mut self, path: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if let Some(i) = self.docs.iter().position(|d| d.path() == Some(path)) {
+            self.active = i;
+            return Ok(());
+        }
+        let (doc, kind) = match classify_text(&text) {
+            DocKind::Factory => (
+                Doc::Factory(Box::new(EditorModel::open(path)?)),
+                DocKind::Factory,
+            ),
+            DocKind::Text => (Doc::Text(TextDoc::new(path.to_path_buf(), text)), DocKind::Text),
+        };
+        self.docs.push(doc);
+        self.kinds.push(kind);
+        self.active = self.docs.len() - 1;
+        Ok(())
+    }
+
+    /// Open a folder as a project (tree sidebar appears).
+    pub fn open_folder(&mut self, dir: &Path) -> Result<(), String> {
+        if !dir.is_dir() {
+            return Err(format!("not a directory: {}", dir.display()));
+        }
+        self.root = Some(dir.to_path_buf());
+        self.expanded.insert(dir.to_path_buf());
+        Ok(())
+    }
+
+    /// CLI-arg entry: file or folder.
+    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        if path.is_dir() {
+            self.open_folder(path)
+        } else {
+            self.open_file(path)
+        }
+    }
+
+    /// Push a new untitled factory tab and make it active.
+    pub fn new_factory_tab(&mut self) {
+        let mut m = EditorModel::new_empty();
+        m.dirty = true; // unsaved until Save As
+        self.docs.push(Doc::Factory(Box::new(m)));
+        self.kinds.push(DocKind::Factory);
+        self.active = self.docs.len() - 1;
+    }
+
+    /// Push a converted graph as an unsaved factory tab and make it active.
+    pub fn push_converted(&mut self, graph: Graph, source_name: &str) {
+        let mut m = EditorModel::new_empty();
+        m.graph = graph;
+        m.positions = auto_layout(&m.graph);
+        m.path = None;
+        m.dirty = true;
+        m.status = format!(
+            "converted from {source_name} — unsaved; Save (Ctrl+S) to write it to a file"
+        );
+        self.docs.push(Doc::Factory(Box::new(m)));
+        self.kinds.push(DocKind::Factory);
+        self.active = self.docs.len() - 1;
+    }
+
+    pub fn dirty(&self, i: usize) -> bool {
+        match &self.docs[i] {
+            Doc::Factory(m) => m.dirty,
+            Doc::Text(t) => t.dirty,
+            Doc::Active => false, // live state lives in the view; the view checks it
+        }
+    }
+
+    /// Tab label: file name, or "untitled".
+    pub fn tab_name(&self, i: usize) -> String {
+        match &self.docs[i] {
+            Doc::Factory(m) => m
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled factory".to_string()),
+            Doc::Text(t) => t
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled text".to_string()),
+            Doc::Active => "…".to_string(),
+        }
+    }
+
+    /// Close tab `i` if it is clean; report `NeedsConfirm` when dirty.
+    /// Adjusts `active` after removal.
+    #[cfg(test)]
+    pub fn close_tab(&mut self, i: usize) -> CloseTab {
+        if self.dirty(i) {
+            return CloseTab::NeedsConfirm;
+        }
+        self.close_tab_force(i);
+        CloseTab::Closed
+    }
+
+    /// Close without asking (after a confirm-strip "Don't save").
+    pub fn close_tab_force(&mut self, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        self.docs.remove(i);
+        self.kinds.remove(i);
+        if self.docs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.docs.len() {
+            self.active = self.docs.len() - 1;
+        } else if self.active > i {
+            self.active -= 1;
+        }
+    }
+}
+
+/// One row of the project tree sidebar.
+pub struct TreeEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+}
+
+/// Names never shown in the tree.
+fn tree_skip(name: &str) -> bool {
+    name.starts_with('.') || name == "target" || name == "node_modules"
+}
+
+/// Recursive listing of `root` following `expanded` (the root itself is always
+/// expanded). Dirs first, then files, each alphabetically (case-insensitive).
+pub fn scan_tree(root: &Path, expanded: &std::collections::BTreeSet<PathBuf>) -> Vec<TreeEntry> {
+    let mut out = Vec::new();
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        expanded: &std::collections::BTreeSet<PathBuf>,
+        out: &mut Vec<TreeEntry>,
+    ) {
+        let mut entries: Vec<(String, PathBuf, bool)> = match std::fs::read_dir(dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let is_dir = p.is_dir();
+                    (name, p, is_dir)
+                })
+                .filter(|(name, _, _)| !tree_skip(name))
+                .collect(),
+            Err(_) => return,
+        };
+        entries.sort_by(|a, b| {
+            b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        for (name, path, is_dir) in entries {
+            out.push(TreeEntry {
+                path: path.clone(),
+                name,
+                depth,
+                is_dir,
+            });
+            if is_dir && expanded.contains(&path) {
+                walk(&path, depth + 1, expanded, out);
+            }
+        }
+    }
+    walk(root, 0, expanded, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_rounds_to_grid() {
+        assert_eq!(snap(Pos { x: 130.0, y: 90.0 }), Pos { x: 120.0, y: 88.0 });
+        assert_eq!(snap(Pos { x: 0.0, y: 0.0 }), Pos { x: 0.0, y: 0.0 });
+    }
+
+    #[test]
+    fn hit_machine_and_ports() {
+        let mut pos = BTreeMap::new();
+        pos.insert("a".to_string(), Pos { x: 0.0, y: 0.0 });
+        assert_eq!(hit_machine(&pos, 10.0, 10.0), Some("a".to_string()));
+        assert_eq!(hit_machine(&pos, 200.0, 10.0), None);
+        assert_eq!(hit_port(&pos, MACHINE_W, MACHINE_H / 2.0), Some(("a".to_string(), true)));
+        assert_eq!(hit_port(&pos, 0.0, MACHINE_H / 2.0), Some(("a".to_string(), false)));
+        assert_eq!(hit_port(&pos, 40.0, 26.0), None);
+    }
+
+    #[test]
+    fn screen_world_round_trip() {
+        let pan = (30.0, -10.0);
+        let zoom = 1.5;
+        let (wx, wy) = (200.0, 80.0);
+        let (sx, sy) = world_to_screen(wx, wy, pan, zoom);
+        let (bx, by) = screen_to_world(sx, sy, pan, zoom);
+        assert!((bx - wx).abs() < 1e-4 && (by - wy).abs() < 1e-4);
+    }
+
+    #[test]
+    fn belt_points_endpoints_and_monotone_progress() {
+        let pts = belt_points((0.0, 0.0), (300.0, 100.0));
+        assert_eq!(pts.len(), 17);
+        assert_eq!(pts[0], (0.0, 0.0));
+        assert_eq!(pts[16], (300.0, 100.0));
+        for w in pts.windows(2) {
+            assert!(w[1].0 >= w[0].0 - 1e-4, "x should not go backwards");
+        }
+    }
+
+    #[test]
+    fn belt_polygons_have_constant_width_everywhere() {
+        // a curve, like a real belt: the old miter polygon pinched here
+        let pts = belt_points((0.0, 0.0), (300.0, 100.0));
+        let polys = belt_polygons(&pts, BELT_W, false);
+        // one quad per segment (16) + one cap per point (17)
+        assert_eq!(polys.len(), 16 + 17);
+        for seg in &polys[..16] {
+            assert_eq!(seg.len(), 4);
+            // opposite quad edges are the two "width" edges: length == BELT_W
+            let w1 = (seg[0].0 - seg[3].0).hypot(seg[0].1 - seg[3].1);
+            let w2 = (seg[1].0 - seg[2].0).hypot(seg[1].1 - seg[2].1);
+            assert!((w1 - BELT_W).abs() < 1e-3 && (w2 - BELT_W).abs() < 1e-3);
+        }
+        // caps: 12-gon discs of radius BELT_W/2 (base), squares (pixel)
+        let cap = &polys[16];
+        assert_eq!(cap.len(), 12);
+        for p in cap {
+            let r = (p.0 - pts[0].0).hypot(p.1 - pts[0].1);
+            assert!((r - BELT_W / 2.0).abs() < 1e-3);
+        }
+        let sq = belt_polygons(&pts, BELT_W, true);
+        assert_eq!(sq[16].len(), 4, "pixel caps are squares");
+        let c = &sq[16];
+        assert!((c[1].0 - c[0].0 - BELT_W).abs() < 1e-3);
+    }
+
+    #[test]
+    fn belt_polygons_handle_degenerate_input() {
+        assert!(belt_polygons(&[], BELT_W, false).is_empty());
+        assert!(belt_polygons(&[(1.0, 1.0)], BELT_W, false).len() == 1, "single point = cap only");
+        let dup = vec![(5.0, 5.0), (5.0, 5.0)];
+        assert_eq!(belt_polygons(&dup, BELT_W, false).len(), 2, "zero-length seg skipped, caps kept");
+    }
+
+    #[test]
+    fn stamp_connect_delete_through_the_format() {
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 300.0, 44.0);
+        assert!(m.connect(&a, &b).is_ok());
+        assert!(m.connect(&a, &b).is_err(), "duplicate belt rejected");
+        assert_eq!(m.graph.belts.len(), 1);
+        assert!(m.validate_status().is_ok());
+        m.delete_node(&a);
+        assert_eq!(m.graph.belts.len(), 0);
+        assert!(m.graph.nodes.get(&a).is_none());
+    }
+
+    #[test]
+    fn unverified_ai_node_blocks_validation() {
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let ai = m.stamp(NodeKind::Ai, 300.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 540.0, 44.0);
+        m.connect(&a, &ai).unwrap();
+        m.connect(&ai, &b).unwrap();
+        assert!(m.validate_status().is_err());
+        assert!(m.compile().is_err(), "unverified AI node blocks compile");
+    }
+
+    #[test]
+    fn save_and_open_round_trip_keeps_positions_in_sidecar_not_graph() {
+        let dir = std::env::temp_dir().join(format!("df-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("factory.json");
+        let mut m = EditorModel::new_empty();
+        m.path = Some(f.clone());
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        m.ui_scale = 1.5;
+        m.show_output = false;
+        m.show_inspector = false;
+        m.theme = ThemeId::Base;
+        m.natural_scroll = Some(true);
+        m.snap_to_grid = true;
+        m.save().unwrap();
+        // canonical file holds no view state
+        let raw = std::fs::read_to_string(&f).unwrap();
+        assert!(!raw.contains("positions"));
+        assert!(!raw.contains("ui_scale"));
+        assert!(!raw.contains("show_output"));
+        assert!(!raw.contains("\"theme\""));
+        assert!(!raw.contains("natural_scroll"));
+        assert!(!raw.contains("snap_to_grid"));
+        assert!(raw.contains("format_version"));
+        // sidecar holds them
+        assert!(view_path(&f).exists());
+        let m2 = EditorModel::open(&f).unwrap();
+        assert_eq!(m2.positions.get(&a), m.positions.get(&a));
+        assert!((m2.ui_scale - 1.5).abs() < 1e-6);
+        assert!(!m2.show_output && !m2.show_inspector);
+        assert_eq!(m2.theme, ThemeId::Base);
+        assert_eq!(m2.natural_scroll, Some(true));
+        assert!(m2.snap_to_grid);
+        assert_eq!(m2.graph.nodes.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ui_scale_steps_clamp_and_defaults() {
+        assert!((step_ui_scale(1.0, true) - 1.25).abs() < 1e-6);
+        assert!((step_ui_scale(1.25, false) - 1.0).abs() < 1e-6);
+        assert_eq!(step_ui_scale(MAX_UI_SCALE, true), MAX_UI_SCALE);
+        assert_eq!(step_ui_scale(MIN_UI_SCALE, false), MIN_UI_SCALE);
+        assert_eq!(clamp_ui_scale(99.0), MAX_UI_SCALE);
+        assert!((rem_px(1.0) - REM_BASE).abs() < 1e-6);
+        assert!((rem_px(2.0) - 32.0).abs() < 1e-6);
+        // sidecars written before these fields existed get defaults
+        let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
+        assert_eq!(old.ui_scale, 1.0);
+        assert!(old.show_output && old.show_inspector);
+        assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
+        assert_eq!(old.natural_scroll, None, "old sidecars default to system");
+        assert!(!old.snap_to_grid, "old sidecars default to free placement");
+        assert_eq!(ViewState::default().ui_scale, 1.0);
+        assert_eq!(ViewState::default().theme, ThemeId::Pixel);
+        assert_eq!(ViewState::default().natural_scroll, None);
+        assert!(!ViewState::default().snap_to_grid);
+        assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
+        assert_eq!(EditorModel::new_empty().natural_scroll, None);
+        assert!(!EditorModel::new_empty().snap_to_grid);
+    }
+
+    #[test]
+    fn grid_step_keeps_lines_readable_at_any_zoom() {
+        assert_eq!(grid_step(CELL_W, 1.0), 1);
+        assert_eq!(grid_step(CELL_W, 0.3), 2, "36px cells step up to 72px");
+        assert_eq!(grid_step(CELL_H, 0.3), 2, "26px cells step up to 53px");
+        assert_eq!(grid_step(CELL_W, 0.1), 4, "12px cells step to 48px");
+        assert_eq!(grid_step(CELL_W, 2.5), 1, "never subdivide when zoomed in");
+        // spacing invariant
+        for z in [0.3, 0.5, 1.0, 1.7, 2.5] {
+            let s = grid_step(CELL_W, z);
+            assert!(CELL_W * z * s as f32 >= 44.0 || s == 1);
+            assert_eq!(s & (s - 1), 0, "step must be a power of two");
+        }
+    }
+
+    #[test]
+    fn stamp_respects_the_snap_setting() {
+        let mut m = EditorModel::new_empty();
+        // default: free placement, centered on cursor, no snap
+        let a = m.stamp(NodeKind::Source, 130.0, 90.0);
+        let p = m.positions[&a];
+        assert!((p.x - (130.0 - MACHINE_W / 2.0)).abs() < 1e-4);
+        assert!((p.y - (90.0 - MACHINE_H / 2.0)).abs() < 1e-4);
+        // snap on: rounds to the cell corner
+        m.snap_to_grid = true;
+        let b = m.stamp(NodeKind::Sink, 130.0, 90.0);
+        assert_eq!(m.positions[&b], snap(Pos { x: 130.0 - MACHINE_W / 2.0, y: 90.0 - MACHINE_H / 2.0 }));
+        assert_eq!(m.positions[&b], Pos { x: 120.0, y: 88.0 });
+    }
+
+    #[test]
+    fn cell_of_anchors_at_origin() {
+        assert_eq!(cell_of(0.0, 0.0), (0, 0));
+        assert_eq!(cell_of(119.9, 87.9), (0, 0));
+        assert_eq!(cell_of(120.0, 88.0), (1, 1));
+        assert_eq!(cell_of(-1.0, -1.0), (-1, -1));
+    }
+
+    #[test]
+    fn natural_scroll_tri_state_resolves() {
+        // explicit on/off always win
+        assert!(effective_natural_scroll(Some(true)));
+        assert!(!effective_natural_scroll(Some(false)));
+        // None follows the system (cached; on this CI host: false, on macOS: the pref)
+        assert_eq!(effective_natural_scroll(None), system_natural_scroll());
+        // serialization: null = system
+        assert_eq!(
+            serde_json::to_string(&None::<bool>).unwrap(),
+            "null"
+        );
+        let v: ViewState = serde_json::from_str(r#"{"natural_scroll":null}"#).unwrap();
+        assert_eq!(v.natural_scroll, None);
+        let v: ViewState = serde_json::from_str(r#"{"natural_scroll":false}"#).unwrap();
+        assert_eq!(v.natural_scroll, Some(false));
+    }
+
+    #[test]
+    fn wheel_zoom_direction_follows_the_setting() {
+        // scroll up = delta_y < 0: traditional zooms in, natural zooms out
+        let up = -72.0;
+        let down = 72.0;
+        assert!(wheel_zoom(1.0, up, Some(false)) > 1.0, "traditional: up = in");
+        assert!(wheel_zoom(1.0, up, Some(true)) < 1.0, "natural: up = out");
+        assert!(wheel_zoom(1.0, down, Some(false)) < 1.0, "traditional: down = out");
+        assert!(wheel_zoom(1.0, down, Some(true)) > 1.0, "natural: down = in");
+        // None resolves through the system pref (on this host: off/traditional)
+        assert_eq!(
+            wheel_zoom(1.0, up, None) > 1.0,
+            !system_natural_scroll(),
+            "system None must match the OS pref"
+        );
+        // clamped
+        assert_eq!(wheel_zoom(2.5, up, Some(false)), 2.5);
+        assert_eq!(wheel_zoom(0.3, down, Some(false)), 0.3);
+    }
+
+    #[test]
+    fn auto_layout_orders_by_depth() {
+        let mut g = Graph::new();
+        g.add_node(Node { id: "s".into(), kind: NodeKind::Source, word: "s".into(), contract: None }).unwrap();
+        g.add_node(Node { id: "t".into(), kind: NodeKind::Transform, word: "t".into(), contract: None }).unwrap();
+        g.add_node(Node { id: "k".into(), kind: NodeKind::Sink, word: "k".into(), contract: None }).unwrap();
+        g.connect(PortRef { node: "s".into(), port: "out".into() }, PortRef { node: "t".into(), port: "in".into() }).unwrap();
+        g.connect(PortRef { node: "t".into(), port: "out".into() }, PortRef { node: "k".into(), port: "in".into() }).unwrap();
+        let pos = auto_layout(&g);
+        assert!(pos["s"].x < pos["t"].x && pos["t"].x < pos["k"].x);
+    }
+    fn test_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "df-ws-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn classify_text_factory_vs_text() {
+        let graph_json = r#"{"format_version":2,"nodes":{},"belts":[]}"#;
+        assert_eq!(classify_text(graph_json), DocKind::Factory);
+        assert_eq!(classify_text("fn main() { println!(\"hi\"); }"), DocKind::Text);
+        assert_eq!(classify_text(""), DocKind::Text);
+        assert_eq!(classify_text("{\"not\": \"a graph\"}"), DocKind::Text);
+    }
+
+    #[test]
+    fn workspace_open_file_classifies_and_reuses_tabs() {
+        let d = test_dir("open");
+        let fjson = d.join("a.json");
+        let frs = d.join("b.rs");
+        std::fs::write(&fjson, r#"{"format_version":2,"nodes":{},"belts":[]}"#).unwrap();
+        std::fs::write(&frs, "fn main() {}").unwrap();
+        let mut ws = Workspace::new();
+        ws.open_file(&fjson).unwrap();
+        ws.open_file(&frs).unwrap();
+        assert_eq!(ws.docs.len(), 2);
+        assert_eq!(ws.kind(0), DocKind::Factory);
+        assert_eq!(ws.kind(1), DocKind::Text);
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.tab_name(1), "b.rs");
+        // reopening the same file activates the existing tab instead of duplicating
+        ws.open_file(&fjson).unwrap();
+        assert_eq!(ws.docs.len(), 2);
+        assert_eq!(ws.active, 0);
+    }
+
+    #[test]
+    fn workspace_open_path_dispatches_file_vs_folder() {
+        let d = test_dir("path");
+        let f = d.join("x.txt");
+        std::fs::write(&f, "hello").unwrap();
+        let mut ws = Workspace::new();
+        ws.open_path(&d).unwrap();
+        assert_eq!(ws.root.as_deref(), Some(d.as_path()));
+        assert!(ws.docs.is_empty());
+        ws.open_path(&f).unwrap();
+        assert_eq!(ws.docs.len(), 1);
+        assert!(ws.open_path(&d.join("missing")).is_err());
+    }
+
+    #[test]
+    fn workspace_close_tab_dirty_rules() {
+        let d = test_dir("close");
+        let f = d.join("t.txt");
+        std::fs::write(&f, "abc").unwrap();
+        let mut ws = Workspace::new();
+        ws.open_file(&f).unwrap();
+        // parked text doc starts clean; closing works
+        assert_eq!(ws.close_tab(0), CloseTab::Closed);
+        assert!(ws.is_empty());
+        // dirty parked doc needs confirm
+        ws.open_file(&f).unwrap();
+        if let Doc::Text(t) = &mut ws.docs[0] {
+            t.type_char('x');
+        }
+        assert!(ws.dirty(0));
+        assert_eq!(ws.close_tab(0), CloseTab::NeedsConfirm);
+        assert_eq!(ws.docs.len(), 1, "dirty tab is not closed without confirm");
+        ws.close_tab_force(0);
+        assert!(ws.is_empty());
+    }
+
+    #[test]
+    fn text_doc_edit_and_save_round_trip() {
+        let d = test_dir("edit");
+        let f = d.join("edit.rs");
+        std::fs::write(&f, "fn main() {}").unwrap();
+        let mut t = TextDoc::new(f.clone(), std::fs::read_to_string(&f).unwrap());
+        assert!(!t.dirty);
+        t.type_char('!');
+        t.backspace();
+        t.type_char(' ');
+        assert!(t.dirty);
+        assert_eq!(t.content, "fn main() {} ");
+        t.save().unwrap();
+        assert!(!t.dirty);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn main() {} ");
+        // untitled needs Save As
+        let mut u = TextDoc::untitled();
+        u.type_char('a');
+        assert!(u.save().is_err());
+        let target = d.join("out.txt");
+        u.save_as(target.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a");
+        assert_eq!(u.path.as_deref(), Some(target.as_path()));
+    }
+
+    #[test]
+    fn scan_tree_skips_and_sorts_and_follows_expansion() {
+        let d = test_dir("tree");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::create_dir_all(d.join("target")).unwrap();
+        std::fs::create_dir_all(d.join("node_modules")).unwrap();
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+        std::fs::write(d.join("b.rs"), "").unwrap();
+        std::fs::write(d.join("a.rs"), "").unwrap();
+        std::fs::write(d.join("src").join("main.rs"), "").unwrap();
+        std::fs::write(d.join("docs").join("x.md"), "").unwrap();
+        std::fs::write(d.join(".hidden"), "").unwrap();
+        let mut expanded = std::collections::BTreeSet::new();
+        expanded.insert(d.clone());
+        let tree = scan_tree(&d, &expanded);
+        let names: Vec<&str> = tree.iter().map(|e| e.name.as_str()).collect();
+        // dirs first (alpha), then files (alpha); hidden/build dirs skipped
+        assert_eq!(names, ["docs", "src", "a.rs", "b.rs"]);
+        assert!(tree.iter().all(|e| e.depth == 0));
+        // expand src -> its child appears at depth 1
+        expanded.insert(d.join("src"));
+        let tree = scan_tree(&d, &expanded);
+        let main = tree.iter().find(|e| e.name == "main.rs").unwrap();
+        assert_eq!(main.depth, 1);
+        assert!(!main.is_dir);
+        // collapsed docs shows no x.md
+        assert!(!tree.iter().any(|e| e.name == "x.md"));
+    }
+
+    #[test]
+    fn factory_dirty_flag_set_on_mutations_and_cleared_on_save() {
+        let d = test_dir("dirty");
+        let f = d.join("f.json");
+        let mut m = EditorModel::new_empty();
+        m.path = Some(f.clone());
+        assert!(!m.dirty);
+        let a = m.stamp(NodeKind::Source, 10.0, 10.0);
+        assert!(m.dirty, "stamp marks dirty");
+        m.save().unwrap();
+        assert!(!m.dirty, "save clears dirty");
+        let b = m.stamp(NodeKind::Sink, 200.0, 10.0);
+        m.connect(&a, &b).unwrap();
+        assert!(m.dirty);
+        m.set_word(&a, "read rows".into());
+        m.move_node(&a, Pos { x: 1.0, y: 2.0 });
+        m.delete_node(&b);
+        assert!(m.dirty);
+        // save_as sets the path and clears dirty
+        let mut u = EditorModel::new_empty();
+        u.stamp(NodeKind::Source, 0.0, 0.0);
+        assert!(u.dirty && u.path.is_none());
+        u.save_as(f.clone()).unwrap();
+        assert!(!u.dirty);
+        assert!(f.exists());
+    }
+
+    #[test]
+    fn push_converted_adds_unsaved_factory_tab() {
+        let mut ws = Workspace::new();
+        let mut g = Graph::new();
+        g.add_node(Node { id: "s".into(), kind: NodeKind::Source, word: "read".into(), contract: None }).unwrap();
+        ws.push_converted(g, "main.rs");
+        assert_eq!(ws.docs.len(), 1);
+        assert_eq!(ws.kind(0), DocKind::Factory);
+        assert_eq!(ws.active, 0);
+        match &ws.docs[0] {
+            Doc::Factory(m) => {
+                assert!(m.dirty);
+                assert!(m.path.is_none());
+                assert_eq!(m.positions.len(), 1, "auto layout ran");
+                assert!(m.status.contains("main.rs"));
+            }
+            _ => panic!("expected factory doc"),
+        }
+    }
+
+}

@@ -2,7 +2,7 @@
 
 Build programs the way you build factories. A Factorio-like visual environment where machines process data on belts, you never write a language, and AI is the compiler.
 
-Status: idea + working prototype. The full plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
+Status: prototype plus a working Rust core. The CLI (`df`), canonical format v2, deterministic JavaScript/Python compilers, test gate, and doc/diagram projections are tested crates in this workspace (`cargo test --workspace`, 43 tests). The full plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
 
 ## How it works
 
@@ -13,4 +13,4 @@ Status: idea + working prototype. The full plan is in docs/PLAN.md. The prototyp
 
 The core bet: the graph is the source of truth you can audit, AI is a compile step you never have to read, and generated code is a disposable build artifact — like assembly.
 
-First interface in active development: a GPUI (Rust) desktop app with the AI backend provided by any ACP agent (opencode, Vibe CLI, others) selected in runtime config. See docs/PLAN.md for the layering, roadmap, and end-state.
+Interfaces: the `df` CLI (cli/) and an MCP server (`df-mcp`, mcp/) exposing the CLI as a `factory` tool over stdio JSON-RPC. builds, wires, validates, compiles, gates, runs, and documents factories entirely through the canonical format (docs/FORMAT.md). In active development: a GPUI (Rust) desktop app as the first GUI host, with the AI backend provided by any ACP agent (opencode, Vibe CLI, others) selected in runtime config \u2014 the backend crate defines the Agent trait the ACP stdio client plugs into. See docs/PLAN.md for the layering, roadmap, and end-state.

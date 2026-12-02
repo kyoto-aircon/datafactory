@@ -1,6 +1,6 @@
 # DataFactory — plan
 
-Started: 2026-12-01. Last revised: 2026-12-01.
+Started: 2026-12-01. Last revised: 2026-12-02. Added machine interfaces (MCP) section; Phase 2 ACP agent + Phase 3 rust target landed.
 
 ## What this is
 
@@ -33,13 +33,22 @@ Single self-contained HTML page, prototype/index.html, kept as the frozen behavi
 
 ## Roadmap
 
-- Phase 1 — Format and first interface. Write and version the canonical graph serialization: nodes, belts, ports, node contracts, frozen node records. First interface: GPUI desktop app in Rust (pin a Zed commit or a community fork; gpui-component for widgets). It reads and writes the format, places machines, wires belts, renders the canvas GPU-side at 60fps. No AI yet; AI nodes render as blocked placeholders. Deliverable: build, wire, and save a factory entirely through the format.
-- Phase 2 — AI nodes over ACP. Backend embedded in the desktop app: it spawns an ACP agent subprocess over stdio and drives generation sessions; Zed's own ACP integration is the reference implementation. Two tiers: raw model calls for simple generation, agent sessions for tool-using nodes and the gate-failure repair loop. Node contract unchanged: prompt, function, tests, examples; the gate runs in the app; nodes freeze and cache on pass. Agent-agnostic by config: opencode, Vibe CLI, any registry agent; the graph never records which. Credentials live only in the agent.
-- Phase 3 — Multi-target compilers. Typed ports on belts. Deterministic compilers from the format to several targets: JavaScript, Python, Rust, WGSL, as needed. Each compiler is a pure function of the graph; AI is never in the compilation path, only in node authoring. Code output is disposable; edits to projections do not count.
+- Phase 1 — Format and first interface. DONE (headless): canonical graph serialization v2 in `format/` (docs/FORMAT.md) and the `df` CLI in `cli/` build, wire, validate, and save factories entirely through the format. DONE (GUI): the GPUI desktop app in `app/` (crates.io gpui 0.2.2, cross-platform CI on Windows/macOS/Linux) is the first GUI host over the same format — machines, belts, pan/zoom, inspector, save/open; design doctrine in `docs/UI.md`; machine positions live in a `<file>.view.json` sidecar, never in the canonical graph. REMAINING: ACP/gate wiring inside the GUI, richer widgets (gpui-component once gpui 0.3.x lands on crates.io). Originally: write and version the canonical graph serialization: nodes, belts, ports, node contracts, frozen node records. First interface: GPUI desktop app in Rust (pin a Zed commit or a community fork; gpui-component for widgets). It reads and writes the format, places machines, wires belts, renders the canvas GPU-side at 60fps. No AI yet; AI nodes render as blocked placeholders. Deliverable: build, wire, and save a factory entirely through the format.
+- Phase 2 — AI nodes over ACP. DONE (headless): `backend/` defines the Agent trait, `MockAgent`, the `AcpAgent` ACP client (spawns a configured agent subprocess over stdio, Content-Length-framed JSON-RPC: initialize / session/new / session/prompt, per the ACP spec with Zed's integration as reference), and the test gate (runs node/python3/rustc against node tests in the app, never in the agent; nodes freeze on pass). Agent selected by runtime config file (`df gate ... --agent-config agent.json` → `{"command": ..., "args": [...]}`), agent-agnostic: opencode, Vibe CLI, any registry agent; the graph never records which; credentials live only in the agent subprocess. REMAINING: raw-model tier for simple generation, gate-failure repair loop, tool-using nodes via per-session MCP servers. Node contract unchanged: prompt, function, tests, examples; the gate runs in the app; nodes freeze and cache on pass.
+- Phase 3 — Multi-target compilers. PARTIAL: `compilers/` deterministically compiles the format to JavaScript, Python, and Rust (pure functions of the graph). The Rust target emits a self-contained program that builds with plain `rustc` — no cargo project, no external crates (embedded `json` module); the gate harness for rust is generated the same way. REMAINING: typed ports on belts, WGSL target. Originally: Typed ports on belts. Deterministic compilers from the format to several targets: JavaScript, Python, Rust, WGSL, as needed. Each compiler is a pure function of the graph; AI is never in the compilation path, only in node authoring. Code output is disposable; edits to projections do not count.
 - Phase 4 — Live execution and throughput. Continuous flow instead of one-shot runs: machines wake when wired, items stream when a loop closes, item transport simulated on GPU compute. Throughput mode optional and off by default: belt capacity, machine rates, buffers, backpressure. The debug view and the fun view are the same view: bugs appear as jams, starvation, and pile-ups.
-- Phase 5 — Projections. The same graph renders to documentation, diagrams, and audience-tuned explanations. Docs cannot drift from code because both compile from one source.
+- Phase 5 — Projections. PARTIAL: `projections/` renders the graph to Markdown docs and Mermaid diagrams. REMAINING: audience-tuned explanations. Originally: The same graph renders to documentation, diagrams, and audience-tuned explanations. Docs cannot drift from code because both compile from one source.
 - Phase 6 — Extraction. Prose design docs become graphs. The visual is the audit: design gaps show up as missing machines and unconnected belts.
 - Phase 7 — State, time, feedback (research-grade). Loops in the graph: memory, accumulation, time. The line between a pipeline tool and a real programming environment. Design first, code last; this phase is done when self-hosting works.
+
+## Machine interfaces (MCP)
+
+ACP is how DataFactory drives agents; MCP is how agents drive DataFactory. Both directions standardized, no bespoke glue.
+
+- MCP server (authoring interface, machine-facing): expose the core graph operations — the same verbs the CLI already implements (new/add/connect/validate/compile/gate/doc/diagram) — as MCP tools, over the format crate. Any external agent can then author, audit, and run factories programmatically. Same layer rules as human interfaces: it reads and writes the canonical format, adds no semantics, and the gate still runs in the app — agent-driven authoring never bypasses verification. Cheap to build once the CLI core exists; it is a projection over the same operations.
+- MCP client (backend, tool-using nodes): tier-2 AI nodes pass tool servers to the agent session for their fulfillment (opencode acp already accepts MCP servers per session). Tools are a backend concern: the graph records only the frozen contract, never the tool list.
+
+Symmetry payoff: prose-to-graph extraction (Phase 6) becomes an agent with MCP tools writing the graph, and self-hosting gets a machine path to build DataFactory inside DataFactory.
 
 ## Deployment shapes
 

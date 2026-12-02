@@ -1,0 +1,18 @@
+[package]
+name = "datafactory-app"
+version = "0.1.0-alpha"
+edition = "2021"
+description = "First GUI host: GPUI desktop app over the canonical graph format. Cross-platform (Windows/Linux/macOS). gpui is pinned to the crates.io release 0.2.2 (zed-industries/zed)."
+
+[dependencies]
+datafactory-format = { path = "../format" }
+datafactory-compilers = { path = "../compilers" }
+datafactory-cli = { path = "../cli" }
+datafactory-backend = { path = "../backend" }
+gpui = "=0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "datafactory"
+path = "src/main.rs"

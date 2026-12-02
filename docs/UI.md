@@ -1,0 +1,396 @@
+# UI design doc — DataFactory desktop app
+
+Single source of truth for UI/UX consistency. Read before touching UI; update in
+the same change (no drift). Visual reference: `prototype/index.html` (frozen).
+
+## Current state
+
+- `prototype/index.html` — browser prototype, frozen behavioral + visual reference.
+- `app/` crate — the real GUI host: Rust + gpui `=0.2.2` (crates.io pin, verified to
+  build+link on `x86_64-pc-windows-gnu`), binary `datafactory`, cross-platform
+  (Windows/Linux/macOS; system deps only on Linux CI). No webview, no
+  gpui-component in v1 (it pins gpui 0.3.x via git — deferred until it lands on
+  crates.io). Status: Phase 1 GUI scaffolding.
+- One window, one workspace: open documents (factory graphs and plain text
+  files) as closable tabs, optionally inside a project folder with a tree
+  sidebar. No routing, no modals in v1.
+
+## UI architecture
+
+| File | Role |
+|---|---|
+| `app/src/main.rs` | Entry: `Application::new().run(...)`, registers menus + keymap, one window, optional file-or-folder CLI arg |
+| `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
+| `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
+| `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
+| `app/src/ui.rs` | `FactoryView` (gpui `Render`): single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
+
+Screen layout (top to bottom): **one top bar** (menus + action chips, see below) →
+main row (stage flex-1 + right panel) → output panel (toggle) → status bar.
+No hint bar — keybinds live in the menus, mouse hints live in the status bar.
+
+Stage layers, bottom to top: grid canvas → machine tiles (positioned divs) →
+belts+ports canvas. Canvases are pointer-transparent; all hit-testing is done in
+`model.rs` pure functions (`hit_machine`, `hit_port`, `screen_to_world`).
+
+Adding a screen later: new `Entity` + `Render` impl in `app/src/`, opened via
+`cx.open_window` in `main.rs`. Adding a panel: extend the layout in
+`FactoryView::render`.
+
+## Backend connection
+
+- The UI never touches AI, agents, or credentials. Phase 2 wiring (ACP agent in
+  the GUI) is out of scope for v1.
+- Compile: `datafactory_compilers::compile(&graph, target)` — pure function of
+  the graph, target ∈ {javascript, python, rust}.
+- Run: saves first, then `datafactory_cli::run_command(&["run", path, target, input])`
+  — identical code path to the CLI (shells out to node/python3/rustc).
+- Gate: stays in the CLI for v1 (`df gate <file> <id> <target> [--agent-config …]`).
+  Unverified AI nodes render BLOCKED and block compile; the inspector says so.
+- Validation: `datafactory_format::validate(&graph)` on demand (Validate button,
+  status bar).
+- Files: CLI arg or File → Open… accepts any **file** (a factory iff it parses
+  as a canonical graph JSON, otherwise a text document); File → Open Folder…
+  (gpui `prompt_for_paths`, directories) opens a **project**. Save = factory:
+  `graph.to_json()` to the file + view state to sidecar `<file>.view.json`;
+  text doc: write the buffer back. Untitled docs (New, converted) get Save As
+  via the same native path dialog. The sidecar is interface-local and
+  disposable — positions/prefs NEVER enter the canonical graph (invariant 1).
+- Convert to Factory (text docs): runs the ACP agent (config path set in
+  Settings, session-only — agent identity never enters graph or sidecar) and
+  opens the resulting graph as an **unsaved** factory tab; nothing is written
+  to the source file. Backend: `datafactory_backend::convert_source`.
+
+## Menus & settings
+
+Research basis (2026-12): the menu bar is a desktop app's primary discovery
+surface — Apple HIG requires every Mac app to have one (App/File/Edit/View/
+Window/Help), keep ≤ ~10 top-level menus, use standard shortcut assignments,
+and put "…" only on commands that open a dialog (Open…, Settings…). Settings
+belong in a dedicated surface, not a modal (macOS 26 moves settings to a
+sidebar-style window; modals are for focused interruptions). A command palette
+is the right power-user layer once menus exist, but needs a text input, which
+gpui 0.2.2 lacks — deferred.
+
+What we ship:
+
+- **One action spec, two front-ends.** `actions.rs` defines each command once
+  (`actions!(factory, …)`) in `menu_specs()` with its label, keymap string, and
+  action. macOS renders a real native menu bar via `cx.set_menus` (gpui 0.2.2
+  only builds one there; keystrokes shown automatically from the keymap).
+  Windows/Linux get an **in-app menu bar** drawn from the same spec (gpui 0.2.2
+  stores but never renders native menus there); its items dispatch the same
+  actions via `window.dispatch_action`, and show the keystroke label
+  right-aligned (Ctrl on Win/Linux, Cmd on macOS). Top-bar chips call the same
+  `do_*` handlers — menu, key, and chip can never drift apart.
+- **One top bar, not two.** The menu row and the chip row are a single bar
+  (menus left, then a separator, then chips) — two stacked bars with overlapping
+  commands read as messy. The bar keeps only chips that earn their place: the bar
+  does NOT duplicate File-menu commands (New/Open…/Save live in the File menu with
+  their keystrokes shown); it carries Validate/Compile/Run, the tool chips (they
+  have no keybinds), target chips, Output, the UI-scale stepper, and Settings.
+  On macOS the native menu bar plays the menu role and the top bar is chips-only.
+  The bar wraps (flex-wrap) at high UI scale instead of clipping.
+- **The top bar is grouped, not a flat strip.** Chips sit in labeled clusters
+  separated by hairline dividers with a tiny uppercase label: `TOOLS` (Select /
+  Connect / Delete — modes), `STAMP` (Source / Filter / Transform / AI Node /
+  Sink — the machine kinds), `PROJECT` (Validate / Compile / Run + JS/PY/RS
+  target), `VIEW` (Output, UI-scale stepper, Settings). Factory-only groups hide
+  on text docs. So "which chips are tools vs buildings vs settings" is answered
+  by position and label, not by reading every chip.
+- **Icons, not emoji, and not text-only.** Frequent tools/actions carry a small
+  inline vector icon (Heroicons v2 solid, MIT, embedded as SVG path data in
+  `app/src/icons.rs` — no binary assets, identical rendering on every platform,
+  gpui fills the path with the current text color). Visual convention: an icon
+  marks a tool/action; a kind-color swatch marks a machine kind (the same color
+  as the tile it stamps on the stage). Language-neutral: no words needed to
+  recognize Select/Connect/Delete/Run. On narrow windows (< 1500 px) the bar
+  goes compact — group labels and chip text drop, icons/swatches remain — so it
+  stays ONE row instead of wrapping into a second bar.
+- **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
+  Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
+  (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
+  Project Tree, Tab Bar, Theme ▸, Natural Scrolling ▸, Snap to Grid ▸),
+  Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
+  Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
+  without measuring; dropdowns are painted last (gpui 0.2.2 has no z-index — paint
+  order is tree order).
+- **Keymap:** `cx.bind_keys` with `secondary-…` (Cmd on macOS, Ctrl elsewhere).
+  Never bind plain letters — those keys type into the selected node's word
+  (enforced by a unit test).
+- **Settings:** an in-window panel that replaces the inspector (not a modal),
+  opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
+  About. Holds: theme, UI scale stepper, natural scrolling, compile target,
+  panel toggles, stage reset, snap-to-grid, tab bar / project tree toggles,
+  agent-config path (session-only), About block. Persisted per factory in
+  the sidecar (`theme`, `ui_scale`, `natural_scroll`, `snap_to_grid`, `show_output`,
+  `show_inspector`); whether the panel is open, the tab bar/tree toggles, and
+  the agent-config path are session state.
+- **No bottom hint bar.** The status bar carries a short contextual mouse hint
+  for the active tool; all keybinds are visible in the menus.
+- **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
+  View → Theme ▸, persisted in the sidecar as `theme`, default **pixel**; it never
+  enters the canonical graph file.
+- **Natural scrolling** is a tri-state setting: `system` (the default), `on`, `off`.
+  It inverts the stage wheel-zoom direction (traditional: scroll up = zoom in;
+  natural: scroll up = zoom out, matching the OS "natural" scroll direction).
+  `system` resolves at runtime: on macOS it reads the OS preference
+  (`defaults read -g com.apple.swipescrolldirection`, absent key = macOS default =
+  natural on); on Windows/Linux there is no user-facing wheel-direction preference,
+  so system = off (traditional). Persisted in the sidecar as `natural_scroll`
+  (`null` = system); menu-only entry (View → Natural Scrolling ▸), no keybind —
+  plain keys type into words.
+
+## Themes
+
+Themes are **pure data** in `app/src/theme.rs` (`ThemeId` + `Theme`: color tokens as
+`u32` RGBA + style flags — no gpui types, unit-tested headless). `ui.rs` resolves
+`theme(model.theme)` once per render and reads every color from it; hardcoded
+`rgb(0x…)` in `ui.rs` is a bug. Adding a theme = adding one `Theme` constant + one
+`ThemeId` variant; nothing else changes.
+
+- **Base** — the bare minimum: the prototype-anchored palette below, zero
+  decoration, rounded tiles, line grid, round ports, smooth bezier belts. This is
+  the reference implementation of every component in its simplest form.
+- **Pixel** — the **default** theme, inspired by rebased.gitlab.com (GitLab Rebased
+  2026): near-black page (`#050408`), tiles with 1px hairline edges
+  (`rgba(247,247,245,0.14)`), square corners everywhere, monospace-feel microcopy,
+  and a **dynamically drawn pixel-art stage backdrop**: instead of grid lines, the
+  stage canvas paints a field of small squares — faint gray dots plus diagonal
+  dithered "beams" colored from two ramps (cool: purples/blues/pinks; warm:\r
+  oranges/creams/reds, sampled from the site's own backdrop generator), quantized
+  with a 4×4 Bayer ordered dither so the bands read as pixel art. The drawing is
+  deterministic (hash of cell coords — no randomness, no animation in v1), drawn
+  in code on the canvas, never an image asset. In pixel theme: ports are squares,\r
+  belts are stepped (bezier quantized to an 8-unit grid, drawn as right-angle\r
+  segments), machine tiles are square with a hard offset pixel shadow, and machine\r
+  kinds use vivid data-viz colors (green/amber/orange/purple/aqua). Chrome (top bar, panels, chips) stays flat tiles + hairlines even in the pixel theme — the\r
+  pixel art lives on the stage canvas only.
+- Selection: Settings panel → Theme chips, or View → Theme ▸ (menu only, no keybind —
+  plain keys type into words). Persisted per factory in the sidecar as `theme`\r
+  (`"base"`/`"pixel"`); sidecars written before themes existed default to **pixel**.
+
+## Design system (base theme tokens)
+
+The base theme's tokens, anchored to the prototype. Do not invent new ones; the pixel
+theme re-skins the same token list in `app/src/theme.rs`.
+
+| Token | Value |
+|---|---|
+| canvas bg | `#17161d` |
+| panel bg | `#201f27` (top bar), `#1b1a21` (inspector/hint), `#14131a` (output) |
+| border | `#33313d` / `#2a2833`, 1px |
+| text | `#e8e4da`, muted `#8f8a9c`, faint `#6f6a7d` |
+| accent (amber) | `#e6a23c`, hover/bright `#ffd27a` |
+| ok | `#8fce6f` (out ports), in port `#6fa8ce`, danger `#d05b5b` |
+| machine colors | source `#5d8a46`, filter `#a08a2e`, transform `#b06a1a`, ai `#7a4fa0`, sink `#3e6a7a` |
+| belt | `#e6a23c`, 6 world units thick, constant width; centerline = cubic bezier with horizontal handles |
+| radius | 8px tiles / 6px chips |
+| type | system-ui; machine kind label 9px bold, machine word 8px, UI 11–13px, status/hint 11px |
+
+Geometry (world units, `model.rs` constants): grid cell 120×88, machine 76×52,
+port dot r=10 on left/right edge centers. The grid is drawn at cell **corners**
+(lines in base, pixel dots in pixel theme — both at the same intersections, so
+what you see is exactly what snap uses). Line spacing is adaptive: when a cell
+would be narrower than ~44px on screen, lines step to 2×/4×/… cells so the grid
+never turns to mush at low zoom (`grid_step`). In the pixel theme a faint
+hairline grid is drawn under the dots, so the grid structure stays visible.
+**Snapping is optional and OFF by default** (`snap_to_grid` in the sidecar):
+with it off, machines drop exactly where released (stamping centers on the
+cursor); with it on, positions snap to cell corners — live while dragging, not
+just on release — and the hovered target cell is outlined in accent color.
+
+Component inventory (all in `app/src/ui.rs`):
+
+| Component | Definition | Used for |
+|---|---|---|
+| `chip` | top-bar chip, border 1px, radius 6px (base) / square (pixel), active = accent border + tinted bg | top-bar actions + settings panel |
+| machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge; pixel theme adds a hard offset shadow div behind it | one per node |
+| port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
+| belt | painted in belts canvas as **constant-width segment quads + joint caps** (round caps in base, square caps in pixel) over a bezier (base) / 8-unit-stepped (pixel) centerline — never a miter offset polygon, which pinches at joints | one per graph belt |
+| grid | painted lines at cell corners with adaptive step (both themes); pixel theme adds the pixel-dot/beam field at the same corners plus a faint hairline grid underneath | stage background |
+| cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
+
+## Conventions
+
+Interactions (mirror the prototype):
+
+- Stamp: pick a machine tool in the top bar, click empty grid (centers on the
+  cursor; snaps to the cell only if snap is on). **One-shot:** the tool returns to
+  Select after stamping, so you can immediately select/move/type. Clicking an
+  existing machine while stamping selects it and also returns to Select.
+- Wire: Connect tool → click out-port (or machine) → click in-port. **One-shot:**
+  returns to Select after a successful wire (stays in Connect if the wire fails).
+- Select: click machine. Move: drag machine (snaps live while dragging when snap
+  is on, free placement when off — the default). Pan: drag empty space.
+- Delete is a **mode**: it stays active for deleting several machines; Esc or the
+  Select chip exits it.
+- Zoom: wheel, anchored at cursor, clamp 30%–250% (direction follows the natural
+  scrolling setting).
+- Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
+- Typing: in a factory doc, with a node selected, keystrokes edit its `word`;
+  with nothing selected, they edit the run input. In a text doc, keystrokes
+  append to the buffer and Backspace deletes the last char (no cursor model in
+  v1 — same lite editing as node words). Del deletes the selected node.
+- UI scale (chrome only): top bar `UI −` / `<pct>` (click resets) / `UI +`, or
+  Ctrl+= / Ctrl+- / Ctrl+0. Steps of ×1.25, clamped 50%–250%. Applied as the
+  gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
+  `text_*`, radius) is rem-based, so the whole chrome scales like zooming a
+  web page. The stage is NOT affected: machine tiles, belts, grid stay in
+  world px and keep their own wheel zoom. `ui_scale` persists per factory in
+  the view sidecar (old sidecars default to 1.0). Top bar wraps at high scale.
+- Ctrl/Cmd+S saves (and New/Open/Settings, zoom, targets have menu keybinds —
+  see the menu bar; no keybind list at the bottom of the window).
+- Errors go to the status bar, never a modal. Settings live in the right-side
+  panel (Edit → Settings…), never a modal dialog.
+
+Rules:
+
+- No emoji icons in the native app — text labels only (kind names are words;
+  submenu arrows are ASCII ">"; "…" appears only on dialog-opening menu items).
+- Every interactive element: hover state + pointer cursor.
+- Machine word truncated to 15 chars + `…` on the tile; full word in inspector.
+- Status bar shows only what has no other home: the status message (errors go
+  here — no modals in v1) · the active tool's contextual mouse hint (factory
+  docs; text docs get an editing hint) · zoom · run input. It does NOT repeat
+  what is already visible elsewhere: doc name/`*` lives on the tab, target and
+  UI scale are the active chips in the top bar, snap is in View/Settings (and
+  shows as the hovered-cell outline). No keybinds at the bottom — they are in
+  the menu bar only.
+- One top bar (in-app menus on Windows/Linux, native menu bar on macOS). Left to
+  right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
+  (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
+  (JS/PY/RS) → Output → UI scale (UI −, pct, UI +) → Settings. New/Open…/Save are
+  NOT duplicated as chips — they live in the File menu with their keystrokes shown
+  right-aligned. The bar wraps instead of clipping at high UI scale.
+  Dropdown items show their keystroke right-aligned. Factory-only chips
+  (Validate…Delete, targets, Output) hide while a text document is active.
+
+## Workspace (files, folders, tabs)
+
+Model (all pure, in `model.rs`): `Workspace { root, docs, kinds, active,
+show_tree, show_tabs, expanded, agent_config }`; `Doc::Factory(EditorModel) |
+Doc::Text(TextDoc) | Doc::Active` — the active tab's live state is checked out
+into the view (`FactoryView.model` / `.text`) so all existing editor code keeps
+working; parked tabs hold their full state in `docs`. `scan_tree` builds the
+sidebar.
+
+- **What opens as what:** a file is a **factory iff it parses as a canonical
+  graph JSON** (`Graph::from_json`), otherwise a **text document** — no
+  extension rules; the graph is the source of truth. CLI arg, File → Open…
+  (any file), and tree clicks all go through `Workspace::open_file`. File →
+  Open Folder… (or a directory CLI arg) opens a **project**: `root` is set and
+  the tree sidebar appears.
+- **Project tree** (left sidebar, Zed-style): recursive listing of the folder,
+  skipping hidden entries, `.git`, `target`, `node_modules`. Dirs sort first,
+  then files, alphabetically; click a dir to expand/collapse (state in
+  `expanded`, session-only), click a file to open it as a tab. Toggle: View →
+  Project Tree or Settings; only shown when a project is open.
+- **Tab bar** (below the top bar, ON by default; View → Tab Bar / Settings to
+  hide): one closable tab per open document, name = file name (or "untitled"),
+  unsaved marker `*`, click to activate, `x` to close.
+- **Unsaved changes (copied from Zed):** switching tabs NEVER prompts — a dirty
+  document stays open with its `*`. Closing a dirty tab asks via a **non-modal
+  inline strip** under the tab bar ("unsaved changes in <name> — Save / Don't
+  save / Cancel"): Zed shows a dialog, we adapt to the no-modals doctrine with
+  an in-flow strip. Quitting with dirty tabs is a documented v1 limit (no
+  prompt on window close).
+- **Text documents** are editable-lite: type appends, Backspace deletes the last
+  char; Save (secondary-s) writes the file back; untitled text gets Save As.
+  The text pane header carries a **Convert to Factory** chip (also Factory →
+  Convert to Factory): runs the configured ACP agent over the file and opens
+  the resulting graph as an unsaved factory tab — nothing is written to the
+  source file. Agent config path is set in Settings or via the
+  `DATAFACTORY_AGENT_CONFIG` env var, is session-only, and never enters the
+  graph or the sidecar (invariant: no agent identity in the format).
+- Dirty tracking: factories set `dirty` on any mutation (stamp/connect/delete/
+  move/word edit), cleared on open/save; text docs set `dirty` on edit, cleared
+  on save.
+
+## Anti-LLM-UI doctrine (do not regress these)
+
+- Flat panels + 1px borders, dark theme tokens above. No gradients, glows, or
+  decorative noise.
+- No uniform card grids — the canvas is the layout; machines sit where placed.
+- No new button/panel styles — reuse `chip`; extend the table if a new component
+  is truly needed.
+- No hidden state — top bar/status/inspector always reflect the model.
+- No modal dialogs in v1 — status bar carries errors and hints.
+- Base theme: don't "modernize" the prototype's look; the GUI must feel like the prototype.
+- Pixel theme: pixel art is drawn in code on the stage canvas only, and it is
+  **deterministic** (hash of grid cell coords — no RNG, no animation loop in v1).
+  Chrome stays flat tiles + hairlines; no gradients, glows, or rounded corners in
+  pixel theme; the colored beams are quantized ramp stops (Bayer dither), not smooth blends.
+
+## Decision log
+
+- 2026-12-02 — gpui pinned to crates.io `=0.2.2`; probe verified full build+link on
+  windows-gnu. gpui-component deferred (requires gpui 0.3.x, not on crates.io).
+- 2026-12-02 — machine positions live in sidecar `<file>.view.json`, never in the
+  canonical graph (invariant: no rendering state in the format).
+- 2026-12-02 — no text inputs in v1 (gpui 0.2.2 ships no simple text field);
+  keyboard typing edits word / run input instead. Revisit when an input element lands.
+- 2026-12-02 — AI gate stays in the CLI for v1; GUI renders unverified AI nodes as
+  BLOCKED placeholders (per plan).
+- 2026-12-02 — rendering split: canvases (`paint_path`/`paint_quad`) for grid,
+  belts, ports; divs for machine tiles (text needs DOM); machine layer between the
+  two canvases.
+- 2026-12-02 — single window; Open via native path dialog; cross-platform CI
+  (`.github/workflows/ci.yml`) builds + tests on Windows/macOS/Ubuntu.
+- 2026-12-03 — UI scaling via `Window::set_rem_size` (gpui's sanctioned knob: "adjusting
+  this value allows the UI to scale, just like zooming a web page"). Chrome sizes that
+  should scale (inspector width, output panel height) are `rems(...)`; machine tiles stay
+  `px(...)` because they are stage content. `ui_scale` lives in the view sidecar; the top bar
+  got `flex_wrap` so high scales wrap instead of clipping.
+- 2026-12-03 — menus & settings (see "Menus & settings"): gpui 0.2.2 renders a native menu
+  bar only on macOS, so Windows/Linux get an in-app menu bar drawn from the same action spec
+  (`app/src/actions.rs`); keymap via `cx.bind_keys` with `secondary-…` works on all platforms.
+  Bottom hint bar removed — keybinds in menus, mouse hints in the status bar. Settings are an
+  in-window panel replacing the inspector (never a modal). No plain-letter keybindings (they
+  would eat word typing) — enforced by test. Dropdowns paint last because gpui 0.2.2 has no
+  z-index.
+- 2026-12-03 — one-shot tools: Stamp and Connect return to Select after completing
+  their action (stamp placed / wire connected), so you never have to click Select
+  just to select a building. Clicking an existing machine while in Stamp selects it
+  and returns to Select too. Delete stays active as a mode (Esc/Select exits).
+- 2026-12-03 — grid feel: snapping is now optional and OFF by default (sidecar
+  `snap_to_grid`); when on it snaps live during drag and outlines the hovered cell.
+  Pixel dots moved from cell centers to cell corners so dots, lines, and snap all
+  share one grid math; lines use an adaptive step (>= ~44px on screen) so the grid
+  stays readable at low zoom; pixel theme draws a faint hairline grid under the dots.
+- 2026-12-03 — single top bar: the in-app menu row and the chip toolbar were merged
+  into one bar (menus left, separator, then chips). File ops (New/Open…/Save) are no
+  longer duplicated as chips — they live in the File menu with keystroke labels. The bar
+  keeps Validate/Compile/Run, tools (no keybinds), targets, Output, UI scale, Settings;
+  wraps at high UI scale; dropdown x positions unchanged (menus stay first, fixed width).
+- 2026-12-03 — natural scrolling: tri-state `natural_scroll` in the sidecar
+  (`null` = system, the default; macOS reads `com.apple.swipescrolldirection`, other
+  OSes fall back to traditional/off). It flips the sign of the wheel delta in the
+  stage zoom handler. Settings chips + View → Natural Scrolling ▸, menu-only.
+- 2026-12-03 — themes (see "Themes"): all UI colors moved from hardcoded `rgb(0x…)` in `ui.rs`
+  into `app/src/theme.rs` as pure data (`ThemeId` + `Theme`). **Base** = the prototype-anchored
+  palette, zero decoration; **Pixel** = rebased.gitlab.com-inspired and is the **default** —
+  near-black bg, hairline-edged square tiles, dot-grid stage with deterministic Bayer-dithered
+  diagonal color beams drawn on canvas, square ports, stepped belts, pixel-shadowed machine tiles,
+  vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
+  (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
+  in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
+- 2026-12-03 — top bar regrouped into labeled clusters (tools / stamp / project / view)
+  with hairline dividers; Heroicons v2 solid (MIT) path data embedded in app/src/icons.rs
+  gives the common tools inline icons; stamp chips show the machine kind-color swatch.
+- 2026-12-03 — status bar slimmed to status message + contextual tool hint +
+  zoom + run input; doc name/dirty moved to the tab itself, target/UI%/snap
+  readouts removed (already shown as top-bar chips / View menu / cell outline).
+  Keybinds were never at the bottom — menu bar only.
+- 2026-12-03 — belts render as constant-width segment quads + joint caps
+  (`belt_polygons` in model.rs) instead of a miter offset polygon: the old
+  `thick_polyline` spiked at the last point (wrap-around normal) and pinched at
+  curve joints, so belt thickness varied along the cable. Now every segment is
+  exactly BELT_W wide and caps fill the joints; caps are round discs in base,
+  squares in pixel theme.
+- 2026-12-03 — workspace (see "Workspace"): the app opens any file (factory iff it parses as a
+  canonical graph, else a text document) or a folder as a project (Zed-style tree sidebar +
+  closable tab bar, tab bar on by default, both toggleable in View/Settings). Dirty-change rules
+  copied from Zed: switching tabs never prompts; closing a dirty tab asks via a non-modal inline
+  strip. Text docs are editable-lite; "Convert to Factory" runs the ACP agent (config path from
+  Settings, session-only) and opens the graph as an unsaved tab without writing anything.
