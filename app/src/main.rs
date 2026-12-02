@@ -3,6 +3,7 @@
 //!
 //! Usage: `datafactory [factory.json]`
 
+mod actions;
 mod model;
 mod ui;
 
@@ -11,6 +12,10 @@ use gpui::*;
 fn main() {
     let file = std::env::args().nth(1);
     Application::new().run(move |cx: &mut App| {
+        // Native menu bar + keymap. Menu items show their bound keystroke
+        // automatically; chips in the toolbar call the same action handlers.
+        cx.set_menus(actions::app_menus());
+        cx.bind_keys(actions::key_bindings());
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         cx.open_window(
             WindowOptions {

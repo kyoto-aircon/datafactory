@@ -2,6 +2,7 @@
 //! mutation goes through the canonical format. Positions/pan/zoom are view
 //! state only — never written into the graph file.
 
+use crate::actions::*;
 use crate::model::*;
 use datafactory_format::{NodeId, NodeKind};
 use gpui::prelude::*;
@@ -16,7 +17,11 @@ pub struct FactoryView {
     pan: (f32, f32),
     zoom: f32,
     drag: Option<Drag>,
-    show_output: bool,
+    settings_open: bool,
+    /// In-app menu bar state (Windows/Linux; macOS uses the native bar).
+    /// Indices into `actions::menu_specs()` and the open menu's items.
+    menu_open: Option<usize>,
+    sub_open: Option<usize>,
     applied_ui_scale: f32,
 }
 
@@ -42,7 +47,9 @@ impl FactoryView {
             pan: (24.0, 24.0),
             zoom: 1.0,
             drag: None,
-            show_output: false,
+            settings_open: false,
+            menu_open: None,
+            sub_open: None,
             applied_ui_scale: 1.0,
         }
     }
@@ -54,14 +61,157 @@ impl FactoryView {
                 self.pan = (24.0, 24.0);
                 self.zoom = 1.0;
                 self.drag = None;
+                self.settings_open = false;
             }
             Err(e) => self.model.status = e,
         }
     }
 
+    /* ---------- actions (menu / keymap / toolbar chips all land here) ---------- */
+
+    fn do_new(&mut self) {
+        let p = self.model.path.clone();
+        self.model = EditorModel::new_empty();
+        self.model.path = p;
+        self.model.status = "new factory".to_string();
+        self.settings_open = false;
+    }
+
+    fn do_save(&mut self) {
+        self.model.status = match self.model.save() {
+            Ok(()) => format!(
+                "saved {}",
+                self.model.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            ),
+            Err(e) => e,
+        };
+    }
+
+    /// Open needs the App-level dialog + spawn, so the root binds `Open`
+    /// manually (see render); the toolbar chip calls this via the same action.
+    fn open_dialog(this: &Entity<Self>, cx: &mut App) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let this = this.clone();
+        let _ = cx.spawn(async move |cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let _ = this.update(cx, |v, cx| {
+                        v.open_file(p);
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    }
+
+    fn do_validate(&mut self) {
+        self.model.status = match self.model.validate_status() {
+            Ok(()) => "valid".to_string(),
+            Err(e) => e,
+        };
+    }
+
+    fn do_compile(&mut self) {
+        self.model.show_output = true;
+        self.model.status = match self.model.compile() {
+            Ok(()) => format!("compiled to {}", self.model.target),
+            Err(e) => e,
+        };
+    }
+
+    fn do_run(&mut self) {
+        self.model.show_output = true;
+        self.model.status = match self.model.run() {
+            Ok(()) => "ran".to_string(),
+            Err(e) => e,
+        };
+    }
+
+    fn do_delete_selected(&mut self) {
+        if let Some(id) = self.model.selected.clone() {
+            self.model.delete_node(&id);
+        }
+    }
+
+    fn do_cancel(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+        } else if self.menu_open.is_some() {
+            self.menu_open = None;
+            self.sub_open = None;
+        } else {
+            self.model.connect_from = None;
+            self.model.selected = None;
+            self.model.tool = Tool::Select;
+        }
+    }
+
+    fn do_backspace(&mut self) {
+        if let Some(id) = self.model.selected.clone() {
+            let mut w = self.model.graph.nodes[&id].word.clone();
+            w.pop();
+            self.model.set_word(&id, w);
+        } else {
+            self.model.input.pop();
+        }
+    }
+
+    fn do_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+    }
+
+    fn do_ui_zoom_in(&mut self) {
+        self.model.ui_scale = step_ui_scale(self.model.ui_scale, true);
+    }
+
+    fn do_ui_zoom_out(&mut self) {
+        self.model.ui_scale = step_ui_scale(self.model.ui_scale, false);
+    }
+
+    fn do_ui_zoom_reset(&mut self) {
+        self.model.ui_scale = 1.0;
+    }
+
+    fn do_toggle_output(&mut self) {
+        self.model.show_output = !self.model.show_output;
+    }
+
+    fn do_toggle_inspector(&mut self) {
+        self.model.show_inspector = !self.model.show_inspector;
+        if !self.model.show_inspector {
+            self.settings_open = false;
+        }
+    }
+
+    fn do_reset_stage_view(&mut self) {
+        self.pan = (24.0, 24.0);
+        self.zoom = 1.0;
+        self.model.status = "stage view reset".to_string();
+    }
+
+    fn do_set_target(&mut self, target: &str) {
+        self.model.target = target.to_string();
+        self.model.status = format!("target: {target}");
+    }
+
+    fn do_set_tool(&mut self, tool: Tool) {
+        self.model.tool = tool;
+    }
+
+    fn do_about(&mut self) {
+        self.settings_open = true;
+    }
+
     /* ---------- event handlers (called via this.update) ---------- */
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu_open = None;
+        self.sub_open = None;
         let local = (ev.position.x - origin.x, ev.position.y - origin.y);
         let (lx, ly): (f32, f32) = (local.0.into(), local.1.into());
         let (wx, wy) = screen_to_world(lx, ly, self.pan, self.zoom);
@@ -166,64 +316,27 @@ impl FactoryView {
         cx.notify();
     }
 
+    /// Printable characters only. Discrete keys (delete/escape/backspace) and
+    /// all modifier combos are keymap actions handled on the root element —
+    /// see `actions.rs` and the `bind!` block in `render`.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        let key = ks.key.as_str();
-        let modded = ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
-        if modded && key == "s" {
-            self.model.status = match self.model.save() {
-                Ok(()) => format!("saved {}", self.model.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
-                Err(e) => e,
-            };
-            cx.notify();
+        if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
         }
-        if modded {
-            match key {
-                "=" | "+" => self.model.ui_scale = step_ui_scale(self.model.ui_scale, true),
-                "-" => self.model.ui_scale = step_ui_scale(self.model.ui_scale, false),
-                "0" => self.model.ui_scale = 1.0,
-                _ => {}
-            }
-            cx.notify();
-            return;
-        }
-        match key {
-            "escape" => {
-                self.model.connect_from = None;
-                self.model.selected = None;
-                self.model.tool = Tool::Select;
-            }
-            "delete" => {
-                if let Some(id) = self.model.selected.clone() {
-                    self.model.delete_node(&id);
-                }
-            }
-            "backspace" => {
+        if let Some(ch) = &ks.key_char {
+            if ch.chars().count() == 1 {
+                let c = ch.chars().next().unwrap();
                 if let Some(id) = self.model.selected.clone() {
                     let mut w = self.model.graph.nodes[&id].word.clone();
-                    w.pop();
+                    w.push(c);
                     self.model.set_word(&id, w);
                 } else {
-                    self.model.input.pop();
+                    self.model.input.push(c);
                 }
-            }
-            _ => {
-                if let Some(ch) = &ks.key_char {
-                    if ch.chars().count() == 1 {
-                        let c = ch.chars().next().unwrap();
-                        if let Some(id) = self.model.selected.clone() {
-                            let mut w = self.model.graph.nodes[&id].word.clone();
-                            w.push(c);
-                            self.model.set_word(&id, w);
-                        } else {
-                            self.model.input.push(c);
-                        }
-                    }
-                }
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
     /* ---------- small builders ---------- */
@@ -251,6 +364,8 @@ impl FactoryView {
             .on_click(move |_, _, cx| {
                 this.update(cx, |v, cx| {
                     action(v, cx);
+                    v.menu_open = None;
+                    v.sub_open = None;
                     cx.notify();
                 });
             })
@@ -358,6 +473,64 @@ impl Render for FactoryView {
             self.applied_ui_scale = self.model.ui_scale;
         }
 
+        /* ----- in-app menu bar (Windows/Linux; macOS gets the native one) ----- */
+        let show_menubar = cfg!(not(target_os = "macos"));
+        let rem = rem_px(self.model.ui_scale);
+        let specs = menu_specs();
+        let menu_h = 2.0 * rem + 1.0; // rems(2.0) row + 1px bottom border
+        let mut menubar = div()
+            .id(ElementId::Name("menubar".into()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(rems(2.0))
+            .bg(rgb(0x201f27))
+            .border_b_1()
+            .border_color(rgb(0x33313d));
+        for (i, spec) in specs.iter().enumerate() {
+            let open = self.menu_open == Some(i);
+            let this_mb = this.clone();
+            menubar = menubar.child(
+                div()
+                    .id(ElementId::Name(format!("menu-{i}").into()))
+                    .w(rems(5.0))
+                    .px_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(if open { rgb(0x322a1d) } else { rgb(0x201f27) })
+                    .text_xs()
+                    .text_color(if open { rgb(0xe6a23c) } else { rgb(0xcfcad8) })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x3a3844)))
+                    .on_click(move |_, _, cx| {
+                        this_mb.update(cx, |v, cx| {
+                            v.menu_open = if v.menu_open == Some(i) { None } else { Some(i) };
+                            v.sub_open = None;
+                            cx.notify();
+                        });
+                    })
+                    .child(spec.name.to_string()),
+            );
+        }
+        // dropdown panels paint last (gpui has no z-index; order is tree order)
+        let mut dropdowns: Vec<AnyElement> = Vec::new();
+        if let Some(mi) = self.menu_open {
+            let x = rem * (0.5 + mi as f32 * 5.25); // px_2 pad + i * (w 5rem + gap .25rem)
+            dropdowns.push(self.dropdown_panel(&format!("dd-{mi}"), &specs[mi].items, x, menu_h, &this).into_any_element());
+            if let Some(si) = self.sub_open {
+                if let Some(SpecItem::Sub { items, .. }) = specs[mi].items.get(si) {
+                    dropdowns.push(
+                        self.dropdown_panel(&format!("sub-{mi}-{si}"), items, x + rem * 14.0, menu_h, &this)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
         /* ----- toolbar ----- */
         let mut toolbar = div()
             .id(ElementId::Name("toolbar".into()))
@@ -373,100 +546,42 @@ impl Render for FactoryView {
             .border_color(rgb(0x33313d));
 
         toolbar = toolbar
-            .child(Self::chip(&this, "new", "New", false, |v, _| {
-                let p = v.model.path.clone();
-                v.model = EditorModel::new_empty();
-                v.model.path = p;
-                v.model.status = "new factory".to_string();
+            .child(Self::chip(&this, "new", "New", false, |v, _| v.do_new()))
+            .child(Self::chip(&this, "open", "Open", false, |_, cx| {
+                let e = cx.entity();
+                FactoryView::open_dialog(&e, cx);
             }))
-            .child({
-                let this = this.clone();
-                div()
-                    .id(ElementId::Name("chip-open".into()))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x2c2b35))
-                    .border_1()
-                    .border_color(rgb(0x403d4a))
-                    .text_xs()
-                    .text_color(rgb(0xcfcad8))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x3a3844)))
-                    .on_click(move |_, _window, cx| {
-                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: None,
-                        });
-                        let this = this.clone();
-                        let _ = cx.spawn(async move |cx| {
-                            if let Ok(Ok(Some(paths))) = rx.await {
-                                if let Some(p) = paths.into_iter().next() {
-                                    let _ = this.update(cx, |v, cx| {
-                                        v.open_file(p);
-                                        cx.notify();
-                                    });
-                                }
-                            }
-                        });
-                    })
-                    .child("Open")
-            })
-            .child(Self::chip(&this, "save", "Save", false, |v, _| {
-                v.model.status = match v.model.save() {
-                    Ok(()) => "saved".to_string(),
-                    Err(e) => e,
-                };
-            }))
-            .child(Self::chip(&this, "validate", "Validate", false, |v, _| {
-                v.model.status = match v.model.validate_status() {
-                    Ok(()) => "valid".to_string(),
-                    Err(e) => e,
-                };
-            }))
-            .child(Self::chip(&this, "compile", "Compile", false, |v, _| {
-                v.show_output = true;
-                v.model.status = match v.model.compile() {
-                    Ok(()) => format!("compiled to {}", v.model.target),
-                    Err(e) => e,
-                };
-            }))
-            .child(Self::chip(&this, "run", "Run", false, |v, _| {
-                v.show_output = true;
-                v.model.status = match v.model.run() {
-                    Ok(()) => "ran".to_string(),
-                    Err(e) => e,
-                };
-            }));
+            .child(Self::chip(&this, "save", "Save", false, |v, _| v.do_save()))
+            .child(Self::chip(&this, "validate", "Validate", false, |v, _| v.do_validate()))
+            .child(Self::chip(&this, "compile", "Compile", false, |v, _| v.do_compile()))
+            .child(Self::chip(&this, "run", "Run", false, |v, _| v.do_run()));
 
         // tool chips
         let current_tool = self.model.tool.clone();
         toolbar = toolbar
             .child(Self::chip(&this, "tool-select", "Select", current_tool == Tool::Select, |v, _| {
-                v.model.tool = Tool::Select;
+                v.do_set_tool(Tool::Select);
             }))
             .child(Self::chip(&this, "tool-src", "Source", current_tool == Tool::Stamp(NodeKind::Source), |v, _| {
-                v.model.tool = Tool::Stamp(NodeKind::Source);
+                v.do_set_tool(Tool::Stamp(NodeKind::Source));
             }))
             .child(Self::chip(&this, "tool-flt", "Filter", current_tool == Tool::Stamp(NodeKind::Filter), |v, _| {
-                v.model.tool = Tool::Stamp(NodeKind::Filter);
+                v.do_set_tool(Tool::Stamp(NodeKind::Filter));
             }))
             .child(Self::chip(&this, "tool-trn", "Transform", current_tool == Tool::Stamp(NodeKind::Transform), |v, _| {
-                v.model.tool = Tool::Stamp(NodeKind::Transform);
+                v.do_set_tool(Tool::Stamp(NodeKind::Transform));
             }))
             .child(Self::chip(&this, "tool-ai", "AI Node", current_tool == Tool::Stamp(NodeKind::Ai), |v, _| {
-                v.model.tool = Tool::Stamp(NodeKind::Ai);
+                v.do_set_tool(Tool::Stamp(NodeKind::Ai));
             }))
             .child(Self::chip(&this, "tool-snk", "Sink", current_tool == Tool::Stamp(NodeKind::Sink), |v, _| {
-                v.model.tool = Tool::Stamp(NodeKind::Sink);
+                v.do_set_tool(Tool::Stamp(NodeKind::Sink));
             }))
             .child(Self::chip(&this, "tool-connect", "Connect", current_tool == Tool::Connect, |v, _| {
-                v.model.tool = Tool::Connect;
+                v.do_set_tool(Tool::Connect);
             }))
             .child(Self::chip(&this, "tool-delete", "Delete", current_tool == Tool::Delete, |v, _| {
-                v.model.tool = Tool::Delete;
+                v.do_set_tool(Tool::Delete);
             }));
 
         // target chips
@@ -474,26 +589,27 @@ impl Render for FactoryView {
             let active = self.model.target == target;
             let target = target.to_string();
             toolbar = toolbar.child(Self::chip(&this, &format!("tgt-{label}"), label, active, move |v, _| {
-                v.model.target = target.clone();
+                v.do_set_target(&target);
             }));
         }
 
-        toolbar = toolbar.child(Self::chip(&this, "output", "Output", self.show_output, |v, _| {
-            v.show_output = !v.show_output;
+        toolbar = toolbar.child(Self::chip(&this, "output", "Output", self.model.show_output, |v, _| {
+            v.do_toggle_output();
         }));
 
         // UI scale group: UI − · <pct> (click resets) · UI +
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
         toolbar = toolbar
-            .child(Self::chip(&this, "ui-out", "UI −", false, |v, _| {
-                v.model.ui_scale = step_ui_scale(v.model.ui_scale, false);
-            }))
+            .child(Self::chip(&this, "ui-out", "UI −", false, |v, _| v.do_ui_zoom_out()))
             .child(Self::chip(&this, "ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
-                v.model.ui_scale = 1.0;
+                v.do_ui_zoom_reset();
             }))
-            .child(Self::chip(&this, "ui-in", "UI +", false, |v, _| {
-                v.model.ui_scale = step_ui_scale(v.model.ui_scale, true);
-            }));
+            .child(Self::chip(&this, "ui-in", "UI +", false, |v, _| v.do_ui_zoom_in()));
+
+        // settings chip
+        toolbar = toolbar.child(Self::chip(&this, "settings", "Settings", self.settings_open, |v, _| {
+            v.do_settings();
+        }));
 
         /* ----- stage ----- */
         let this_grid = this.clone();
@@ -626,8 +742,14 @@ impl Render for FactoryView {
             .children(machines)
             .child(belts_canvas);
 
-        /* ----- inspector ----- */
-        let inspector = self.inspector_panel(&this);
+        /* ----- right panel: settings (when open) else inspector ----- */
+        let right_panel: AnyElement = if self.settings_open {
+            self.settings_panel(&this).into_any_element()
+        } else if self.model.show_inspector {
+            self.inspector_panel(&this).into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         /* ----- status + output ----- */
         let status_bar = div()
@@ -642,13 +764,17 @@ impl Render for FactoryView {
             .border_t_1()
             .border_color(rgb(0x2a2833))
             .child(format!("{}", self.model.status))
-            .child(format!("tool: {}", tool_name(&self.model.tool)))
+            .child(format!(
+                "tool: {} — {}",
+                tool_name(&self.model.tool),
+                tool_hint(&self.model.tool)
+            ))
             .child(format!("target: {}", self.model.target))
             .child(format!("zoom: {:.0}%", self.zoom * 100.0))
             .child(format!("ui: {:.0}%", self.model.ui_scale * 100.0))
             .child(format!("run input: {}", self.model.input));
 
-        let output_panel = if self.show_output {
+        let output_panel = if self.model.show_output {
             div()
                 .h(rems(11.25))
                 .w_full()
@@ -665,10 +791,36 @@ impl Render for FactoryView {
             div().into_any_element()
         };
 
-        let hint = "stamp: pick a machine tool, click the grid · wire: Connect tool, click out-port then in-port · pan: drag empty space · zoom: wheel · Del: delete selection · typing edits the selected node's word (or the run input when nothing is selected) · Ctrl+S saves · Ctrl +/−/0: UI scale";
+        // Menus and keymap dispatch these actions; they bubble to the root.
+        // Toolbar chips call the same do_* methods directly.
+        macro_rules! bind {
+            ($root:expr, $act:ty, $method:ident) => {{
+                let this = this.clone();
+                $root.on_action::<$act>(move |_, _, cx| {
+                    this.update(cx, |v: &mut FactoryView, cx: &mut Context<FactoryView>| {
+                        v.$method();
+                        v.menu_open = None;
+                        v.sub_open = None;
+                        cx.notify();
+                    });
+                })
+            }};
+            ($root:expr, $act:ty, $method:ident, $arg:expr) => {{
+                let this = this.clone();
+                $root.on_action::<$act>(move |_, _, cx| {
+                    this.update(cx, |v: &mut FactoryView, cx: &mut Context<FactoryView>| {
+                        v.$method($arg);
+                        v.menu_open = None;
+                        v.sub_open = None;
+                        cx.notify();
+                    });
+                })
+            }};
+        }
 
-        div()
+        let root = div()
             .id(ElementId::Name("root".into()))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -677,7 +829,47 @@ impl Render for FactoryView {
             .track_focus(&self.focus)
             .on_key_down(move |ev, _window, cx| {
                 this_key.update(cx, |v, cx| v.on_key(ev, cx));
+            });
+        // Open opens a native path dialog: handle at App level (needs &mut App).
+        let root = {
+            let this = this.clone();
+            root.on_action::<Open>(move |_, _, cx| {
+                FactoryView::open_dialog(&this, cx);
             })
+        };
+        let root = bind!(root, New, do_new);
+        let root = bind!(root, Save, do_save);
+        let root = bind!(root, DeleteSelected, do_delete_selected);
+        let root = bind!(root, Cancel, do_cancel);
+        let root = bind!(root, Backspace, do_backspace);
+        let root = bind!(root, Settings, do_settings);
+        let root = bind!(root, UiZoomIn, do_ui_zoom_in);
+        let root = bind!(root, UiZoomOut, do_ui_zoom_out);
+        let root = bind!(root, UiZoomReset, do_ui_zoom_reset);
+        let root = bind!(root, ToggleOutput, do_toggle_output);
+        let root = bind!(root, ToggleInspector, do_toggle_inspector);
+        let root = bind!(root, ResetStageView, do_reset_stage_view);
+        let root = bind!(root, Validate, do_validate);
+        let root = bind!(root, Compile, do_compile);
+        let root = bind!(root, Run, do_run);
+        let root = bind!(root, TargetJavaScript, do_set_target, "javascript");
+        let root = bind!(root, TargetPython, do_set_target, "python");
+        let root = bind!(root, TargetRust, do_set_target, "rust");
+        let root = bind!(root, ToolSelect, do_set_tool, Tool::Select);
+        let root = bind!(root, ToolSource, do_set_tool, Tool::Stamp(NodeKind::Source));
+        let root = bind!(root, ToolFilter, do_set_tool, Tool::Stamp(NodeKind::Filter));
+        let root = bind!(root, ToolTransform, do_set_tool, Tool::Stamp(NodeKind::Transform));
+        let root = bind!(root, ToolAi, do_set_tool, Tool::Stamp(NodeKind::Ai));
+        let root = bind!(root, ToolSink, do_set_tool, Tool::Stamp(NodeKind::Sink));
+        let root = bind!(root, ToolConnect, do_set_tool, Tool::Connect);
+        let root = bind!(root, ToolDelete, do_set_tool, Tool::Delete);
+        let root = bind!(root, About, do_about);
+
+        let mut root = root;
+        if show_menubar {
+            root = root.child(menubar);
+        }
+        root = root
             .child(toolbar)
             .child(
                 div()
@@ -686,19 +878,14 @@ impl Render for FactoryView {
                     .flex_1()
                     .min_h_0()
                     .child(stage)
-                    .child(inspector),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(0x6f6a7d))
-                    .bg(rgb(0x1b1a21))
-                    .child(hint),
+                    .child(right_panel),
             )
             .child(output_panel)
-            .child(status_bar)
+            .child(status_bar);
+        for d in dropdowns {
+            root = root.child(d);
+        }
+        root
     }
 }
 
@@ -711,7 +898,243 @@ fn tool_name(t: &Tool) -> String {
     }
 }
 
+/// Render a keymap string ("secondary-s", "delete") as a menu shortcut label.
+fn key_label(k: &str) -> String {
+    let mod_txt = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    if let Some(rest) = k.strip_prefix("secondary-") {
+        format!("{mod_txt}+{}", rest.to_uppercase())
+    } else {
+        match k {
+            "delete" => "Del".to_string(),
+            "escape" => "Esc".to_string(),
+            "backspace" => "Backspace".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// Short mouse hint for the status bar. Keybinds live in the menu bar, not here.
+fn tool_hint(t: &Tool) -> &'static str {
+    match t {
+        Tool::Select => "click machine to select, drag to move, wheel zooms stage, drag empty space pans",
+        Tool::Stamp(_) => "click the grid to stamp a machine",
+        Tool::Connect => "click an out-port (or machine), then an in-port",
+        Tool::Delete => "click a machine to delete it",
+    }
+}
+
 impl FactoryView {
+    /// A menu dropdown panel. `make` dispatches the same actions the keymap
+    /// and the native (macOS) menu use, so every entry point stays in sync.
+    fn dropdown_panel(
+        &self,
+        id_prefix: &str,
+        items: &[SpecItem],
+        x: f32,
+        top: f32,
+        this: &Entity<Self>,
+    ) -> Stateful<Div> {
+        let mut dd = div()
+            .id(ElementId::Name(format!("{id_prefix}").into()))
+            .absolute()
+            .left(px(x))
+            .top(px(top))
+            .w(rems(14.0))
+            .flex()
+            .flex_col()
+            .p_1()
+            .bg(rgb(0x201f27))
+            .border_1()
+            .border_color(rgb(0x403d4a))
+            .rounded_md();
+        for (j, item) in items.iter().enumerate() {
+            match item {
+                SpecItem::Sep => {
+                    dd = dd.child(div().w_full().h(px(1.0)).my_1().bg(rgb(0x33313d)));
+                }
+                SpecItem::Sub { label, .. } => {
+                    let open = self.sub_open == Some(j);
+                    let this_s = this.clone();
+                    dd = dd.child(
+                        div()
+                            .id(ElementId::Name(format!("{id_prefix}-sub-{j}").into()))
+                            .w_full()
+                            .h(rems(1.75))
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .rounded_sm()
+                            .bg(if open { rgb(0x322a1d) } else { rgb(0x201f27) })
+                            .text_xs()
+                            .text_color(rgb(0xcfcad8))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x3a3844)))
+                            .on_click(move |_, _, cx| {
+                                this_s.update(cx, |v, cx| {
+                                    v.sub_open = if v.sub_open == Some(j) { None } else { Some(j) };
+                                    cx.notify();
+                                });
+                            })
+                            .child(label.to_string())
+                            .child(div().text_xs().text_color(rgb(0x6f6a7d)).child(">")),
+                    );
+                }
+                SpecItem::Item { label, key, make } => {
+                    let make = *make;
+                    let keytxt = key.map(key_label).unwrap_or_default();
+                    dd = dd.child(
+                        div()
+                            .id(ElementId::Name(format!("{id_prefix}-item-{j}").into()))
+                            .w_full()
+                            .h(rems(1.75))
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgb(0xcfcad8))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x3a3844)))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(make(), cx);
+                            })
+                            .child(label.to_string())
+                            .child(div().text_xs().text_color(rgb(0x6f6a7d)).child(keytxt)),
+                    );
+                }
+            }
+        }
+        dd
+    }
+
+    fn section_label(text: &str) -> Div {
+        div()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(0x8f8a9c))
+            .child(text.to_string())
+    }
+
+    fn row(children: Vec<AnyElement>) -> Div {
+        let mut r = div().flex().flex_row().items_center().gap_1();
+        for c in children {
+            r = r.child(c);
+        }
+        r
+    }
+
+    /// Settings surface — an in-window panel (not a modal), per the doctrine:
+    /// settings never interrupt the canvas. Shown in place of the inspector.
+    fn settings_panel(&self, this: &Entity<Self>) -> Div {
+        let mut p = div()
+            .w(rems(18.75))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(0x1b1a21))
+            .border_l_1()
+            .border_color(rgb(0x2a2833))
+            .overflow_hidden();
+
+        p = p.child(Self::row(vec![
+            div()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xe6a23c))
+                .child("Settings".to_string())
+                .into_any_element(),
+            Self::chip(this, "settings-close", "Close", false, |v, _| v.do_settings())
+                .into_any_element(),
+        ]));
+
+        // UI scale
+        let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
+        p = p
+            .child(Self::section_label("UI scale (chrome; stage zoom is the wheel)"))
+            .child(Self::row(vec![
+                Self::chip(this, "set-ui-out", "−", false, |v, _| v.do_ui_zoom_out())
+                    .into_any_element(),
+                Self::chip(this, "set-ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
+                    v.do_ui_zoom_reset();
+                })
+                .into_any_element(),
+                Self::chip(this, "set-ui-in", "+", false, |v, _| v.do_ui_zoom_in()).into_any_element(),
+            ]));
+
+        // compile target
+        let targets: Vec<AnyElement> = ["javascript", "python", "rust"]
+            .iter()
+            .map(|t| {
+                Self::chip(this, &format!("set-tgt-{t}"), t, &self.model.target == t, {
+                    let t = t.to_string();
+                    move |v, _| v.do_set_target(&t)
+                })
+                .into_any_element()
+            })
+            .collect();
+        p = p
+            .child(Self::section_label("Compile target"))
+            .child(Self::row(targets));
+
+        // panels
+        p = p
+            .child(Self::section_label("Panels"))
+            .child(Self::row(vec![
+                Self::chip(this, "set-output", "Output", self.model.show_output, |v, _| {
+                    v.do_toggle_output();
+                })
+                .into_any_element(),
+                Self::chip(this, "set-inspector", "Inspector", self.model.show_inspector, |v, _| {
+                    v.do_toggle_inspector();
+                })
+                .into_any_element(),
+            ]))
+            .child(Self::row(vec![Self::chip(
+                this,
+                "set-stage-reset",
+                "Reset stage view",
+                false,
+                |v, _| v.do_reset_stage_view(),
+            )
+            .into_any_element()]));
+
+        // about
+        let path_txt = self
+            .model
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "unsaved".to_string());
+        p = p
+            .child(Self::section_label("About"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xcfcad8))
+                    .child("DataFactory 0.1.0 — GPUI desktop host over the canonical graph format.".to_string()),
+            )
+            .child(div().text_xs().text_color(rgb(0x8f8a9c)).child(format!("graph: {path_txt}")))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x8f8a9c))
+                    .child("docs: docs/UI.md (doctrine) · docs/FORMAT.md (format) · docs/PLAN.md (roadmap)".to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6f6a7d))
+                    .child("shortcuts are shown in the menu bar; open it with Alt".to_string()),
+            );
+        p
+    }
+
     fn inspector_panel(&self, this: &Entity<Self>) -> Div {
         let mut panel = div()
             .w(rems(18.75))

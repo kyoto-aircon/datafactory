@@ -44,6 +44,10 @@ fn default_ui_scale() -> f32 {
     1.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Sidecar view state. Never written into the canonical graph file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewState {
@@ -51,6 +55,10 @@ pub struct ViewState {
     pub positions: BTreeMap<NodeId, Pos>,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    #[serde(default = "default_true")]
+    pub show_output: bool,
+    #[serde(default = "default_true")]
+    pub show_inspector: bool,
 }
 
 impl Default for ViewState {
@@ -58,6 +66,8 @@ impl Default for ViewState {
         ViewState {
             positions: BTreeMap::new(),
             ui_scale: default_ui_scale(),
+            show_output: true,
+            show_inspector: true,
         }
     }
 }
@@ -121,6 +131,8 @@ pub struct EditorModel {
     pub input: String,
     pub output: String,
     pub ui_scale: f32,
+    pub show_output: bool,
+    pub show_inspector: bool,
 }
 
 impl EditorModel {
@@ -137,6 +149,8 @@ impl EditorModel {
             input: "[]".to_string(),
             output: String::new(),
             ui_scale: default_ui_scale(),
+            show_output: true,
+            show_inspector: true,
         }
     }
 
@@ -146,14 +160,16 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale) = match sidecar {
-            Some(v) => (v.positions, v.ui_scale),
-            None => (auto_layout(&graph), default_ui_scale()),
+        let (positions, ui_scale, show_output, show_inspector) = match sidecar {
+            Some(v) => (v.positions, v.ui_scale, v.show_output, v.show_inspector),
+            None => (auto_layout(&graph), default_ui_scale(), true, true),
         };
         let mut m = Self::new_empty();
         m.graph = graph;
         m.positions = positions;
         m.ui_scale = ui_scale;
+        m.show_output = show_output;
+        m.show_inspector = show_inspector;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         Ok(m)
@@ -170,6 +186,8 @@ impl EditorModel {
         let vs = ViewState {
             positions: self.positions.clone(),
             ui_scale: self.ui_scale,
+            show_output: self.show_output,
+            show_inspector: self.show_inspector,
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -505,17 +523,21 @@ mod tests {
         m.path = Some(f.clone());
         let a = m.stamp(NodeKind::Source, 60.0, 44.0);
         m.ui_scale = 1.5;
+        m.show_output = false;
+        m.show_inspector = false;
         m.save().unwrap();
         // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
         assert!(!raw.contains("positions"));
         assert!(!raw.contains("ui_scale"));
+        assert!(!raw.contains("show_output"));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
         let m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
+        assert!(!m2.show_output && !m2.show_inspector);
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -529,9 +551,10 @@ mod tests {
         assert_eq!(clamp_ui_scale(99.0), MAX_UI_SCALE);
         assert!((rem_px(1.0) - REM_BASE).abs() < 1e-6);
         assert!((rem_px(2.0) - 32.0).abs() < 1e-6);
-        // sidecars written before ui_scale existed deserialize to 1.0
+        // sidecars written before these fields existed get defaults
         let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
         assert_eq!(old.ui_scale, 1.0);
+        assert!(old.show_output && old.show_inspector);
         assert_eq!(ViewState::default().ui_scale, 1.0);
     }
 
