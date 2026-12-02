@@ -5,6 +5,7 @@
 //! and persisted in a sidecar `<file>.view.json`, which is interface-local and
 //! disposable — the format invariant "no rendering state in the format" holds.
 
+use crate::theme::{ThemeId, default_theme};
 use datafactory_format::{Graph, Node, NodeId, NodeKind, PortRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,6 +60,10 @@ pub struct ViewState {
     pub show_output: bool,
     #[serde(default = "default_true")]
     pub show_inspector: bool,
+    /// UI theme (see `theme.rs`). Sidecars written before themes existed
+    /// default to the default theme (pixel).
+    #[serde(default = "default_theme")]
+    pub theme: ThemeId,
 }
 
 impl Default for ViewState {
@@ -68,6 +73,7 @@ impl Default for ViewState {
             ui_scale: default_ui_scale(),
             show_output: true,
             show_inspector: true,
+            theme: default_theme(),
         }
     }
 }
@@ -85,17 +91,6 @@ pub fn kind_label(kind: &NodeKind) -> &'static str {
         NodeKind::Transform => "Transform",
         NodeKind::Ai => "AI Node",
         NodeKind::Sink => "Sink",
-    }
-}
-
-/// RGB hex used by the UI for each machine kind (mirrors prototype/index.html).
-pub fn kind_color(kind: &NodeKind) -> u32 {
-    match kind {
-        NodeKind::Source => 0x5d8a46,
-        NodeKind::Filter => 0xa08a2e,
-        NodeKind::Transform => 0xb06a1a,
-        NodeKind::Ai => 0x7a4fa0,
-        NodeKind::Sink => 0x3e6a7a,
     }
 }
 
@@ -133,6 +128,7 @@ pub struct EditorModel {
     pub ui_scale: f32,
     pub show_output: bool,
     pub show_inspector: bool,
+    pub theme: ThemeId,
 }
 
 impl EditorModel {
@@ -151,6 +147,7 @@ impl EditorModel {
             ui_scale: default_ui_scale(),
             show_output: true,
             show_inspector: true,
+            theme: default_theme(),
         }
     }
 
@@ -160,9 +157,21 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale, show_output, show_inspector) = match sidecar {
-            Some(v) => (v.positions, v.ui_scale, v.show_output, v.show_inspector),
-            None => (auto_layout(&graph), default_ui_scale(), true, true),
+        let (positions, ui_scale, show_output, show_inspector, theme) = match sidecar {
+            Some(v) => (
+                v.positions,
+                v.ui_scale,
+                v.show_output,
+                v.show_inspector,
+                v.theme,
+            ),
+            None => (
+                auto_layout(&graph),
+                default_ui_scale(),
+                true,
+                true,
+                default_theme(),
+            ),
         };
         let mut m = Self::new_empty();
         m.graph = graph;
@@ -170,6 +179,7 @@ impl EditorModel {
         m.ui_scale = ui_scale;
         m.show_output = show_output;
         m.show_inspector = show_inspector;
+        m.theme = theme;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         Ok(m)
@@ -188,6 +198,7 @@ impl EditorModel {
             ui_scale: self.ui_scale,
             show_output: self.show_output,
             show_inspector: self.show_inspector,
+            theme: self.theme,
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -525,12 +536,14 @@ mod tests {
         m.ui_scale = 1.5;
         m.show_output = false;
         m.show_inspector = false;
+        m.theme = ThemeId::Base;
         m.save().unwrap();
         // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
         assert!(!raw.contains("positions"));
         assert!(!raw.contains("ui_scale"));
         assert!(!raw.contains("show_output"));
+        assert!(!raw.contains("\"theme\""));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
@@ -538,6 +551,7 @@ mod tests {
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
         assert!(!m2.show_output && !m2.show_inspector);
+        assert_eq!(m2.theme, ThemeId::Base);
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -555,7 +569,10 @@ mod tests {
         let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
         assert_eq!(old.ui_scale, 1.0);
         assert!(old.show_output && old.show_inspector);
+        assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
         assert_eq!(ViewState::default().ui_scale, 1.0);
+        assert_eq!(ViewState::default().theme, ThemeId::Pixel);
+        assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod actions;
 mod model;
+mod theme;
 mod ui;
 
 use gpui::*;

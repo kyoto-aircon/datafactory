@@ -38,6 +38,8 @@ actions!(
         ToggleOutput,
         ToggleInspector,
         ResetStageView,
+        SetThemeBase,
+        SetThemePixel,
         // Factory
         Validate,
         Compile,
@@ -117,6 +119,14 @@ pub fn menu_specs() -> Vec<MenuSpec> {
                 item!("Toggle Output Panel", None, ToggleOutput),
                 item!("Toggle Inspector", None, ToggleInspector),
                 item!("Reset Stage View", None, ResetStageView),
+                SpecItem::Sep,
+                SpecItem::Sub {
+                    label: "Theme",
+                    items: vec![
+                        item!("Pixel (default)", None, SetThemePixel),
+                        item!("Base", None, SetThemeBase),
+                    ],
+                },
             ],
         },
         MenuSpec {
@@ -273,6 +283,42 @@ mod tests {
             })
             .collect();
         assert_eq!(subs, ["Compile Target", "Tool"]);
+    }
+
+    #[test]
+    fn view_menu_has_theme_submenu_with_both_themes() {
+        let specs = menu_specs();
+        let view = specs.iter().find(|m| m.name == "View").unwrap();
+        let subs: Vec<(&str, Vec<&str>)> = view
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                SpecItem::Sub { label, items } => Some((
+                    *label,
+                    items
+                        .iter()
+                        .filter_map(|it| match it {
+                            SpecItem::Item { label, .. } => Some(*label),
+                            _ => None,
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subs, [("Theme", vec!["Pixel (default)", "Base"])]);
+        // theme switching is menu-only: no keybinds (plain keys type into words)
+        for m in &specs {
+            let mut leaves = Vec::new();
+            flatten(&m.items, &mut leaves);
+            for leaf in leaves {
+                if let SpecItem::Item { label, key, .. } = leaf {
+                    if label.contains("Pixel") || *label == "Base" {
+                        assert!(key.is_none(), "theme item {label} must not be key-bound");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

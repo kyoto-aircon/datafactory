@@ -20,7 +20,8 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/main.rs` | Entry: `Application::new().run(...)`, registers menus + keymap, one window, optional file arg |
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command` |
-| `app/src/ui.rs` | `FactoryView` (gpui `Render`): menu bar / toolbar / stage / right panel (settings or inspector) / output / status bar |
+| `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
+| `app/src/ui.rs` | `FactoryView` (gpui `Render`): menu bar / toolbar / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 
 Screen layout (top to bottom): menu bar → toolbar → main row (stage flex-1 + right
 panel) → output panel (toggle) → status bar. No hint bar — keybinds live in the
@@ -89,10 +90,44 @@ What we ship:
   `show_inspector`); whether the panel is open is transient.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
+- **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
+  View → Theme ▸, persisted in the sidecar as `theme`, default **pixel**; it never
+  enters the canonical graph file.
 
-## Design system
+## Themes
 
-Anchored to the prototype's tokens. Do not invent new ones.
+Themes are **pure data** in `app/src/theme.rs` (`ThemeId` + `Theme`: color tokens as
+`u32` RGBA + style flags — no gpui types, unit-tested headless). `ui.rs` resolves
+`theme(model.theme)` once per render and reads every color from it; hardcoded
+`rgb(0x…)` in `ui.rs` is a bug. Adding a theme = adding one `Theme` constant + one
+`ThemeId` variant; nothing else changes.
+
+- **Base** — the bare minimum: the prototype-anchored palette below, zero
+  decoration, rounded tiles, line grid, round ports, smooth bezier belts. This is
+  the reference implementation of every component in its simplest form.
+- **Pixel** — the **default** theme, inspired by rebased.gitlab.com (GitLab Rebased
+  2026): near-black page (`#050408`), tiles with 1px hairline edges
+  (`rgba(247,247,245,0.14)`), square corners everywhere, monospace-feel microcopy,
+  and a **dynamically drawn pixel-art stage backdrop**: instead of grid lines, the
+  stage canvas paints a field of small squares — faint gray dots plus diagonal
+  dithered "beams" colored from two ramps (cool: purples/blues/pinks; warm:\r
+  oranges/creams/reds, sampled from the site's own backdrop generator), quantized
+  with a 4×4 Bayer ordered dither so the bands read as pixel art. The drawing is
+  deterministic (hash of cell coords — no randomness, no animation in v1), drawn
+  in code on the canvas, never an image asset. In pixel theme: ports are squares,\r
+  belts are stepped (bezier quantized to an 8-unit grid, drawn as right-angle\r
+  segments), machine tiles are square with a hard offset pixel shadow, and machine\r
+  kinds use vivid data-viz colors (green/amber/orange/purple/aqua). Chrome (menu,\r
+  toolbar, panels, chips) stays flat tiles + hairlines even in pixel theme — the\r
+  pixel art lives on the stage canvas only.
+- Selection: Settings panel → Theme chips, or View → Theme ▸ (menu only, no keybind —
+  plain keys type into words). Persisted per factory in the sidecar as `theme`\r
+  (`"base"`/`"pixel"`); sidecars written before themes existed default to **pixel**.
+
+## Design system (base theme tokens)
+
+The base theme's tokens, anchored to the prototype. Do not invent new ones; the pixel
+theme re-skins the same token list in `app/src/theme.rs`.
 
 | Token | Value |
 |---|---|
@@ -114,11 +149,11 @@ Component inventory (all in `app/src/ui.rs`):
 
 | Component | Definition | Used for |
 |---|---|---|
-| `chip` | toolbar button, border 1px, radius 6px, active = amber border + `#322a1d` bg | all toolbar actions |
-| machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge | one per node |
-| port dot | painted circle in belts canvas | out (green) / in (blue) / hot (amber) |
-| belt | painted filled bezier polygon in belts canvas | one per graph belt |
-| grid | painted lines in grid canvas | background |
+| `chip` | toolbar button, border 1px, radius 6px (base) / square (pixel), active = accent border + tinted bg | all toolbar actions + settings |
+| machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge; pixel theme adds a hard offset shadow div behind it | one per node |
+| port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
+| belt | painted filled bezier polygon (base) / stepped right-angle polygon (pixel) in belts canvas | one per graph belt |
+| grid | painted lines (base) / painted pixel-dot field with dithered diagonal beams (pixel) in grid canvas | stage background |
 
 ## Conventions
 
@@ -166,7 +201,11 @@ Rules:
   is truly needed.
 - No hidden state — toolbar/status/inspector always reflect the model.
 - No modal dialogs in v1 — status bar carries errors and hints.
-- Don't "modernize" the prototype's look; the GUI must feel like the prototype.
+- Base theme: don't "modernize" the prototype's look; the GUI must feel like the prototype.
+- Pixel theme: pixel art is drawn in code on the stage canvas only, and it is
+  **deterministic** (hash of grid cell coords — no RNG, no animation loop in v1).
+  Chrome stays flat tiles + hairlines; no gradients, glows, or rounded corners in
+  pixel theme; the colored beams are quantized ramp stops (Bayer dither), not smooth blends.
 
 ## Decision log
 
@@ -195,3 +234,11 @@ Rules:
   in-window panel replacing the inspector (never a modal). No plain-letter keybindings (they
   would eat word typing) — enforced by test. Dropdowns paint last because gpui 0.2.2 has no
   z-index.
+- 2026-12-03 — themes (see "Themes"): all UI colors moved from hardcoded `rgb(0x…)` in `ui.rs`
+  into `app/src/theme.rs` as pure data (`ThemeId` + `Theme`). **Base** = the prototype-anchored
+  palette, zero decoration; **Pixel** = rebased.gitlab.com-inspired and is the **default** —
+  near-black bg, hairline-edged square tiles, dot-grid stage with deterministic Bayer-dithered
+  diagonal color beams drawn on canvas, square ports, stepped belts, pixel-shadowed machine tiles,
+  vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
+  (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
+  in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
