@@ -168,7 +168,7 @@ theme re-skins the same token list in `app/src/theme.rs`.
 | accent (amber) | `#e6a23c`, hover/bright `#ffd27a` |
 | ok | `#8fce6f` (out ports), in port `#6fa8ce`, danger `#d05b5b` |
 | machine colors | source `#5d8a46`, filter `#a08a2e`, transform `#b06a1a`, ai `#7a4fa0`, sink `#3e6a7a` |
-| belt | `#e6a23c`, 6 world units thick, cubic bezier with horizontal handles |
+| belt | `#e6a23c`, 6 world units thick, constant width; centerline = cubic bezier with horizontal handles |
 | radius | 8px tiles / 6px chips |
 | type | system-ui; machine kind label 9px bold, machine word 8px, UI 11–13px, status/hint 11px |
 
@@ -191,7 +191,7 @@ Component inventory (all in `app/src/ui.rs`):
 | `chip` | top-bar chip, border 1px, radius 6px (base) / square (pixel), active = accent border + tinted bg | top-bar actions + settings panel |
 | machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge; pixel theme adds a hard offset shadow div behind it | one per node |
 | port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
-| belt | painted filled bezier polygon (base) / stepped right-angle polygon (pixel) in belts canvas | one per graph belt |
+| belt | painted in belts canvas as **constant-width segment quads + joint caps** (round caps in base, square caps in pixel) over a bezier (base) / 8-unit-stepped (pixel) centerline — never a miter offset polygon, which pinches at joints | one per graph belt |
 | grid | painted lines at cell corners with adaptive step (both themes); pixel theme adds the pixel-dot/beam field at the same corners plus a faint hairline grid underneath | stage background |
 | cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
 
@@ -355,6 +355,12 @@ sidebar.
   vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
   (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
   in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
+- 2026-12-03 — belts render as constant-width segment quads + joint caps
+  (`belt_polygons` in model.rs) instead of a miter offset polygon: the old
+  `thick_polyline` spiked at the last point (wrap-around normal) and pinched at
+  curve joints, so belt thickness varied along the cable. Now every segment is
+  exactly BELT_W wide and caps fill the joints; caps are round discs in base,
+  squares in pixel theme.
 - 2026-12-03 — workspace (see "Workspace"): the app opens any file (factory iff it parses as a
   canonical graph, else a text document) or a folder as a project (Zed-style tree sidebar +
   closable tab bar, tab bar on by default, both toggleable in View/Settings). Dirty-change rules

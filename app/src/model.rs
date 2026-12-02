@@ -499,26 +499,56 @@ pub fn belt_points(p1: (f32, f32), p2: (f32, f32)) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// Offset polygon around a polyline (miter joins), for filling a thick belt.
-pub fn thick_polyline(points: &[(f32, f32)], width: f32) -> Vec<(f32, f32)> {
-    if points.len() < 2 {
-        return points.to_vec();
+/// One constant-width belt segment as a closed 4-corner quad polygon.
+pub fn seg_quad(a: (f32, f32), b: (f32, f32), half: f32) -> [(f32, f32); 4] {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy).max(1e-6);
+    let nx = -dy / len * half;
+    let ny = dx / len * half;
+    [
+        (a.0 + nx, a.1 + ny),
+        (b.0 + nx, b.1 + ny),
+        (b.0 - nx, b.1 - ny),
+        (a.0 - nx, a.1 - ny),
+    ]
+}
+
+/// Joint cap at `p`: a filled polygon — square in the pixel theme, otherwise a
+/// `sides`-gon approximating a disc of radius `half`.
+pub fn cap_polygon(p: (f32, f32), half: f32, sides: u32, pixel: bool) -> Vec<(f32, f32)> {
+    if pixel {
+        return vec![
+            (p.0 - half, p.1 - half),
+            (p.0 + half, p.1 - half),
+            (p.0 + half, p.1 + half),
+            (p.0 - half, p.1 + half),
+        ];
     }
+    (0..sides.max(3))
+        .map(|i| {
+            let ang = i as f32 / sides.max(3) as f32 * std::f32::consts::TAU;
+            (p.0 + ang.cos() * half, p.1 + ang.sin() * half)
+        })
+        .collect()
+}
+
+/// A belt as filled polygons: one constant-width quad per centerline segment
+/// plus a cap at every joint, so the cable is exactly `width` thick everywhere
+/// (a miter offset polygon pinches at joints and spikes at the ends).
+pub fn belt_polygons(points: &[(f32, f32)], width: f32, pixel: bool) -> Vec<Vec<(f32, f32)>> {
     let half = width / 2.0;
-    let mut left = Vec::with_capacity(points.len());
-    let mut right = Vec::with_capacity(points.len());
-    for i in 0..points.len() {
-        let prev = points[i.saturating_sub(1)];
-        let next = points[((i + 1) % points.len()).min(points.len() - 1)];
-        let dx = next.0 - prev.0;
-        let dy = next.1 - prev.1;
-        let len = dx.hypot(dy).max(1e-6);
-        let nx = -dy / len;
-        let ny = dx / len;
-        left.push((points[i].0 + nx * half, points[i].1 + ny * half));
-        right.push((points[i].0 - nx * half, points[i].1 - ny * half));
+    let mut out = Vec::new();
+    for w in points.windows(2) {
+        let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        if len > 1e-6 {
+            out.push(seg_quad(w[0], w[1], half).to_vec());
+        }
     }
-    left.into_iter().chain(right.into_iter().rev()).collect()
+    for p in points {
+        out.push(cap_polygon(*p, half, 12, pixel));
+    }
+    out
 }
 
 /// Deterministic layout when no sidecar exists: topological depth → column.
@@ -911,12 +941,38 @@ mod tests {
     }
 
     #[test]
-    fn thick_polyline_brackets_the_line() {
-        let pts = vec![(0.0, 0.0), (100.0, 0.0)];
-        let poly = thick_polyline(&pts, 6.0);
-        assert_eq!(poly.len(), 4);
-        assert!(poly.iter().any(|p| (p.1 - 3.0).abs() < 1e-4));
-        assert!(poly.iter().any(|p| (p.1 + 3.0).abs() < 1e-4));
+    fn belt_polygons_have_constant_width_everywhere() {
+        // a curve, like a real belt: the old miter polygon pinched here
+        let pts = belt_points((0.0, 0.0), (300.0, 100.0));
+        let polys = belt_polygons(&pts, BELT_W, false);
+        // one quad per segment (16) + one cap per point (17)
+        assert_eq!(polys.len(), 16 + 17);
+        for seg in &polys[..16] {
+            assert_eq!(seg.len(), 4);
+            // opposite quad edges are the two "width" edges: length == BELT_W
+            let w1 = (seg[0].0 - seg[3].0).hypot(seg[0].1 - seg[3].1);
+            let w2 = (seg[1].0 - seg[2].0).hypot(seg[1].1 - seg[2].1);
+            assert!((w1 - BELT_W).abs() < 1e-3 && (w2 - BELT_W).abs() < 1e-3);
+        }
+        // caps: 12-gon discs of radius BELT_W/2 (base), squares (pixel)
+        let cap = &polys[16];
+        assert_eq!(cap.len(), 12);
+        for p in cap {
+            let r = (p.0 - pts[0].0).hypot(p.1 - pts[0].1);
+            assert!((r - BELT_W / 2.0).abs() < 1e-3);
+        }
+        let sq = belt_polygons(&pts, BELT_W, true);
+        assert_eq!(sq[16].len(), 4, "pixel caps are squares");
+        let c = &sq[16];
+        assert!((c[1].0 - c[0].0 - BELT_W).abs() < 1e-3);
+    }
+
+    #[test]
+    fn belt_polygons_handle_degenerate_input() {
+        assert!(belt_polygons(&[], BELT_W, false).is_empty());
+        assert!(belt_polygons(&[(1.0, 1.0)], BELT_W, false).len() == 1, "single point = cap only");
+        let dup = vec![(5.0, 5.0), (5.0, 5.0)];
+        assert_eq!(belt_polygons(&dup, BELT_W, false).len(), 2, "zero-length seg skipped, caps kept");
     }
 
     #[test]

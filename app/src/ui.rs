@@ -1141,10 +1141,15 @@ impl Render for FactoryView {
                         } else {
                             pts
                         };
-                        let poly = thick_polyline(&pts, BELT_W);
-                        let screen: Vec<(f32, f32)> = poly
+                        // constant-width segment quads + joint caps (no pinching)
+                        let polys = belt_polygons(&pts, BELT_W, th.pixel);
+                        let screen: Vec<Vec<(f32, f32)>> = polys
                             .iter()
-                            .map(|(x, y)| world_to_screen(*x, *y, v.pan, v.zoom))
+                            .map(|poly| {
+                                poly.iter()
+                                    .map(|(x, y)| world_to_screen(*x, *y, v.pan, v.zoom))
+                                    .collect()
+                            })
                             .collect();
                         belts.push(screen);
                     }
@@ -1169,16 +1174,19 @@ impl Render for FactoryView {
                 )
             },
             |_bounds, (origin, belts, belt_color, ports, port_colors, zoom, pixel), window, _cx| {
-                for poly in belts {
-                    if poly.len() < 2 {
-                        continue;
+                for polys in belts {
+                    for poly in polys {
+                        if poly.len() < 2 {
+                            continue;
+                        }
+                        let mut path =
+                            Path::new(point(origin.x + px(poly[0].0), origin.y + px(poly[0].1)));
+                        for p in &poly[1..] {
+                            path.line_to(point(origin.x + px(p.0), origin.y + px(p.1)));
+                        }
+                        path.line_to(point(origin.x + px(poly[0].0), origin.y + px(poly[0].1)));
+                        window.paint_path(path, rgba(belt_color));
                     }
-                    let mut path = Path::new(point(origin.x + px(poly[0].0), origin.y + px(poly[0].1)));
-                    for p in &poly[1..] {
-                        path.line_to(point(origin.x + px(p.0), origin.y + px(p.1)));
-                    }
-                    path.line_to(point(origin.x + px(poly[0].0), origin.y + px(poly[0].1)));
-                    window.paint_path(path, rgba(belt_color));
                 }
                 let (out_c, in_c, hot_c, ring_c) = port_colors;
                 for (x, y, is_out, hot) in ports {
