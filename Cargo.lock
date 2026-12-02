@@ -77,6 +77,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "datafactory-mcp"
+version = "0.1.0"
+dependencies = [
+ "datafactory-cli",
+ "datafactory-format",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "datafactory-projections"
 version = "0.1.0"
 dependencies = [
