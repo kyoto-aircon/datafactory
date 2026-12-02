@@ -188,10 +188,15 @@ Component inventory (all in `app/src/ui.rs`):
 Interactions (mirror the prototype):
 
 - Stamp: pick a machine tool in the top bar, click empty grid (centers on the
-  cursor; snaps to the cell only if snap is on).
-- Wire: Connect tool → click out-port (or machine) → click in-port.
+  cursor; snaps to the cell only if snap is on). **One-shot:** the tool returns to
+  Select after stamping, so you can immediately select/move/type. Clicking an
+  existing machine while stamping selects it and also returns to Select.
+- Wire: Connect tool → click out-port (or machine) → click in-port. **One-shot:**
+  returns to Select after a successful wire (stays in Connect if the wire fails).
 - Select: click machine. Move: drag machine (snaps live while dragging when snap
   is on, free placement when off — the default). Pan: drag empty space.
+- Delete is a **mode**: it stays active for deleting several machines; Esc or the
+  Select chip exits it.
 - Zoom: wheel, anchored at cursor, clamp 30%–250% (direction follows the natural
   scrolling setting).
 - Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
@@ -267,6 +272,10 @@ Rules:
   in-window panel replacing the inspector (never a modal). No plain-letter keybindings (they
   would eat word typing) — enforced by test. Dropdowns paint last because gpui 0.2.2 has no
   z-index.
+- 2026-12-03 — one-shot tools: Stamp and Connect return to Select after completing
+  their action (stamp placed / wire connected), so you never have to click Select
+  just to select a building. Clicking an existing machine while in Stamp selects it
+  and returns to Select too. Delete stays active as a mode (Esc/Select exits).
 - 2026-12-03 — grid feel: snapping is now optional and OFF by default (sidecar
   `snap_to_grid`); when on it snaps live during drag and outlines the hovered cell.
   Pixel dots moved from cell centers to cell corners so dots, lines, and snap all

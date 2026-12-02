@@ -264,8 +264,15 @@ impl FactoryView {
                 self.model.status = String::new();
             }
             Tool::Stamp(kind) => {
-                if hit_machine(&self.model.positions, wx, wy).is_none() {
+                if let Some(id) = hit_machine(&self.model.positions, wx, wy) {
+                    // clicked an existing machine: select it instead of stamping
+                    self.model.selected = Some(id);
+                    self.model.tool = Tool::Select;
+                } else {
                     self.model.stamp(kind, wx, wy);
+                    // one-shot tool: back to Select so the new machine can be
+                    // selected/moved/typed on immediately
+                    self.model.tool = Tool::Select;
                 }
             }
             Tool::Connect => {
@@ -275,7 +282,11 @@ impl FactoryView {
                         self.model.status = format!("connect from {id} — now click an input port");
                     } else if let Some(from) = self.model.connect_from.clone() {
                         match self.model.connect(&from, &id) {
-                            Ok(()) => self.model.connect_from = None,
+                            Ok(()) => {
+                                self.model.connect_from = None;
+                                // one-shot tool: back to Select after a successful wire
+                                self.model.tool = Tool::Select;
+                            }
                             Err(e) => self.model.status = e,
                         }
                     }
@@ -1089,8 +1100,8 @@ fn key_label(k: &str) -> String {
 fn tool_hint(t: &Tool) -> &'static str {
     match t {
         Tool::Select => "click machine to select, drag to move, wheel zooms stage, drag empty space pans",
-        Tool::Stamp(_) => "click the grid to stamp a machine",
-        Tool::Connect => "click an out-port (or machine), then an in-port",
+        Tool::Stamp(_) => "click the grid to stamp a machine — returns to Select",
+        Tool::Connect => "click an out-port (or machine), then an in-port — returns to Select after wiring",
         Tool::Delete => "click a machine to delete it",
     }
 }
