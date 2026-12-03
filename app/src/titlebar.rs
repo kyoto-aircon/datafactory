@@ -18,7 +18,9 @@ use gpui::prelude::*;
 use gpui::*;
 
 /// Titlebar height in rems (chrome scales with UI scale like the top bar).
-const BAR_H: f32 = 2.0;
+/// `pub` because `ui.rs` must add it to the top-bar height to place the menu
+/// dropdowns below the menu row (the titlebar is the root's first row).
+pub const BAR_H: f32 = 2.0;
 /// Width of one window-control button, in rems.
 const BTN_W: f32 = 2.75;
 /// Extra left padding on macOS so the title clears the native traffic lights.

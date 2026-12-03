@@ -165,7 +165,15 @@ What we ship:
   Project Tree, Tab Bar, Theme ▸, Natural Scrolling ▸, Snap to Grid ▸),
   Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
   Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
-  without measuring; dropdowns are painted last (gpui 0.2.2 has no z-index — paint
+  without measuring. A dropdown is an absolute child of the root, so its **Y**
+  (top-level panel and its submenu alike) is
+  `(titlebar BAR_H + 2.25) * rem + 1px` — custom titlebar + top-bar `py_1`
+  padding + 1.75rem button + 1px border — which makes it hang below the menu
+  row; leaving the titlebar out lands it on top of its own button. **X** stays
+  `px_2 (0.5rem) + i * (5rem button + 0.25rem gap)`, the submenu one panel
+  width (14rem) further right. When the bar wraps at high UI scale, the menu row
+  is still the first row and the panel overlays the wrapped chip rows (normal
+  menu behavior). Dropdowns are painted last (gpui 0.2.2 has no z-index — paint
   order is tree order).
 - **Keymap:** `cx.bind_keys` with `secondary-…` (Cmd on macOS, Ctrl elsewhere).
   Never bind plain letters — those keys type into the selected node's word
