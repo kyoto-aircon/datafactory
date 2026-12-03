@@ -567,7 +567,7 @@ impl FactoryView {
         let (wx, wy) = screen_to_world(lx, ly, self.pan, self.zoom);
         match self.model.tool.clone() {
             Tool::Select => {
-                if let Some(id) = hit_machine(&self.model.positions, wx, wy) {
+                if let Some(id) = hit_machine(&self.model.graph, &self.model.positions, wx, wy) {
                     self.model.selected = Some(id.clone());
                     let p = self.model.positions[&id];
                     self.drag = Some(Drag::Move {
@@ -582,7 +582,7 @@ impl FactoryView {
                 self.model.status = String::new();
             }
             Tool::Stamp(kind) => {
-                if let Some(id) = hit_machine(&self.model.positions, wx, wy) {
+                if let Some(id) = hit_machine(&self.model.graph, &self.model.positions, wx, wy) {
                     // clicked an existing machine: select it instead of stamping
                     self.model.selected = Some(id);
                     self.model.tool = Tool::Select;
@@ -608,13 +608,13 @@ impl FactoryView {
                             Err(e) => self.model.status = e,
                         }
                     }
-                } else if let Some(id) = hit_machine(&self.model.positions, wx, wy) {
+                } else if let Some(id) = hit_machine(&self.model.graph, &self.model.positions, wx, wy) {
                     self.model.connect_from = Some(id.clone());
                     self.model.status = format!("connect from {id} — now click an input port");
                 }
             }
             Tool::Delete => {
-                if let Some(id) = hit_machine(&self.model.positions, wx, wy) {
+                if let Some(id) = hit_machine(&self.model.graph, &self.model.positions, wx, wy) {
                     self.model.delete_node(&id);
                 }
             }
@@ -808,49 +808,34 @@ impl FactoryView {
             .child(text.to_uppercase())
     }
 
+    /// Text carrier for one machine tile. The silhouette itself (fill + border
+    /// + pixel shadow) is painted on the shapes canvas from `kind_outline` — the
+    /// same pure outline `hit_machine` uses — so what you see is what you click.
     fn machine_div(&self, id: &NodeId, pos: Pos) -> Div {
         let th = themes::theme(self.model.theme);
         let (lx, ly) = world_to_screen(pos.x, pos.y, self.pan, self.zoom);
         let w = MACHINE_W * self.zoom;
         let h = MACHINE_H * self.zoom;
         let node = &self.model.graph.nodes[id];
-        let color = th.kind_color(&node.kind);
-        let selected = self.model.selected.as_deref() == Some(id.as_str());
-        let connect_from = self.model.connect_from.as_deref() == Some(id.as_str());
         let blocked = matches!(node.kind, NodeKind::Ai)
             && !node
                 .contract
                 .as_ref()
                 .map(|c| c.is_frozen())
                 .unwrap_or(false);
-        let border_color = if blocked {
-            rgba(th.danger)
-        } else if selected || connect_from {
-            rgba(th.accent_bright)
-        } else {
-            rgba(th.machine_border)
-        };
         // node text scales WITH the tile (stage zoom), clamped so it stays
         // legible at the 30% zoom floor and does not blow up at 250%
         // (docs/UI.md decision log 2026-12-03, item 1)
         let label_px = (9.0 * self.zoom).clamp(6.0, 15.0);
         let word_px = (8.0 * self.zoom).clamp(5.0, 13.0);
         let badge_px = (7.0 * self.zoom).clamp(4.5, 11.0);
-        let word = truncate_word(&node.word, word_max_chars(0.92, word_px));
+        let word = truncate_word(&node.word, word_max_chars(kind_text_span(&node.kind), word_px));
         div()
             .absolute()
             .left(px(lx))
             .top(px(ly))
             .w(px(w))
             .h(px(h))
-            .rounded(if th.pixel {
-                px(0.0)
-            } else {
-                px((8.0 * self.zoom).max(4.0))
-            })
-            .bg(rgba(color))
-            .border(if selected || connect_from { px(2.0) } else { px(1.5) })
-            .border_color(border_color)
             .flex()
             .flex_col()
             .items_center()
@@ -883,20 +868,21 @@ impl FactoryView {
             })
     }
 
-    /// Hard offset pixel shadow behind a machine tile (pixel theme only).
-    fn machine_shadow_div(&self, pos: Pos) -> Div {
-        let th = themes::theme(self.model.theme);
-        let (lx, ly) = world_to_screen(pos.x, pos.y, self.pan, self.zoom);
-        let sh = 4.0 * self.zoom;
-        div()
-            .absolute()
-            .left(px(lx + sh))
-            .top(px(ly + sh))
-            .w(px(MACHINE_W * self.zoom))
-            .h(px(MACHINE_H * self.zoom))
-            .rounded(px(0.0))
-            .bg(rgba(th.machine_shadow))
+}
+
+/// Paint a closed polygon (screen-space points) as a filled path.
+/// gpui 0.2.2 `paint_path` fills — there is no stroke primitive — so machine
+/// borders are painted as outer outline (border color) + inset outline (fill).
+fn paint_outline(window: &mut Window, pts: &[(f32, f32)], color: u32) {
+    if pts.len() < 3 {
+        return;
     }
+    let mut path = Path::new(point(px(pts[0].0), px(pts[0].1)));
+    for p in &pts[1..] {
+        path.line_to(point(px(p.0), px(p.1)));
+    }
+    path.line_to(point(px(pts[0].0), px(pts[0].1)));
+    window.paint_path(path, rgba(color));
 }
 
 /// Grid lines at cell corners, with an adaptive step so on-screen spacing stays
@@ -1178,19 +1164,64 @@ impl Render for FactoryView {
         .absolute()
         .inset_0();
 
-        // pixel theme: a hard offset shadow div behind each machine tile
+        /* ----- shapes canvas: per-kind silhouettes (paint layer under the tiles) ----- */
+        let this_shapes = this.clone();
+        let shapes_canvas = canvas(
+            move |bounds, _window, cx| {
+                let v = this_shapes.read(cx);
+                let th = themes::theme(v.model.theme);
+                let mut shapes = Vec::new();
+                for (id, p) in &v.model.positions {
+                    let Some(node) = v.model.graph.nodes.get(id) else { continue };
+                    let hot = v.model.selected.as_deref() == Some(id.as_str())
+                        || v.model.connect_from.as_deref() == Some(id.as_str());
+                    let blocked = matches!(node.kind, NodeKind::Ai)
+                        && !node.contract.as_ref().map(|c| c.is_frozen()).unwrap_or(false);
+                    let border = if blocked {
+                        th.danger
+                    } else if hot {
+                        th.accent_bright
+                    } else {
+                        th.machine_border
+                    };
+                    let bw = if hot { 2.0 } else { 1.5 };
+                    shapes.push((*p, node.kind.clone(), th.kind_color(&node.kind), border, bw));
+                }
+                (bounds.origin, shapes, th.pixel, th.machine_shadow, v.pan, v.zoom)
+            },
+            |_bounds, (origin, shapes, pixel, shadow_color, pan, zoom), window, _cx| {
+                for (pos, kind, fill, border, bw) in &shapes {
+                    let outline = kind_outline(kind);
+                    let sh = if pixel { 4.0 * zoom } else { 0.0 };
+                    // local tile coords -> screen px (dx/dy are screen-px offsets)
+                    let map = |lx: f32, ly: f32, dx: f32, dy: f32| -> (f32, f32) {
+                        let (sx, sy) = world_to_screen(pos.x + lx + dx / zoom, pos.y + ly + dy / zoom, pan, zoom);
+                        (f32::from(origin.x) + sx, f32::from(origin.y) + sy)
+                    };
+                    if pixel {
+                        let pts: Vec<(f32, f32)> =
+                            outline.iter().map(|(x, y)| map(*x, *y, sh, sh)).collect();
+                        paint_outline(window, &pts, shadow_color);
+                    }
+                    let outer: Vec<(f32, f32)> =
+                        outline.iter().map(|(x, y)| map(*x, *y, 0.0, 0.0)).collect();
+                    paint_outline(window, &outer, *border);
+                    let inner_pts = inset_outline(&outline, MACHINE_W, MACHINE_H, *bw);
+                    let inner: Vec<(f32, f32)> =
+                        inner_pts.iter().map(|(x, y)| map(*x, *y, 0.0, 0.0)).collect();
+                    paint_outline(window, &inner, *fill);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        // machine divs carry only the text; silhouettes are painted above
         let machines: Vec<Div> = self
             .model
             .positions
             .iter()
-            .flat_map(|(id, pos)| {
-                let mut v = Vec::new();
-                if th.pixel {
-                    v.push(self.machine_shadow_div(*pos));
-                }
-                v.push(self.machine_div(id, *pos));
-                v
-            })
+            .map(|(id, pos)| self.machine_div(id, *pos))
             .collect();
 
         let this_belts = this.clone();
@@ -1319,6 +1350,7 @@ impl Render for FactoryView {
                 this_wheel.update(cx, |v, cx| v.on_scroll(ev, origin, cx));
             })
             .child(grid_canvas)
+            .child(shapes_canvas)
             .children(machines)
             .child(belts_canvas);
 
