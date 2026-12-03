@@ -1094,8 +1094,13 @@ impl Render for FactoryView {
         let show_menubar = cfg!(not(target_os = "macos"));
         let rem = rem_px(self.model.ui_scale);
         let specs = menu_specs();
-        // dropdown top = bar height: py_1 (2x .25rem) + menu button 1.75rem + 1px border
-        let menu_h = 2.25 * rem + 1.0;
+        // Dropdown top = the row directly under the menu row, measured from the
+        // root: custom titlebar (titlebar::BAR_H rem) + top-bar padding py_1
+        // (2 × .25rem) + menu button 1.75rem + 1px border, so
+        // (BAR_H + 2.25) * rem + 1px. The dropdowns are absolute children of the
+        // root, whose FIRST row is the titlebar — leaving BAR_H out puts the
+        // panel on top of its own menu button.
+        let menu_h = (crate::titlebar::BAR_H + 2.25) * rem + 1.0;
         let mut topbar = div()
             .id(ElementId::Name("topbar".into()))
             .flex()
