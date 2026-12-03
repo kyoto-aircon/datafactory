@@ -1793,7 +1793,11 @@ impl FactoryView {
     }
 
     /// Closable tab strip (Zed-style; on by default, View → Tab Bar to hide).
-    /// Tab = activate; the small `x` sibling = close (dirty → inline confirm).
+    /// One div per tab: `[name ... x]` — the close `x` sits INSIDE the tab bounds
+    /// (browser/Zed style), always rendered (faint on inactive tabs, accent on the
+    /// active one, danger on hover). Clicking the tab activates it; clicking the x
+    /// closes it (dirty → inline confirm) and stops propagation so it does not
+    /// also activate. (docs/UI.md decision log 2026-12-03, item 3)
     fn tab_strip(&self, this: &Entity<Self>) -> Stateful<Div> {
         let th = themes::theme(self.model.theme);
         let mut bar = div()
@@ -1815,53 +1819,55 @@ impl FactoryView {
             let label = format!("{name}{}", if dirty { "*" } else { "" });
             let this_t = this.clone();
             let this_c = this.clone();
-            bar = bar
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("tab-{i}").into()))
-                        .w(rems(8.0))
-                        .h(rems(1.75))
-                        .px_2()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .rounded(rad(th, 0.25))
-                        .bg(if active { rgba(th.chip_active_bg) } else { rgba(th.chip_bg) })
-                        .border_1()
-                        .border_color(if active { rgba(th.accent) } else { rgba(th.border_strong) })
-                        .text_xs()
-                        .text_color(if active { rgba(th.accent) } else { rgba(th.text_body) })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(th.hover)))
-                        .on_click(move |_, _, cx| {
-                            this_t.update(cx, |v, cx| {
-                                v.activate_tab(i);
-                                cx.notify();
-                            });
-                        })
-                        .child(div().overflow_hidden().child(label)),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("tab-close-{i}").into()))
-                        .w(rems(1.25))
-                        .h(rems(1.75))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(rad(th, 0.25))
-                        .text_xs()
-                        .text_color(rgba(th.text_faint))
-                        .cursor_pointer()
-                        .hover(|st| st.bg(rgba(th.hover)).text_color(rgba(th.danger)))
-                        .on_click(move |_, _, cx| {
-                            this_c.update(cx, |v, cx| {
-                                v.request_close_tab(i);
-                                cx.notify();
-                            });
-                        })
-                        .child("x"),
-                );
+            bar = bar.child(
+                div()
+                    .id(ElementId::Name(format!("tab-{i}").into()))
+                    .w(rems(9.0))
+                    .h(rems(1.75))
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .rounded(rad(th, 0.25))
+                    .bg(if active { rgba(th.chip_active_bg) } else { rgba(th.chip_bg) })
+                    .border_1()
+                    .border_color(if active { rgba(th.accent) } else { rgba(th.border_strong) })
+                    .text_xs()
+                    .text_color(if active { rgba(th.accent) } else { rgba(th.text_body) })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(th.hover)))
+                    .on_click(move |_, _, cx| {
+                        this_t.update(cx, |v, cx| {
+                            v.activate_tab(i);
+                            cx.notify();
+                        });
+                    })
+                    // name (takes the remaining width, truncated)
+                    .child(div().flex_1().overflow_hidden().child(label))
+                    // close x INSIDE the tab, at its right end
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("tab-close-{i}").into()))
+                            .w(rems(1.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(rad(th, 0.125))
+                            .text_color(if active { rgba(th.accent) } else { rgba(th.text_faint) })
+                            .cursor_pointer()
+                            .hover(|st| st.bg(rgba(th.hover)).text_color(rgba(th.danger)))
+                            .on_click(move |_, _, cx| {
+                                // close this tab; do not also activate it
+                                cx.stop_propagation();
+                                this_c.update(cx, |v, cx| {
+                                    v.request_close_tab(i);
+                                    cx.notify();
+                                });
+                            })
+                            .child("x"),
+                    ),
+            );
         }
         bar
     }
