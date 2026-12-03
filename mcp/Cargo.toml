@@ -1,6 +1,6 @@
 [package]
 name = "datafactory-mcp"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "MCP server (stdio, newline-delimited JSON-RPC) exposing the df CLI as tools. Interface layer: a host over the canonical format."
