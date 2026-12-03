@@ -1,6 +1,6 @@
 [package]
 name = "datafactory-backend"
-version = "0.1.0-alpha"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Backend layer: what fulfills nodes. Agent trait, gate runner, node freezing. Holds no credentials itself; the agent subprocess does."
