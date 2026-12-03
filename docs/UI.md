@@ -484,3 +484,19 @@ sidebar.
   chosen path has no extension (`factory_save_path`; explicit extensions kept, same rule as
   `df new`). Sidecar unchanged: `<file>.view.json` (`foo.dfactory.view.json`). Both functions
   live in `model.rs` and are unit-tested headless.
+- 2026-12-03 — app icon (branding): gpui 0.2.2 has **no runtime window-icon API** — checked
+  `WindowOptions` (`src/platform.rs:1089`) and the whole crate: no `window_icon` field, no
+  `WindowIcon` type. On Windows gpui instead loads the window-class icon from the exe's own
+  resource ID 1 (`LoadImageW(GetModuleHandleW(None), 1, IMAGE_ICON, …)` in
+  `platform/windows/platform.rs::load_icon`), so the icon is embedded into the .exe by a
+  Windows-only `app/build.rs` via `embed-resource` (`1 ICON "assets/icon.ico"`); embed-resource
+  is already in the dep tree through gpui's default `windows-manifest` feature, and the build-dep
+  is `[target.'cfg(target_os = "windows")'.build-dependencies]`, so macOS/Linux builds are
+  untouched. The artwork is hand-drawn pixel art (python3+PIL, 32x32 grid scaled up): a belt
+  carrying source → transform → sink machine tiles on the Pixel theme's `#050408` background,
+  kind colors taken from `theme.rs`, `#ffd27a` highlights — drawn pixels, no emoji, matching the
+  "pixel art / vivid on near-black" doctrine. Shipped as `app/assets/icon.png` (256x256) +
+  `app/assets/icon.ico` (256/48/32/16) and embedded in the binary via `app/src/icon.rs`
+  (`include_bytes!`), also served through `EmbeddedAssets` as `icon.png` so the UI can
+  `img("icon.png")` later. macOS .icns bundle icon and Linux .desktop icon are NOT set in v1
+  (no app bundle for the CLI-built binary) — documented limit.

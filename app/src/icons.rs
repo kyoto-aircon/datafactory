@@ -34,6 +34,8 @@ macro_rules! icons {
                     concat!("icons/", "cog-6-tooth.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "cog-6-tooth.svg")).as_bytes())),
                     concat!("icons/", "minus.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "minus.svg")).as_bytes())),
                     concat!("icons/", "plus.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "plus.svg")).as_bytes())),
+                    // Binary asset (not SVG): the app icon PNG, embedded via app/src/icon.rs.
+                    "icon.png" => Some(Cow::Borrowed(crate::icon::APP_ICON_PNG)),
                     _ => None,
                 })
             }

@@ -1,0 +1,50 @@
+{
+  "positions": {
+    "ai-summary": {
+      "x": 142.0,
+      "y": 140.0
+    },
+    "flt-deps": {
+      "x": 262.0,
+      "y": 330.0
+    },
+    "flt-smoke": {
+      "x": 622.0,
+      "y": 235.0
+    },
+    "snk-log": {
+      "x": 742.0,
+      "y": 330.0
+    },
+    "snk-report": {
+      "x": 742.0,
+      "y": 140.0
+    },
+    "src-index": {
+      "x": 22.0,
+      "y": 140.0
+    },
+    "src-pkg": {
+      "x": 22.0,
+      "y": 330.0
+    },
+    "trn-join": {
+      "x": 382.0,
+      "y": 235.0
+    },
+    "trn-parse": {
+      "x": 142.0,
+      "y": 330.0
+    },
+    "trn-tests": {
+      "x": 502.0,
+      "y": 235.0
+    }
+  },
+  "ui_scale": 1.0,
+  "show_output": true,
+  "show_inspector": true,
+  "theme": "pixel",
+  "natural_scroll": null,
+  "snap_to_grid": false
+}
