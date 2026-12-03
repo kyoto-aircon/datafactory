@@ -23,11 +23,58 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
-| `app/src/ui.rs` | `FactoryView` (gpui `Render`): single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
+| `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
+| `app/src/titlebar.rs` | Custom titlebar (see "Titlebar"): app name + active doc left, minimize/maximize/close right, per-OS drag. Colors from `theme.rs` only; glyphs drawn in code on a canvas (no emoji, no new assets) |
 
-Screen layout (top to bottom): **one top bar** (menus + action chips, see below) →
+Screen layout (top to bottom): **custom titlebar** (window chrome, see "Titlebar") →
+**one top bar** (menus + action chips, see below) →
 main row (stage flex-1 + right panel) → output panel (toggle) → status bar.
 No hint bar — keybinds live in the menus, mouse hints live in the status bar.
+
+## Titlebar (custom window chrome)
+
+The system titlebar is replaced by an in-app bar rendered as the topmost row of
+`FactoryView` (`app/src/titlebar.rs`); window setup lives in `app/src/main.rs`:
+
+- **macOS** — `TitlebarOptions { appears_transparent: true, traffic_light_position:
+  Some(point(px(9.0), px(9.0))) }`: full-size content view + transparent, title-hidden
+  titlebar; the native traffic lights stay visible at 9px/9px (the bar pads its left
+  edge ~5rem on macOS so the title text clears them). Traffic lights remain native
+  close/min/zoom.
+- **Windows** — `appears_transparent: true` sets gpui's `hide_title_bar`: the caption
+  is not drawn and the client area extends over the frame (resize border kept).
+- **Linux** — `window_decorations: Some(WindowDecorations::Client)` requests
+  client-side decorations (Wayland xdg-decoration mode / X11 `_MOTIF_WM_HINTS`).
+  On an X11 session without a compositing WM it falls back to server-side
+  decorations — known limit: the system bar then remains above ours.
+
+Bar layout (height 2rem, so it scales with UI scale): left = app name `DataFactory` +
+active doc name (muted, `*` when dirty); right = **minimize, maximize/restore, close
+in Windows/Linux order**, each ~2.75rem wide, flush to the top-right corner. Glyphs
+(minus bar, square / overlapping squares, X) are painted in code on a `canvas`;
+all colors come from `theme.rs` (`panel` bg, `border` hairline under the bar,
+`text_muted` glyphs, `hover` button hover, `danger` bg on close hover).
+
+Behavior per OS (gpui 0.2.2 surface, verified against the crate source):
+
+- **Drag**: the left/middle strip carries a `WindowControlArea::Drag` hitbox
+  (`window_control_area`) — on Windows that maps to `HTCAPTION`, so dragging and
+  double-click-maximize are native there. On Linux, mouse-down on the strip calls
+  `Window::start_window_move()` (implemented for Wayland and X11). On macOS gpui
+  0.2.2 exposes **no programmatic window-move API** (`start_window_move` is a no-op
+  outside Linux), so the documented fallback is **double-click the titlebar to
+  toggle maximize** (`click_count >= 2` → `Window::zoom_window()`), which works on
+  all three OSes. Right-click on the strip calls `Window::show_window_menu`
+  (Wayland system menu; no-op elsewhere).
+- **Buttons** (work on all three OSes): each button carries its own
+  `WindowControlArea` hitbox (`Min` / `Max` / `Close`). On Windows those map to
+  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`, so the OS handles minimize,
+  maximize-**toggle** and close natively — necessary because gpui 0.2.2's
+  `zoom()` on Windows is `SW_MAXIMIZE`-only and never restores. On macOS and
+  Linux the hit-test callback is a no-op, the buttons stay client area, and the
+  `on_click` handlers run instead: `Window::minimize_window()` /
+  `Window::zoom_window()` (both toggle on macOS/Linux) / `Window::remove_window()`.
+  The glyph switches between maximize and restore on `Window::is_maximized()`.
 
 Stage layers, bottom to top: grid canvas → machine tiles (positioned divs) →
 belts+ports canvas. Canvases are pointer-transparent; all hit-testing is done in
@@ -257,7 +304,8 @@ Rules:
   UI scale are the active chips in the top bar, snap is in View/Settings (and
   shows as the hovered-cell outline). No keybinds at the bottom — they are in
   the menu bar only.
-- One top bar (in-app menus on Windows/Linux, native menu bar on macOS). Left to
+- One top bar, below the custom titlebar (in-app menus on Windows/Linux, native
+  menu bar on macOS). Left to
   right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
   (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
   (JS/PY/RS) → Output → UI scale (UI −, pct, UI +) → Settings. New/Open…/Save are
@@ -324,6 +372,23 @@ sidebar.
 
 ## Decision log
 
+- 2026-12-03 — custom titlebar replaces the system titlebar (see "Titlebar"): gpui
+  0.2.2 API verified from the crate source — `appears_transparent` hides the caption
+  on Windows and makes the macOS titlebar transparent (traffic lights kept at
+  (9px, 9px)); `window_decorations: Client` requests CSD on Linux only (ignored on
+  mac/win). Drag: Windows via a `WindowControlArea::Drag` hitbox (HTCAPTION, native
+  drag + double-click maximize), Linux via `Window::start_window_move()`, macOS has
+  no programmatic move API in 0.2.2 (`start_window_move` is a Linux-only no-op
+  elsewhere) → documented fallback: double-click the titlebar toggles maximize via
+  `zoom_window()` (and natively through HTCAPTION on Windows). Right side:
+  minimize / maximize-restore / close in Windows order, each with its own
+  `WindowControlArea` hitbox — native HTMINBUTTON/HTMAXBUTTON/HTCLOSE on Windows
+  (gpui's Windows `zoom()` is SW_MAXIMIZE-only, so the OS must own the
+  maximize/restore toggle there), `minimize_window()` / `zoom_window()` /
+  `remove_window()` via `on_click` on macOS/Linux.
+  Glyphs painted on a canvas from theme tokens — no emoji, no new icon assets; the
+  bar is 2rem tall so it scales with UI scale; macOS left padding clears the traffic
+  lights. `app/src/titlebar.rs` renders it as the topmost row of `FactoryView`.
 - 2026-12-02 — gpui pinned to crates.io `=0.2.2`; probe verified full build+link on
   windows-gnu. gpui-component deferred (requires gpui 0.3.x, not on crates.io).
 - 2026-12-02 — machine positions live in sidecar `<file>.view.json`, never in the
