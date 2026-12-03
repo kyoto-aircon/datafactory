@@ -445,6 +445,24 @@ pub fn grid_step(cell_world: f32, zoom: f32) -> i64 {
     step
 }
 
+/// Max word characters that fit on a tile at the given screen px size, for a
+/// text span of `span` (fraction of MACHINE_W). Char width is approximated at
+/// 0.56 x font px; 8px side padding. Zoom-scaled text therefore truncates less
+/// aggressively when zoomed in (node text scales with the tile, UI.md item 1).
+pub fn word_max_chars(span: f32, word_px: f32) -> usize {
+    (((MACHINE_W * span - 8.0) / (word_px * 0.56)).floor() as usize).max(4)
+}
+
+/// Truncate a word to `max_chars` with an ellipsis (same rule as the tile label).
+pub fn truncate_word(word: &str, max_chars: usize) -> String {
+    if word.chars().count() > max_chars {
+        let keep = max_chars.saturating_sub(1);
+        format!("{}…", word.chars().take(keep).collect::<String>())
+    } else {
+        word.to_string()
+    }
+}
+
 pub fn out_port(p: Pos) -> (f32, f32) {
     (p.x + MACHINE_W, p.y + MACHINE_H / 2.0)
 }
@@ -938,6 +956,22 @@ mod tests {
     fn snap_rounds_to_grid() {
         assert_eq!(snap(Pos { x: 130.0, y: 90.0 }), Pos { x: 120.0, y: 88.0 });
         assert_eq!(snap(Pos { x: 0.0, y: 0.0 }), Pos { x: 0.0, y: 0.0 });
+    }
+
+    #[test]
+    fn word_truncation_is_width_aware() {
+        // wider span / smaller px => more chars fit
+        let wide = word_max_chars(0.92, 8.0);
+        let narrow = word_max_chars(0.55, 8.0);
+        assert!(wide > narrow);
+        assert!(wide >= 4, "always at least a few chars");
+        // zoomed-in text (bigger px) fits fewer chars
+        assert!(word_max_chars(0.92, 13.0) < wide);
+        assert_eq!(truncate_word("short", 10), "short");
+        assert_eq!(truncate_word("a very long word indeed", 8), "a very …");
+        assert_eq!(truncate_word("abcde", 5), "abcde");
+        assert_eq!(truncate_word("abcdef", 5), "abcd…");
+        assert_eq!(truncate_word("abc", 1), "…");
     }
 
     #[test]

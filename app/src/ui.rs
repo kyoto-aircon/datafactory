@@ -830,11 +830,13 @@ impl FactoryView {
         } else {
             rgba(th.machine_border)
         };
-        let word = if node.word.chars().count() > 16 {
-            format!("{}…", node.word.chars().take(15).collect::<String>())
-        } else {
-            node.word.clone()
-        };
+        // node text scales WITH the tile (stage zoom), clamped so it stays
+        // legible at the 30% zoom floor and does not blow up at 250%
+        // (docs/UI.md decision log 2026-12-03, item 1)
+        let label_px = (9.0 * self.zoom).clamp(6.0, 15.0);
+        let word_px = (8.0 * self.zoom).clamp(5.0, 13.0);
+        let badge_px = (7.0 * self.zoom).clamp(4.5, 11.0);
+        let word = truncate_word(&node.word, word_max_chars(0.92, word_px));
         div()
             .absolute()
             .left(px(lx))
@@ -856,14 +858,14 @@ impl FactoryView {
             .overflow_hidden()
             .child(
                 div()
-                    .text_size(px(9.0))
+                    .text_size(px(label_px))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgba(th.machine_label))
                     .child(kind_label(&node.kind).to_string()),
             )
             .child(
                 div()
-                    .text_size(px(8.0))
+                    .text_size(px(word_px))
                     .text_color(rgba(th.machine_word))
                     .child(word),
             )
@@ -873,7 +875,7 @@ impl FactoryView {
                         .absolute()
                         .top(px(1.0))
                         .right(px(2.0))
-                        .text_size(px(7.0))
+                        .text_size(px(badge_px))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgba(th.danger_bright))
                         .child("BLOCKED"),
