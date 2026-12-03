@@ -270,7 +270,10 @@ pub fn pick_asset(assets: &serde_json::Value, os: &str, arch: &str) -> Option<(S
         } else {
             1 // arch-agnostic name (e.g. "datafactory-linux")
         };
-        let exe_match = os != "windows" || name.ends_with(".exe");
+        // releases ship both a raw binary and a scoop-layout zip — the app
+        // always wants the raw binary, never an archive
+        let archive = name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".7z");
+        let exe_match = !archive && (os != "windows" || name.ends_with(".exe"));
         let score = arch_score * 2 + (exe_match as u8);
         if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
             best = Some((score, raw_name.to_string(), url.to_string()));
@@ -576,6 +579,26 @@ mod tests {
         );
         assert_eq!(pick_asset(&assets, "linux", "aarch64"), None);
         assert_eq!(pick_asset(&assets, "plan9", "x86_64"), None);
+    }
+
+    #[test]
+    fn pick_asset_prefers_raw_binary_over_scoop_zip() {
+        let assets = serde_json::json!([
+            {"name": "datafactory-windows-x86_64.zip", "browser_download_url": "u-zip"},
+            {"name": "datafactory-windows-x86_64.exe", "browser_download_url": "u-exe"}
+        ]);
+        assert_eq!(
+            pick_asset(&assets, "windows", "x86_64"),
+            Some(("datafactory-windows-x86_64.exe".to_string(), "u-exe".to_string()))
+        );
+        let assets = serde_json::json!([
+            {"name": "datafactory-linux-x86_64.zip", "browser_download_url": "u-zip"},
+            {"name": "datafactory-linux-x86_64", "browser_download_url": "u-raw"}
+        ]);
+        assert_eq!(
+            pick_asset(&assets, "linux", "x86_64"),
+            Some(("datafactory-linux-x86_64".to_string(), "u-raw".to_string()))
+        );
     }
 
     #[test]
