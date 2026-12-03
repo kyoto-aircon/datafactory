@@ -46,11 +46,18 @@ jobs:
             libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
       - name: Build release binary
         run: cargo build --release -p datafactory-app
-      - name: Stage binary as artifact
+      # Stage under the ASSET name (not the raw binary name): the release job
+      # downloads with merge-multiple, so the file name inside the artifact is
+      # what ends up as the release asset name.
+      - name: Stage binary under its release asset name
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.binary }}
+          path: dist/${{ matrix.asset }}
 
   release:
     needs: build
@@ -67,6 +74,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          gh release create "$tag" --title "$tag" --latest \
-            --notes "DataFactory $tag — download the asset for your OS/arch and run it."
+          notes="DataFactory $tag — download the asset for your OS/arch and run it."
+          # tolerate re-runs against an existing release (e.g. attaching assets
+          # to a manually created tag)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$tag" --notes "$notes"
+          else
+            gh release create "$tag" --title "$tag" --latest --notes "$notes"
+          fi
           gh release upload "$tag" dist/* --clobber
