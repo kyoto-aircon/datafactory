@@ -15,7 +15,7 @@ source of truth; code and docs are disposable projections.
 |---|---|---|
 | `format/` | Format (the language) | Canonical graph v2: nodes, belts, ports, contracts, frozen records, validation |
 | `compilers/` | Format | Deterministic `compile(graph, "javascript"\|"python"\|"rust")`; pure function of the graph, no AI. Rust target emits self-contained code that builds with plain `rustc` |
-| `backend/` | Backend | `Agent` trait, `MockAgent`, `AcpAgent` (ACP stdio JSON-RPC client, config-driven subprocess), test gate via node/python3/rustc, node freezing |
+| `backend/` | Backend | `Agent` trait, `MockAgent`, `AcpAgent` (ACP v1 client backed by the official `agent-client-protocol` SDK, config-driven subprocess), test gate via node/python3/rustc, node freezing |
 | `cli/` | Interface | `df` binary: `new/add/connect/validate/compile/gate/run/doc/diagram`; `gate` takes `--agent-config <path.json>` to use a real ACP agent |
 | `mcp/` | Interface | `df-mcp`: MCP server over stdio exposing the `df` CLI as one `factory` tool |
 | `projections/` | Format | Graph → Markdown docs + Mermaid diagrams |
@@ -26,7 +26,7 @@ source of truth; code and docs are disposable projections.
 - `cargo test --workspace` — all tests (93)
 - `cargo build` — binaries at `target/debug/df`, `target/debug/df-mcp`, and `target/debug/datafactory` (GUI, needs a display)
 - Smoke: `df new /tmp/f.json && df add /tmp/f.json src source "read rows" && df add /tmp/f.json sink sink "write csv" && df connect /tmp/f.json src sink && df validate /tmp/f.json`
-- Agent config (never stored in the graph): `{"command": "opencode", "args": ["acp"]}` → `df gate f.json ai-1 rust --agent-config agent.json`
+- Agent config (never stored in the graph): `{"command": "opencode", "args": ["acp"], "cwd": "/abs/path", "timeout_secs": 120}` (`cwd`/`timeout_secs` optional; `cwd` must resolve to an absolute path) → `df gate f.json ai-1 rust --agent-config agent.json`
 - MCP client config: `{"mcpServers": {"datafactory": {"command": "<abs path>/target/debug/df-mcp"}}}`
 
 ## Invariants (do not break)
