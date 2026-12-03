@@ -23,6 +23,13 @@ fn rad(th: &Theme, rem: f32) -> AbsoluteLength {
     }
 }
 
+/// Inline chip glyph size (docs/UI.md "Icons"). Heroicons draw inside a padded
+/// 24×24 box and read at 11px; a language mark is drawn to the edge of its box
+/// (the JavaScript badge is full-bleed) and needs a step up to stay legible at
+/// 1x DPI, where 11px sinks the Python and Rust detail into a blob.
+const CHIP_ICON: f32 = 11.0;
+const LANG_ICON: f32 = 14.0;
+
 /// Font-size scale (`font_scale`, sidecar, Settings stepper) applied on top of
 /// gpui's rem-based text shorthands at every text site in this file. The window
 /// rem stays `REM_BASE x ui_scale`, so this scales TEXT ONLY — chrome layout is
@@ -70,6 +77,8 @@ pub struct FactoryView {
     confirm_close: Option<usize>,
     /// Settings font picker being edited: (slot, keystroke buffer).
     edit_font: Option<(FontSlot, String)>,
+    /// Splitter drag in progress (pane edge being resized by the mouse).
+    resize: Option<PaneResize>,
     /// App-global config (update-check toggle) — persisted in the app data dir,
     /// never in a sidecar or the graph.
     app_config: updates::AppConfig,
@@ -79,6 +88,25 @@ pub struct FactoryView {
     update_status: String,
     /// Update clicked with unsaved files — inline confirm strip, never a modal.
     confirm_update: bool,
+}
+
+/// Which pane edge a splitter drag resizes (docs/UI.md "Panels").
+#[derive(Clone, Copy)]
+enum Pane {
+    Tree,
+    Right,
+    Output,
+}
+
+/// A splitter drag: the pane, the cursor position at mouse-down (window px) and
+/// the pane size at that moment (rem). Splitter mouse-down records it; the
+/// root-level move handler applies the delta and the root-level up ends it, so
+/// the stage's own mouse handlers are untouched.
+#[derive(Clone, Copy)]
+struct PaneResize {
+    pane: Pane,
+    start: (f32, f32),
+    size: f32,
 }
 
 enum Drag {
@@ -109,6 +137,7 @@ impl FactoryView {
             loaded: usize::MAX,
             confirm_close: None,
             edit_font: None,
+            resize: None,
             app_config: updates::load_config(),
             update_available: None,
             update_status: String::new(),
@@ -845,6 +874,9 @@ impl FactoryView {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu_open = None;
         self.sub_open = None;
+        // a press on the stage starts a new interaction: drop any stale splitter
+        // drag (e.g. one released outside the window)
+        self.resize = None;
         let local = (ev.position.x - origin.x, ev.position.y - origin.y);
         let (lx, ly): (f32, f32) = (local.0.into(), local.1.into());
         let (wx, wy) = screen_to_world(lx, ly, self.pan, self.zoom);
@@ -954,6 +986,49 @@ impl FactoryView {
         cx.notify();
     }
 
+    /// Splitter mouse-down: remember which pane edge is being dragged, the
+    /// cursor position (window px), and the pane size at that moment (rem).
+    fn start_resize(&mut self, pane: Pane, ev: &MouseDownEvent) {
+        let size = match pane {
+            Pane::Tree => self.ws.tree_w,
+            Pane::Right => self.model.right_panel_w,
+            Pane::Output => self.model.output_h,
+        };
+        self.resize = Some(PaneResize {
+            pane,
+            start: (ev.position.x.into(), ev.position.y.into()),
+            size,
+        });
+    }
+
+    /// Root-level mouse move: resize the dragged pane by the cursor delta (px
+    /// converted to rem, so UI scale keeps working), clamped by the pure
+    /// `clamp_*` limits in `model.rs`. No-op unless a splitter drag is active;
+    /// returns whether it handled the move.
+    fn on_pane_resize_move(&mut self, ev: &MouseMoveEvent) -> bool {
+        let Some(PaneResize { pane, start, size }) = self.resize else {
+            return false;
+        };
+        let rem = rem_px(self.model.ui_scale);
+        let dx = (f32::from(ev.position.x) - start.0) / rem;
+        let dy = (f32::from(ev.position.y) - start.1) / rem;
+        match pane {
+            // tree: splitter on its right edge — drag right to grow
+            Pane::Tree => self.ws.tree_w = clamp_tree_w(size + dx),
+            // right panel: splitter on its left edge — drag left to grow
+            Pane::Right => self.model.right_panel_w = clamp_panel_w(size - dx),
+            // output panel: splitter on its top edge — drag up to grow
+            Pane::Output => self.model.output_h = clamp_output_h(size - dy),
+        }
+        true
+    }
+
+    /// Root-level mouse up: end a splitter drag (the stage ends its own pan /
+    /// move drag in its handler). Returns whether a resize was in progress.
+    fn end_resize(&mut self) -> bool {
+        self.resize.take().is_some()
+    }
+
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
         let delta_y: f32 = match ev.delta {
             ScrollDelta::Lines(p) => p.y * 24.0,
@@ -1042,9 +1117,9 @@ impl FactoryView {
         Self::chip_x(this, th, fs, id, Some(label), active, None, None, action)
     }
 
-    /// Chip with an optional inline vector icon and/or a color swatch.
-    /// Convention (docs/UI.md): an icon marks a tool/action; a swatch marks a
-    /// machine kind (the colored tile it stamps).
+    /// Chip with an optional inline vector icon (`path`, glyph size in px) and/or
+    /// a color swatch. Convention (docs/UI.md): an icon marks a tool/action; a
+    /// swatch marks a machine kind (the colored tile it stamps).
     #[allow(clippy::too_many_arguments)]
     fn chip_x(
         this: &Entity<Self>,
@@ -1053,7 +1128,7 @@ impl FactoryView {
         id: &str,
         label: Option<&str>,
         active: bool,
-        icon: Option<&'static str>,
+        icon: Option<(&'static str, f32)>,
         swatch: Option<u32>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
@@ -1083,8 +1158,8 @@ impl FactoryView {
                     cx.notify();
                 });
             });
-        if let Some(d) = icon {
-            c = c.child(svg().path(d).size(px(11.0)).text_color(rgba(icon_color)));
+        if let Some((d, glyph)) = icon {
+            c = c.child(svg().path(d).size(px(glyph)).text_color(rgba(icon_color)));
         }
         if let Some(color) = swatch {
             c = c.child(
@@ -1279,8 +1354,13 @@ impl Render for FactoryView {
         let show_menubar = cfg!(not(target_os = "macos"));
         let rem = rem_px(self.model.ui_scale);
         let specs = menu_specs();
-        // dropdown top = bar height: py_1 (2x .25rem) + menu button 1.75rem + 1px border
-        let menu_h = 2.25 * rem + 1.0;
+        // Dropdown top = the row directly under the menu row, measured from the
+        // root: custom titlebar (titlebar::BAR_H rem) + top-bar padding py_1
+        // (2 × .25rem) + menu button 1.75rem + 1px border, so
+        // (BAR_H + 2.25) * rem + 1px. The dropdowns are absolute children of the
+        // root, whose FIRST row is the titlebar — leaving BAR_H out puts the
+        // panel on top of its own menu button.
+        let menu_h = (crate::titlebar::BAR_H + 2.25) * rem + 1.0;
         let mut topbar = div()
             .id(ElementId::Name("topbar".into()))
             .flex()
@@ -1341,10 +1421,11 @@ impl Render for FactoryView {
 
         /* ----- top-bar chips, grouped (docs/UI.md) -----
            New/Open…/Save are NOT duplicated here — they live in the File menu
-           with their keystrokes shown. One bar, four labeled groups separated
+           with their keystrokes shown. One bar, five labeled groups separated
            by hairlines: TOOLS (modes; icon) · STAMP (machine kinds; kind-color
-           swatch) · PROJECT (Validate/Compile/Run + target) · VIEW (Output,
-           UI scale, Settings). Factory-only groups hide on text docs. */
+           swatch) · PROJECT (Validate/Compile/Run) · TARGET (one language mark
+           per compile target) · VIEW (Output, Settings). Factory-only groups
+           hide on text docs. */
         // group label only on wide windows (compact mode keeps one row)
         let gl = |t: &str| -> Option<gpui::Div> {
             if compact { None } else { Some(Self::glabel(th, fs, t)) }
@@ -1359,13 +1440,13 @@ impl Render for FactoryView {
             topbar = topbar
                 .child(Self::vdiv(th))
                 .children(gl("tools"))
-                .child(Self::chip_x(&this, th, fs, "tool-select", lab("Select"), current_tool == Tool::Select, Some(icons::SELECT), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-select", lab("Select"), current_tool == Tool::Select, Some((icons::SELECT, CHIP_ICON)), None, |v, _| {
                     v.do_set_tool(Tool::Select);
                 }))
-                .child(Self::chip_x(&this, th, fs, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some(icons::CONNECT), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some((icons::CONNECT, CHIP_ICON)), None, |v, _| {
                     v.do_set_tool(Tool::Connect);
                 }))
-                .child(Self::chip_x(&this, th, fs, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some(icons::DELETE), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some((icons::DELETE, CHIP_ICON)), None, |v, _| {
                     v.do_set_tool(Tool::Delete);
                 }));
             // stamp: machine kinds — kind-color swatch (+ label on wide windows)
@@ -1383,21 +1464,28 @@ impl Render for FactoryView {
                     v.do_set_tool(Tool::Stamp(kind.clone()));
                 }));
             }
-            // project: graph ops + compile target
+            // project: graph ops
             topbar = topbar
                 .child(Self::vdiv(th))
                 .children(gl("project"))
-                .child(Self::chip_x(&this, th, fs, "validate", lab("Validate"), false, Some(icons::VALIDATE), None, |v, _| v.do_validate()))
-                .child(Self::chip_x(&this, th, fs, "compile", lab("Compile"), false, Some(icons::COMPILE), None, |v, _| v.do_compile()))
-                .child(Self::chip_x(&this, th, fs, "run", lab("Run"), false, Some(icons::RUN), None, |v, _| v.do_run()));
-            for (label, target) in [("JS", "javascript"), ("PY", "python"), ("RS", "rust")] {
-                let active = self.model.target == target;
-                let target = target.to_string();
-                topbar = topbar.child(Self::chip(&this, th, fs, &format!("tgt-{label}"), label, active, move |v, _| {
-                    v.do_set_target(&target);
+                .child(Self::chip_x(&this, th, fs, "validate", lab("Validate"), false, Some((icons::VALIDATE, CHIP_ICON)), None, |v, _| v.do_validate()))
+                .child(Self::chip_x(&this, th, fs, "compile", lab("Compile"), false, Some((icons::COMPILE, CHIP_ICON)), None, |v, _| v.do_compile()))
+                .child(Self::chip_x(&this, th, fs, "run", lab("Run"), false, Some((icons::RUN, CHIP_ICON)), None, |v, _| v.do_run()));
+            // target: each language's own brand mark instead of a "JS"/"PY"/"RS"
+            // initialism — the words live in Factory ▸ Compile Target and in the
+            // Settings list (docs/UI.md "Icons")
+            topbar = topbar.child(Self::vdiv(th)).children(gl("target"));
+            for target in datafactory_compilers::SUPPORTED_TARGETS {
+                let active = self.model.target == *target;
+                let icon = icons::lang_icon(target);
+                // a target with no artwork falls back to its name, never a blank chip
+                let label = if icon.is_some() { None } else { Some(icons::lang_name(target)) };
+                let t = target.to_string();
+                topbar = topbar.child(Self::chip_x(&this, th, fs, &format!("tgt-{target}"), label, active, icon.map(|i| (i, LANG_ICON)), None, move |v, _| {
+                    v.do_set_target(&t);
                 }));
             }
-            topbar = topbar.child(Self::chip_x(&this, th, fs, "output", lab("Output"), self.model.show_output, Some(icons::OUTPUT), None, |v, _| {
+            topbar = topbar.child(Self::chip_x(&this, th, fs, "output", lab("Output"), self.model.show_output, Some((icons::OUTPUT, CHIP_ICON)), None, |v, _| {
                 v.do_toggle_output();
             }));
         }
@@ -1408,7 +1496,7 @@ impl Render for FactoryView {
         topbar = topbar
             .child(Self::vdiv(th))
             .children(gl("view"))
-            .child(Self::chip_x(&this, th, fs, "settings", lab("Settings"), self.settings_open, Some(icons::SETTINGS), None, |v, _| {
+            .child(Self::chip_x(&this, th, fs, "settings", lab("Settings"), self.settings_open, Some((icons::SETTINGS, CHIP_ICON)), None, |v, _| {
                 v.do_settings();
             }));
 
@@ -1637,6 +1725,10 @@ impl Render for FactoryView {
         let this_wheel = this.clone();
         let origin_wheel = stage_origin.clone();
         let this_key = this.clone();
+        // splitter resize runs at the ROOT: the splitter only starts the drag, so
+        // the stage keeps its own mouse handlers (docs/UI.md "Panels")
+        let this_resize_move = this.clone();
+        let this_resize_up = this.clone();
 
         let stage = div()
             .id(ElementId::Name("stage".into()))
@@ -1664,13 +1756,19 @@ impl Render for FactoryView {
             .children(machines)
             .child(belts_canvas);
 
-        /* ----- right panel: settings (when open) else inspector ----- */
-        let right_panel: AnyElement = if self.settings_open {
-            self.settings_panel(&this).into_any_element()
+        /* ----- right side: splitter + settings (when open) else inspector ----- */
+        let right_side: Vec<AnyElement> = if self.settings_open {
+            vec![
+                Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
+                self.settings_panel(&this).into_any_element(),
+            ]
         } else if active_factory && self.model.show_inspector {
-            self.inspector_panel(&this).into_any_element()
+            vec![
+                Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
+                self.inspector_panel(&this).into_any_element(),
+            ]
         } else {
-            div().into_any_element()
+            Vec::new()
         };
 
         /* ----- tab strip + close-confirm strip ----- */
@@ -1748,9 +1846,13 @@ impl Render for FactoryView {
             div().into_any_element()
         };
 
-        /* ----- main area: [tree] (stage | text pane | welcome) [right panel] ----- */
+        /* ----- main row: [tree | split] (stage | text pane | welcome) [split | right] ----- */
         let tree_side: Vec<AnyElement> = if self.ws.root.is_some() && self.ws.show_tree {
-            vec![self.tree_panel(&this).into_any_element()]
+            vec![
+                self.tree_panel(&this).into_any_element(),
+                // drag to resize the tree (docs/UI.md "Panels")
+                Self::splitter(&this, th, "tree", Pane::Tree).into_any_element(),
+            ]
         } else {
             Vec::new()
         };
@@ -1807,19 +1909,41 @@ impl Render for FactoryView {
                 .child("text doc — type appends, Backspace deletes, Ctrl+S saves");
         }
 
+        // drag the splitter above the output panel to resize it (docs/UI.md "Panels")
+        let output_split: AnyElement = if self.model.show_output {
+            Self::splitter(&this, th, "output", Pane::Output).into_any_element()
+        } else {
+            div().into_any_element()
+        };
         let output_panel = if self.model.show_output {
             div()
-                .h(rems(11.25))
+                .id(ElementId::Name("output".into()))
                 .w_full()
+                .h(rems(self.model.output_h))
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .border_t_1()
                 .border_color(rgba(th.border_soft))
                 .bg(rgba(th.panel_deep))
-                .p_2()
+                .px_2()
+                .py_1()
                 .t_xs(fs)
                 .font_family(self.font_of(FontSlot::Mono))
-                .text_color(rgba(th.output_text))
-                .child(self.model.output.clone())
+                .child(Self::pane_header(&this, th, fs, "output-close", "Output", |v, _| {
+                    v.do_toggle_output();
+                }))
+                .child(
+                    // output text wraps inside the panel width and scrolls
+                    // instead of being clipped (docs/UI.md "Panels")
+                    div()
+                        .id(ElementId::Name("output-text".into()))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .text_color(rgba(th.output_text))
+                        .child(self.model.output.clone()),
+                )
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -1864,6 +1988,25 @@ impl Render for FactoryView {
             .track_focus(&self.focus)
             .on_key_down(move |ev, _window, cx| {
                 this_key.update(cx, |v, cx| v.on_key(ev, cx));
+            })
+            .on_mouse_move(move |ev, _window, cx| {
+                this_resize_move.update(cx, |v, cx| {
+                    if v.on_pane_resize_move(ev) {
+                        cx.notify();
+                    }
+                });
+            })
+            // capture phase: a splitter drag must end even when the button is
+            // released over another child (no hover filter)
+            .capture_any_mouse_up(move |ev, _window, cx| {
+                if ev.button != MouseButton::Left {
+                    return;
+                }
+                this_resize_up.update(cx, |v, cx| {
+                    if v.end_resize() {
+                        cx.notify();
+                    }
+                });
             });
         // Open opens a native path dialog: handle at App level (needs &mut App).
         let root = {
@@ -1984,17 +2127,19 @@ impl Render for FactoryView {
         let root = bind!(root, SnapToGridOff, do_set_snap, false);
         let root = bind!(root, About, do_about);
 
-        let mut root = root;
-        root = root
-            // custom titlebar (window chrome) above the menu/chip bar — docs/UI.md "Titlebar"
-            .child(crate::titlebar::render(
-                th,
-                &format!("{}{}", self.active_doc_name(), if self.active_dirty() { " *" } else { "" }),
-                window.is_maximized(),
-                self.update_available.as_ref().map(|u| u.version.clone()),
-                |_, window, cx| window.dispatch_action(Box::new(Update), cx),
-            ))
-            .child(topbar)
+        /* ----- everything below the top bar -----
+           One relative column (same layout as before) so an open menu can lay a
+           click-away backdrop over the tab strip / stage / panels / status bar.
+           The top bar stays OUTSIDE it, so the menu buttons keep taking clicks:
+           another menu switches to it, the open one closes it. The dropdown
+           panels are root children added after this container, so they paint
+           above the backdrop and their items keep working. */
+        let mut below_topbar = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .child(tab_strip)
             .child(confirm_strip)
             .child(update_strip)
@@ -2006,10 +2151,45 @@ impl Render for FactoryView {
                     .min_h_0()
                     .children(tree_side)
                     .child(main_area)
-                    .child(right_panel),
+                    .children(right_side),
             )
+            .child(output_split)
             .child(output_panel)
             .child(status_bar);
+        if self.menu_open.is_some() {
+            // Menu dismissal (docs/UI.md "Menus & settings"): any click below the
+            // top bar closes the dropdown. `occlude` keeps that click from also
+            // reaching the stage/panels under the backdrop, and the dropdown
+            // panels occlude in turn so their items still get the click.
+            let this_backdrop = this.clone();
+            below_topbar = below_topbar.child(
+                div()
+                    .id(ElementId::Name("menu-backdrop".into()))
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        this_backdrop.update(cx, |v, cx| {
+                            v.menu_open = None;
+                            v.sub_open = None;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        let mut root = root;
+        root = root
+            // custom titlebar (window chrome) above the menu/chip bar — docs/UI.md "Titlebar"
+            .child(crate::titlebar::render(
+                th,
+                &format!("{}{}", self.active_doc_name(), if self.active_dirty() { " *" } else { "" }),
+                window.is_maximized(),
+                self.update_available.as_ref().map(|u| u.version.clone()),
+                |_, window, cx| window.dispatch_action(Box::new(Update), cx),
+            ))
+            .child(topbar)
+            .child(below_topbar);
         for d in dropdowns {
             root = root.child(d);
         }
@@ -2076,7 +2256,10 @@ impl FactoryView {
             .bg(rgba(th.panel))
             .border_1()
             .border_color(rgba(th.border_strong))
-            .rounded(rad(th, 0.375));
+            .rounded(rad(th, 0.375))
+            // In front of the click-away backdrop (render): block the mouse so a
+            // click on an item is not also seen by the backdrop as a dismissal.
+            .occlude();
         for (j, item) in items.iter().enumerate() {
             match item {
                 SpecItem::Sep => {
@@ -2149,12 +2332,76 @@ impl FactoryView {
             .child(text.to_string())
     }
 
+    /// A settings/panel row of chips. Rows WRAP instead of clipping, so a pane
+    /// narrowed by its splitter keeps every control reachable (docs/UI.md
+    /// "Panels").
     fn row(children: Vec<AnyElement>) -> Div {
-        let mut r = div().flex().flex_row().items_center().gap_1();
+        let mut r = div().flex().flex_row().flex_wrap().items_center().gap_1();
         for c in children {
             r = r.child(c);
         }
         r
+    }
+
+    /// Pane header: the pane title left, an `x` close control right. Every pane
+    /// (tree / settings / inspector / output) carries one; closing it is the
+    /// same `do_*` toggle the View menu dispatches, which is also how it comes
+    /// back. Panel visibility belongs in the View menu, never in Settings.
+    fn pane_header(
+        this: &Entity<Self>,
+        th: &Theme,
+        fs: f32,
+        id: &str,
+        title: &str,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .pb_1()
+            .mb_1()
+            .border_b_1()
+            .border_color(rgba(th.border_soft))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .t_xs(fs)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(th.text_muted))
+                    .child(title.to_string()),
+            )
+            .child(Self::chip(this, th, fs, id, "x", false, close))
+    }
+
+    /// Pane splitter: a 5px (rem-based, so UI scale applies) grab handle on a
+    /// pane edge. Mouse-down records the drag here; the ROOT-level move/up
+    /// handlers do the resizing (`start_resize` / `on_pane_resize_move` /
+    /// `end_resize`), so dragging a pane never disturbs the stage's own mouse
+    /// handlers. Invisible at rest, accent while hovered.
+    fn splitter(this: &Entity<Self>, th: &Theme, id: &str, pane: Pane) -> Stateful<Div> {
+        let this_s = this.clone();
+        let mut d = div()
+            .id(ElementId::Name(format!("split-{id}").into()))
+            .flex_none()
+            .bg(rgba(th.bg))
+            .hover(|s| s.bg(rgba(th.accent)))
+            .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
+                this_s.update(cx, |v, cx| {
+                    v.start_resize(pane, ev);
+                    cx.notify();
+                });
+            });
+        if matches!(pane, Pane::Tree | Pane::Right) {
+            // side-by-side panes: a thin vertical band you drag left/right
+            d = d.w(rems(0.3125)).h_full().cursor(CursorStyle::ResizeLeftRight);
+        } else {
+            // stack panes: a thin horizontal band you drag up/down
+            d = d.h(rems(0.3125)).w_full().cursor(CursorStyle::ResizeUpDown);
+        }
+        d
     }
 
     /// Closable tab strip (Zed-style; on by default, View → Tab Bar to hide).
@@ -2256,7 +2503,7 @@ impl FactoryView {
         };
         let mut p = div()
             .id(ElementId::Name("tree".into()))
-            .w(rems(13.0))
+            .w(rems(self.ws.tree_w))
             .h_full()
             .flex()
             .flex_col()
@@ -2269,16 +2516,10 @@ impl FactoryView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        p = p.child(
-            div()
-                .t_xs(fs)
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgba(th.text_muted))
-                .px_1()
-                .pb_1()
-                .overflow_hidden()
-                .child(root_name),
-        );
+        // pane header: project name + close `x` (View → Project Tree reopens it)
+        p = p.child(Self::pane_header(this, th, fs, "tree-close", &root_name, |v, _| {
+            v.do_toggle_tree();
+        }));
         for e in entries {
             let is_active = !e.is_dir && active_path.as_deref() == Some(e.path.as_path());
             let expanded = e.is_dir && self.ws.expanded.contains(&e.path);
@@ -2347,7 +2588,9 @@ impl FactoryView {
                             .flex_none()
                             .text_color(rgba(row_color)),
                     )
-                    .child(div().px_1().overflow_hidden().child(label)),
+                    // label takes the remaining width and ellipsizes instead of
+                    // clipping when the tree is narrowed (docs/UI.md "Panels")
+                    .child(div().flex_1().px_1().truncate().child(label)),
             );
         }
         p
@@ -2428,11 +2671,12 @@ impl FactoryView {
 
     /// Settings surface — an in-window panel (not a modal), per the doctrine:
     /// settings never interrupt the canvas. Shown in place of the inspector.
-    fn settings_panel(&self, this: &Entity<Self>) -> Div {
+    fn settings_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
         let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut p = div()
-            .w(rems(18.75))
+            .id(ElementId::Name("settings".into()))
+            .w(rems(self.model.right_panel_w))
             .h_full()
             .flex()
             .flex_col()
@@ -2441,18 +2685,30 @@ impl FactoryView {
             .bg(rgba(th.panel_alt))
             .border_l_1()
             .border_color(rgba(th.border_soft))
+            // the header stays pinned: only the `settings-scroll` body below it
+            // scrolls (docs/UI.md "Menus & settings")
             .overflow_hidden();
 
-        p = p.child(Self::row(vec![
-            div()
-                .t_sm(fs)
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgba(th.accent))
-                .child("Settings".to_string())
-                .into_any_element(),
-            Self::chip(this, th, fs, "settings-close", "Close", false, |v, _| v.do_settings())
-                .into_any_element(),
-        ]));
+        // pane header: title + close `x` (same toggle as Edit → Settings…)
+        p = p.child(Self::pane_header(this, th, fs, "settings-close", "Settings", |v, _| {
+            v.do_settings();
+        }));
+
+        // Everything under the header scrolls: past 100% UI scale the theme /
+        // fonts / agent / about rows are taller than the window, so the header
+        // stays pinned and the sections live in a scrolling column. gpui 0.2.2
+        // keeps a div's scroll offset in its element state, so the scrolling
+        // div needs an `ElementId` (same pattern as `tree_panel`), and
+        // `min_h_0` lets it shrink inside the panel's flex column instead of
+        // growing to its content height. (docs/UI.md "Menus & settings")
+        let mut body = div()
+            .id(ElementId::Name("settings-scroll".into()))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll();
 
         // theme (persisted in the sidecar on Save; default is pixel)
         let theme_chips: Vec<AnyElement> = themes::ALL_THEMES
@@ -2470,7 +2726,7 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Theme"))
             .child(Self::row(theme_chips));
 
@@ -2490,7 +2746,7 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Natural scrolling (stage wheel)"))
             .child(Self::row(scroll_chips));
 
@@ -2505,13 +2761,13 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Snap to grid (machine placement)"))
             .child(Self::row(snap_chips));
 
         // UI scale (chrome layout — the window rem size)
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "UI scale (chrome; stage zoom is the wheel)"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-ui-out", "−", false, |v, _| v.do_ui_zoom_out())
@@ -2525,7 +2781,7 @@ impl FactoryView {
 
         // font size (text only — multiplies every text size; persisted as font_scale)
         let font_pct = format!("{:.0}%", self.model.font_scale * 100.0);
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Font size (all text; UI scale is layout)"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-font-out", "−", false, |v, _| v.do_font_scale_out())
@@ -2545,7 +2801,7 @@ impl FactoryView {
         } else {
             "Theme fonts: Off"
         };
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Fonts"))
             .child(Self::row(vec![Self::chip(
                 this,
@@ -2574,12 +2830,13 @@ impl FactoryView {
             };
             let this_f = this.clone();
             let fid = format!("font-field-{:?}", slot).to_lowercase();
-            p = p.child(Self::row(vec![
+            body = body.child(Self::row(vec![
+                // no fixed label width: the row wraps instead of clipping when
+                // the panel is narrowed (docs/UI.md "Panels")
                 div()
+                    .flex_none()
                     .t_xs(fs)
-                    .w(rems(6.5))
                     .text_color(rgba(th.text_dim))
-                    .overflow_hidden()
                     .child(slot.name())
                     .into_any_element(),
                 div()
@@ -2595,7 +2852,7 @@ impl FactoryView {
                     .text_color(if editing { rgba(th.accent_bright) } else { rgba(th.text_body) })
                     .cursor_pointer()
                     .hover(|st| st.bg(rgba(th.hover)))
-                    .overflow_hidden()
+                    .truncate()
                     .on_click(move |_, _, cx| {
                         this_f.update(cx, |v, cx| {
                             v.start_edit_font(slot);
@@ -2607,46 +2864,27 @@ impl FactoryView {
             ]));
         }
 
-        // compile target
-        let targets: Vec<AnyElement> = ["javascript", "python", "rust"]
+        // compile target — language mark + full name; the top bar shows the
+        // marks alone, so this is where the words live
+        let targets: Vec<AnyElement> = datafactory_compilers::SUPPORTED_TARGETS
             .iter()
             .map(|t| {
-                Self::chip(this, th, fs, &format!("set-tgt-{t}"), t, &self.model.target == t, {
+                Self::chip_x(this, th, fs, &format!("set-tgt-{t}"), Some(icons::lang_name(t)), self.model.target == *t, icons::lang_icon(t).map(|i| (i, LANG_ICON)), None, {
                     let t = t.to_string();
                     move |v, _| v.do_set_target(&t)
                 })
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Compile target"))
             .child(Self::row(targets));
 
-        // panels
-        p = p
-            .child(Self::section_label(th, fs, "Panels"))
-            .child(Self::row(vec![
-                Self::chip(this, th, fs, "set-output", "Output", self.model.show_output, |v, _| {
-                    v.do_toggle_output();
-                })
-                .into_any_element(),
-                Self::chip(this, th, fs, "set-inspector", "Inspector", self.model.show_inspector, |v, _| {
-                    v.do_toggle_inspector();
-                })
-                .into_any_element(),
-            ]))
-            .child(Self::row(vec![Self::chip(
-                this,
-                th, fs,
-                "set-stage-reset",
-                "Reset stage view",
-                false,
-                |v, _| v.do_reset_stage_view(),
-            )
-            .into_any_element()]));
+        // (pane visibility + stage reset live in the View menu, never in
+        // Settings — docs/UI.md "Panels")
 
         // workspace chrome (session-only — not persisted in any sidecar)
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Workspace (session)"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-tabs", "Tab bar", self.ws.show_tabs, |v, _| {
@@ -2666,7 +2904,7 @@ impl FactoryView {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none".to_string());
-        p = p
+        body = body
             .child(Self::section_label(
                 th, fs,
                 "Agent config (Convert to Factory; session-only)",
@@ -2758,7 +2996,7 @@ impl FactoryView {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string())
         );
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "About"))
             .child(
                 div()
@@ -2779,14 +3017,15 @@ impl FactoryView {
                     .text_color(rgba(th.text_faint))
                     .child("shortcuts are shown in the menu bar; open it with Alt".to_string()),
             );
-        p
+        p.child(body)
     }
 
-    fn inspector_panel(&self, this: &Entity<Self>) -> Div {
+    fn inspector_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
         let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut panel = div()
-            .w(rems(18.75))
+            .id(ElementId::Name("inspector".into()))
+            .w(rems(self.model.right_panel_w))
             .h_full()
             .flex()
             .flex_col()
@@ -2795,7 +3034,11 @@ impl FactoryView {
             .bg(rgba(th.panel_alt))
             .border_l_1()
             .border_color(rgba(th.border_soft))
-            .overflow_hidden();
+            .overflow_y_scroll();
+        // pane header: title + close `x` (View → Toggle Inspector reopens it)
+        panel = panel.child(Self::pane_header(this, th, fs, "inspector-close", "Inspector", |v, _| {
+            v.do_toggle_inspector();
+        }));
         match &self.model.selected {
             Some(id) => {
                 if let Some(node) = self.model.graph.nodes.get(id) {

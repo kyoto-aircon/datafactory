@@ -1269,6 +1269,7 @@ dependencies = [
  "datafactory-format",
  "embed-resource",
  "gpui",
+ "raw-window-handle",
  "serde",
  "serde_json",
 ]

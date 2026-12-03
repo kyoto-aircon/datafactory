@@ -145,14 +145,6 @@ pub fn menu_specs() -> Vec<MenuSpec> {
                     ],
                 },
                 SpecItem::Sub {
-                    label: "Natural Scrolling",
-                    items: vec![
-                        item!("System (default)", None, NaturalScrollSystem),
-                        item!("On", None, NaturalScrollOn),
-                        item!("Off", None, NaturalScrollOff),
-                    ],
-                },
-                SpecItem::Sub {
                     label: "Snap to Grid",
                     items: vec![
                         item!("Off (default)", None, SnapToGridOff),
@@ -341,14 +333,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(subs.len(), 3);
+        assert_eq!(subs.len(), 2);
         assert_eq!(subs[0], ("Theme", vec!["Pixel (default)", "Base", "Blueprint"]));
-        assert_eq!(
-            subs[1],
-            ("Natural Scrolling", vec!["System (default)", "On", "Off"])
-        );
-        assert_eq!(subs[2], ("Snap to Grid", vec!["Off (default)", "On"]));
-        // theme + scroll + snap switching are menu-only: no keybinds (plain keys type into words)
+        assert_eq!(subs[1], ("Snap to Grid", vec!["Off (default)", "On"]));
+        // theme + snap switching are menu-only: no keybinds (plain keys type into words)
         for m in &specs {
             let mut leaves = Vec::new();
             flatten(&m.items, &mut leaves);
@@ -357,10 +345,8 @@ mod tests {
                     if label.contains("Pixel")
                         || *label == "Base"
                         || *label == "Blueprint"
-                        || label.contains("System")
                         || label.contains("default")
                         || *label == "On"
-                        || *label == "Off"
                     {
                         assert!(key.is_none(), "view item {label} must not be key-bound");
                     }
