@@ -5,30 +5,22 @@ use datafactory_format::{Example, TestCase};
 use serde_json::json;
 use std::io::Cursor;
 
-/// A mock ACP agent as a python3 script: Content-Length-framed JSON-RPC over
-/// stdio, answering initialize / session/new / session/prompt. "error" as the
-/// first script arg makes it refuse initialize.
+/// A mock ACP agent as a python3 script: newline-delimited JSON-RPC over stdio,
+/// answering initialize / session/new / session/prompt. "error" as the first
+/// script arg makes it refuse initialize.
 const MOCK_ACP_PY: &str = r#"
 import sys, json
 
 error_mode = len(sys.argv) > 1 and sys.argv[1] == "error"
 
 def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        line = line.strip()
-        if not line:
-            break
-        k, _, v = line.partition(b":")
-        headers[k.decode().lower()] = v.strip().decode()
-    return json.loads(sys.stdin.buffer.read(int(headers["content-length"])))
+    line = sys.stdin.buffer.readline()
+    if not line:
+        return None
+    return json.loads(line)
 
 def write_msg(msg):
-    body = json.dumps(msg).encode()
-    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.write(json.dumps(msg).encode() + b"\n")
     sys.stdout.buffer.flush()
 
 while True:
@@ -45,6 +37,9 @@ while True:
     elif method == "session/new":
         write_msg({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "mock-1"}})
     elif method == "session/prompt":
+        if not isinstance(msg.get("params", {}).get("prompt"), list):
+            write_msg({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "prompt must be a ContentBlock array"}})
+            continue
         text = "Here you go:\n```json\n{\"target\": \"javascript\", \"function\": \"(x) => String(x).toUpperCase()\"}\n```\n"
         write_msg({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "mock-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
         write_msg({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
@@ -73,6 +68,10 @@ fn framing_round_trips_multiple_messages() {
     let m2 = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"text": "héllo"}});
     write_message(&mut buf, &m1).unwrap();
     write_message(&mut buf, &m2).unwrap();
+    // ACP stdio is newline-delimited: exactly one JSON object per line, no LSP headers.
+    let encoded = String::from_utf8(buf.clone()).unwrap();
+    assert!(!encoded.contains("Content-Length"));
+    assert_eq!(encoded.lines().count(), 2);
     let mut cursor = Cursor::new(buf);
     assert_eq!(read_message(&mut cursor).unwrap(), Some(m1));
     assert_eq!(read_message(&mut cursor).unwrap(), Some(m2));
