@@ -138,14 +138,16 @@ What we ship:
   commands read as messy. The bar keeps only chips that earn their place: the bar
   does NOT duplicate File-menu commands (New/Open…/Save live in the File menu with
   their keystrokes shown); it carries Validate/Compile/Run, the tool chips (they
-  have no keybinds), target chips, Output, the UI-scale stepper, and Settings.
+  have no keybinds), target chips, Output, and Settings. UI size and font size live
+  ONLY in the Settings panel (never as top-bar chips); the View menu keeps the
+  UI Zoom In/Out/Reset entries + keybinds.
   On macOS the native menu bar plays the menu role and the top bar is chips-only.
   The bar wraps (flex-wrap) at high UI scale instead of clipping.
 - **The top bar is grouped, not a flat strip.** Chips sit in labeled clusters
   separated by hairline dividers with a tiny uppercase label: `TOOLS` (Select /
   Connect / Delete — modes), `STAMP` (Source / Filter / Transform / AI Node /
   Sink — the machine kinds), `PROJECT` (Validate / Compile / Run + JS/PY/RS
-  target), `VIEW` (Output, UI-scale stepper, Settings). Factory-only groups hide
+  target + Output), `VIEW` (Settings). Factory-only groups hide
   on text docs. So "which chips are tools vs buildings vs settings" is answered
   by position and label, not by reading every chip.
 - **Icons, not emoji, and not text-only.** Frequent tools/actions carry a small
@@ -170,17 +172,33 @@ What we ship:
   (enforced by a unit test).
 - **Settings:** an in-window panel that replaces the inspector (not a modal),
   opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
-  About. Holds: theme, UI scale stepper, natural scrolling, compile target,
+  About. Holds: theme, UI scale stepper, font-size stepper, font pickers +
+  "Theme fonts" switch, natural scrolling, compile target,
   panel toggles, stage reset, snap-to-grid, tab bar / project tree toggles,
   agent-config path (session-only), About block. Persisted per factory in
-  the sidecar (`theme`, `ui_scale`, `natural_scroll`, `snap_to_grid`, `show_output`,
-  `show_inspector`); whether the panel is open, the tab bar/tree toggles, and
-  the agent-config path are session state.
+  the sidecar (`theme`, `ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
+  `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
+  `show_inspector`); whether the panel is open, the tab bar/tree toggles, the
+  font-editing buffer, and the agent-config path are session state.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
   View → Theme ▸, persisted in the sidecar as `theme`, default **pixel**; it never
-  enters the canonical graph file.
+  enters the canonical graph file. Themes: Base, Pixel (default), Blueprint.
+- **UI scale / font size live only in Settings** (never as top-bar chips): the UI
+  scale stepper drives `ui_scale` (window rem size — scales all chrome), and the
+  font-size stepper drives `font_scale` (sidecar, default 1.0, ×1.25 steps clamped
+  50%–250%), which multiplies the rem-based text sizes at every text site in
+  `ui.rs`. The View menu keeps UI Zoom In/Out/Reset + the keybinds.
+- **Fonts:** themes declare per-slot font families (`ui` / `machine` / `mono`,
+  see "Themes"). Settings has one click-to-edit text field per slot (click, type
+  the family name, Enter applies, Esc cancels — gpui 0.2.2 has no input widget, so
+  this uses the same lite keystroke editing as node words) plus a **Theme fonts**
+  ON/OFF switch (sidecar `theme_fonts`, default ON). ON = theme-declared fonts are
+  used; OFF = the user-chosen fonts take precedence for all slots (theme font as
+  fallback). Applied via `.font_family()` on the root (ui), machine label/word
+  (machine), and the output panel / text pane (mono).
+
 - **Natural scrolling** is a tri-state setting: `system` (the default), `on`, `off`.
   It inverts the stage wheel-zoom direction (traditional: scroll up = zoom in;
   natural: scroll up = zoom out, matching the OS "natural" scroll direction).
@@ -204,21 +222,31 @@ Themes are **pure data** in `app/src/theme.rs` (`ThemeId` + `Theme`: color token
   the reference implementation of every component in its simplest form.
 - **Pixel** — the **default** theme, inspired by rebased.gitlab.com (GitLab Rebased
   2026): near-black page (`#050408`), tiles with 1px hairline edges
-  (`rgba(247,247,245,0.14)`), square corners everywhere, monospace-feel microcopy,
-  and a **dynamically drawn pixel-art stage backdrop**: instead of grid lines, the
-  stage canvas paints a field of small squares — faint gray dots plus diagonal
-  dithered "beams" colored from two ramps (cool: purples/blues/pinks; warm:\r
-  oranges/creams/reds, sampled from the site's own backdrop generator), quantized
-  with a 4×4 Bayer ordered dither so the bands read as pixel art. The drawing is
-  deterministic (hash of cell coords — no randomness, no animation in v1), drawn
-  in code on the canvas, never an image asset. In pixel theme: ports are squares,\r
-  belts are stepped (bezier quantized to an 8-unit grid, drawn as right-angle\r
-  segments), machine tiles are square with a hard offset pixel shadow, and machine\r
-  kinds use vivid data-viz colors (green/amber/orange/purple/aqua). Chrome (top bar, panels, chips) stays flat tiles + hairlines even in the pixel theme — the\r
-  pixel art lives on the stage canvas only.
+  (`rgba(247,247,245,0.14)`), square corners everywhere, monospace-feel microcopy.
+  The stage grid is **uniform in every theme**: hairline lines plus one dot per cell
+  corner in the theme's `grid`/`dot` tokens — clearly visible but subtle at any
+  zoom (adaptive line step, see "Geometry"). On top of that, the pixel theme keeps
+  a **faint pixel-art beam backdrop** at 4× cell resolution (one dithered square per
+  4×4 cells, colored from two ramps — cool: purples/blues/pinks; warm:
+  oranges/creams/reds, sampled from the site's own backdrop generator, quantized
+  with a 4×4 Bayer ordered dither, deterministic hash of cell coords, drawn in code
+  on the canvas, never an image asset) UNDER the uniform grid, so the beams
+  decorate without ever hiding the grid. In pixel theme: ports are squares, belts
+  are stepped (bezier quantized to an 8-unit grid, drawn as right-angle segments),
+  machine silhouettes get a hard offset pixel shadow, and machine kinds use vivid
+  data-viz colors (green/amber/orange/purple/aqua). Chrome (top bar, panels, chips)
+  stays flat tiles + hairlines even in the pixel theme — the pixel art lives on the
+  stage canvas only.
+- **Blueprint** — classic blueprint look: deep blue page (`#0b3d91` family),
+  white/cyan hairline grid and dots, white machine outlines over pale per-kind
+  fills with deep-blue label text, round ports and smooth bezier belts (not
+  pixel-styled). Pure data in `theme.rs` like Base/Pixel; selectable in the
+  Settings theme chips and View → Theme ▸.
+
 - Selection: Settings panel → Theme chips, or View → Theme ▸ (menu only, no keybind —
-  plain keys type into words). Persisted per factory in the sidecar as `theme`\r
-  (`"base"`/`"pixel"`); sidecars written before themes existed default to **pixel**.
+  plain keys type into words). Persisted per factory in the sidecar as `theme`
+  (`"base"`/`"pixel"`/`"blueprint"`); sidecars written before themes existed
+  default to **pixel**.
 
 ## Design system (base theme tokens)
 
@@ -236,11 +264,11 @@ theme re-skins the same token list in `app/src/theme.rs`.
 | machine colors | source `#5d8a46`, filter `#a08a2e`, transform `#b06a1a`, ai `#7a4fa0`, sink `#3e6a7a` |
 | belt | `#e6a23c`, 6 world units thick, constant width; centerline = cubic bezier with horizontal handles |
 | radius | 8px tiles / 6px chips |
-| type | system-ui; machine kind label 9px bold, machine word 8px, UI 11–13px, status/hint 11px |
+| type | system-ui; machine kind label 9px bold × stage zoom (clamped 6–15px), machine word 8px × zoom (clamped 5–13px) — node text scales WITH the tile; UI 11–13px × `font_scale` (Settings) |
 
 Geometry (world units, `model.rs` constants): grid cell 120×88, machine 76×52,
 port dot r=10 on left/right edge centers. The grid is drawn at cell **corners**
-(lines in base, pixel dots in pixel theme — both at the same intersections, so
+(lines + uniform dots in every theme — all at the same intersections, so
 what you see is exactly what snap uses). Line spacing is adaptive: when a cell
 would be narrower than ~44px on screen, lines step to 2×/4×/… cells so the grid
 never turns to mush at low zoom (`grid_step`). In the pixel theme a faint
@@ -255,10 +283,10 @@ Component inventory (all in `app/src/ui.rs`):
 | Component | Definition | Used for |
 |---|---|---|
 | `chip` | top-bar chip, border 1px, radius 6px (base) / square (pixel), active = accent border + tinted bg | top-bar actions + settings panel |
-| machine tile | absolute div, kind color bg, kind label + truncated word, BLOCKED badge; pixel theme adds a hard offset shadow div behind it | one per node |
+| machine tile | per-kind **silhouette** (Source = disc, Filter = right-pointing triangle, Transform = hexagon, AI = diamond, Sink = square) painted on the shapes canvas from one pure outline (`kind_outline` in model.rs) that also drives hit-testing; the tile div on top carries only centered kind label + truncated word + BLOCKED badge; border = outer outline in border color + inset outline in kind color; pixel theme adds a hard offset shadow silhouette | one per node |
 | port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
 | belt | painted in belts canvas as **constant-width segment quads + joint caps** (round caps in base, square caps in pixel) over a bezier (base) / 8-unit-stepped (pixel) centerline — never a miter offset polygon, which pinches at joints | one per graph belt |
-| grid | painted lines at cell corners with adaptive step (both themes); pixel theme adds the pixel-dot/beam field at the same corners plus a faint hairline grid underneath | stage background |
+| grid | painted lines at cell corners with adaptive step + one uniform dot per corner in EVERY theme (`grid`/`dot` tokens — clearly visible, subtle); pixel theme additionally paints the faint dithered beam backdrop at 4× cells underneath | stage background |
 | cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
 
 ## Conventions
@@ -282,13 +310,20 @@ Interactions (mirror the prototype):
   with nothing selected, they edit the run input. In a text doc, keystrokes
   append to the buffer and Backspace deletes the last char (no cursor model in
   v1 — same lite editing as node words). Del deletes the selected node.
-- UI scale (chrome only): top bar `UI −` / `<pct>` (click resets) / `UI +`, or
-  Ctrl+= / Ctrl+- / Ctrl+0. Steps of ×1.25, clamped 50%–250%. Applied as the
+- UI scale (chrome only): **Settings panel only** (`UI −` / `<pct>` / `UI +`), or
+  Ctrl+= / Ctrl+- / Ctrl+0 (the View menu shows the same entries). Steps of ×1.25, clamped 50%–250%. Applied as the
   gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
   `text_*`, radius) is rem-based, so the whole chrome scales like zooming a
   web page. The stage is NOT affected: machine tiles, belts, grid stay in
   world px and keep their own wheel zoom. `ui_scale` persists per factory in
   the view sidecar (old sidecars default to 1.0). Top bar wraps at high scale.
+- Font size (all text): **Settings panel only** (`font_scale`, ×1.25 steps
+  clamped 50%–250%, persisted in the sidecar, default 1.0). Applied by
+  multiplying the rem-based text sizes at every text site in `ui.rs`
+  (`text_xs` → 0.75rem×fs, `text_sm` → 0.875rem×fs, px text sizes ×fs) — the window
+  rem stays `REM_BASE × ui_scale`, so `font_scale` scales text WITHOUT scaling
+  chrome layout. Machine label/word scale with stage zoom AND `font_scale`.
+
 - Ctrl/Cmd+S saves (and New/Open/Settings, zoom, targets have menu keybinds —
   see the menu bar; no keybind list at the bottom of the window).
 - Errors go to the status bar, never a modal. Settings live in the right-side
@@ -311,9 +346,11 @@ Rules:
   menu bar on macOS). Left to
   right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
   (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
-  (JS/PY/RS) → Output → UI scale (UI −, pct, UI +) → Settings. New/Open…/Save are
+  (JS/PY/RS) → Output → Settings. New/Open…/Save are
   NOT duplicated as chips — they live in the File menu with their keystrokes shown
-  right-aligned. The bar wraps instead of clipping at high UI scale.
+  right-aligned. UI size and font size are NOT top-bar chips — they live in the
+  Settings panel (the View menu keeps UI Zoom). The bar wraps instead of
+  clipping at high UI scale.
   Dropdown items show their keystroke right-aligned. Factory-only chips
   (Validate…Delete, targets, Output) hide while a text document is active.
 
@@ -342,11 +379,15 @@ sidebar.
 - **Project tree** (left sidebar, Zed-style): recursive listing of the folder,
   skipping hidden entries, `.git`, `target`, `node_modules`. Dirs sort first,
   then files, alphabetically; click a dir to expand/collapse (state in
-  `expanded`, session-only), click a file to open it as a tab. Toggle: View →
-  Project Tree or Settings; only shown when a project is open.
-- **Tab bar** (below the top bar, ON by default; View → Tab Bar / Settings to
-  hide): one closable tab per open document, name = file name (or "untitled"),
-  unsaved marker `*`, click to activate, `x` to close.
+  `expanded`, session-only), click a file to open it as a tab. Zed look: each row
+  carries a **folder icon** (dirs) or **document icon** (files) — Heroicons v2
+  solid, new `folder.svg` / `document.svg` assets served through the existing
+  `EmbeddedAssets`, no emoji — and **vertical indent guide lines**: one hairline
+  guide per ancestor depth (left-border segment divs in `border_soft`), so
+  parent→child connections read as a tree. The expand/collapse chevron stays the
+  ASCII `v` / `>`. Toggle: View → Project Tree or Settings; only shown when a
+  project is open.
+
 - **Unsaved changes (copied from Zed):** switching tabs NEVER prompts — a dirty
   document stays open with its `*`. Closing a dirty tab asks via a **non-modal
   inline strip** under the tab bar ("unsaved changes in <name> — Save / Don't
@@ -500,3 +541,73 @@ sidebar.
   (`include_bytes!`), also served through `EmbeddedAssets` as `icon.png` so the UI can
   `img("icon.png")` later. macOS .icns bundle icon and Linux .desktop icon are NOT set in v1
   (no app bundle for the CLI-built binary) — documented limit.
+- 2026-12-03 — UI polish batch (seven decisions, one per item):
+  1. **Node text scales with the tile.** In `machine_div` the kind label and word
+     now scale with stage zoom (9px/8px × zoom) with legibility clamps — label
+     clamped to 6–15px, word to 5–13px, BLOCKED badge to 4.5–11px — instead of
+     fixed px sizes. Chosen over constant screen-size text so the tile reads as
+     one unit at any zoom; the clamps keep text readable at the 30% zoom floor
+     and prevent blow-up at 250%. Word truncation became width-aware (per-shape
+     text span × word px). The `font_scale` pref (item 4) multiplies these too.
+  2. **Per-kind silhouettes.** Source = disc, Filter = right-pointing triangle,
+     Transform = hexagon, AI = diamond, Sink = square. One pure `kind_outline(kind)`
+     in `model.rs` (local tile coords, closed polygon; disc = 24-gon) is the single
+     source for BOTH the shapes-canvas paint in `ui.rs` and the new shape-aware
+     `hit_machine` (`point_in_poly`), so clicks hit the actual silhouette, not the
+     old bounding rect. Ports stay at the bounding-box edge midpoints, which lie on
+     every silhouette's boundary (triangle apex, diamond/hexagon side vertices,
+     disc extremes), so `in_port`/`out_port`/`hit_port`/belts are unchanged. Paint:
+     outer outline polygon in the border color + inset outline in the kind color
+     (two-layer fill — gpui 0.2.2 `paint_path` fills, there is no stroke primitive);
+     the pixel theme additionally paints the offset shadow silhouette. Sharp
+     corners in all themes (the silhouettes replace the rounded rect). Machine divs
+     become transparent text carriers; the shapes canvas sits between the grid and
+     belt canvases.
+  3. **Tab close `x` inside the tab.** The tab strip renders one div per tab,
+     `[name … x]`, with the x at the tab's right end inside its bounds (Zed-style,
+     always-visible variant: faint on inactive tabs, accent on the active tab,
+     danger on hover). Clicking the x closes that tab and calls
+     `cx.stop_propagation()` so the click does not also activate the tab; clicking
+     anywhere else in the tab activates it.
+  4. **UI size and font size only in Settings.** The top-bar VIEW group lost the
+     UI − / pct / UI + chips (the View menu keeps UI Zoom In/Out/Reset + keybinds);
+     the Settings panel keeps the UI scale stepper and gains a font-size stepper.
+     New sidecar pref `font_scale` (serde default 1.0 so old sidecars still load;
+     ×1.25 steps clamped 50%–250%) implemented by multiplying the rem-based text
+     sizes at every text site in `ui.rs` via small `FsExt` helpers (`text_xs` →
+     0.75rem×fs, `text_sm` → 0.875rem×fs, px text sizes ×fs). The window rem stays
+     `REM_BASE × ui_scale`, so `font_scale` scales text WITHOUT scaling chrome
+     layout — gpui 0.2.2 has no window-level text-scale knob (`with_text_style`
+     refinements are overridden by every child that sets its own `text_size`), so
+     per-site multiplication is the simplest mechanism that visibly works.
+  5. **Uniform grid in every theme + Blueprint theme.** The pixel theme's grid dots
+     no longer take the beam ramp colors (they varied into near-black and blended
+     into the `#050408` page): `grid_marks` now paints one uniform `dot`-colored
+     square per cell corner in every theme, plus the hairline lines (`grid` token);
+     the dithered beam field remains only as a faint backdrop at 4× cell resolution
+     UNDER the grid. Dot/grid alphas were raised so the grid is clearly visible
+     but subtle everywhere. New `ThemeId::Blueprint`: deep blue `#0b3d91`-family
+     page, white/cyan hairline grid, white machine outlines over pale per-kind
+     fills with deep-blue labels, round ports / smooth belts — pure data in
+     `theme.rs`, added to `ALL_THEMES`, the Settings chips and View → Theme ▸;
+     Pixel stays the default.
+  6. **Theme fonts + user font pickers.** `Theme` gains three font slots (`ui` /
+     `machine` / `mono`, `&'static str`; the pixel theme uses a platform mono stack
+     for chrome). The sidecar gains `theme_fonts` (default ON) and optional user
+     font names per slot (`ui_font` / `machine_font` / `mono_font`, serde default
+     None). Settings gets one click-to-edit text field per slot — gpui 0.2.2 ships
+     no input widget, so the field uses the v1 lite keystroke editing (type
+     appends, Backspace deletes, Enter applies, Esc cancels) — and a "Theme fonts"
+     ON/OFF switch. ON = theme-declared fonts win; OFF = user fonts take
+     precedence for all slots (theme font as fallback). Applied with
+     `.font_family()` on the root (ui), machine label/word (machine), output panel
+     + text pane (mono).
+  7. **Project tree, Zed-style.** `tree_panel` rows now render a Heroicons v2
+     solid **folder icon** for directories and a **document icon** for files (new
+     `folder.svg` / `document.svg` under `app/assets/icons/`, served through the
+     existing `EmbeddedAssets` in `icons.rs` — no emoji, identical on every
+     platform) plus **vertical indent guide lines**: one hairline guide per ancestor
+     depth (left-border segment divs in the theme's `border_soft`), so parent→child
+     connections read as a tree. The expand/collapse chevron stays the ASCII
+     `v` / `>`. All colors come from theme tokens, so it works in Base / Pixel /
+     Blueprint unchanged.

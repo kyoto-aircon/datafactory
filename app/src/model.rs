@@ -5,7 +5,7 @@
 //! and persisted in a sidecar `<file>.view.json`, which is interface-local and
 //! disposable — the format invariant "no rendering state in the format" holds.
 
-use crate::theme::{ThemeId, default_theme};
+use crate::theme::{FontSlot, ThemeId, default_theme};
 use datafactory_format::{Graph, Node, NodeId, NodeKind, PortRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -45,6 +45,10 @@ fn default_ui_scale() -> f32 {
     1.0
 }
 
+fn default_font_scale() -> f32 {
+    1.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -56,6 +60,10 @@ pub struct ViewState {
     pub positions: BTreeMap<NodeId, Pos>,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Font-size scale multiplier applied to all text sizes (chrome AND machine
+    /// labels). Default 1.0; old sidecars without the field load as 1.0.
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
     #[serde(default = "default_true")]
     pub show_output: bool,
     #[serde(default = "default_true")]
@@ -72,6 +80,20 @@ pub struct ViewState {
     /// sidecars written before this field existed get `false`.
     #[serde(default)]
     pub snap_to_grid: bool,
+    /// "Theme fonts" switch: when ON the theme-declared fonts (theme.rs) are
+    /// used; when OFF the user-picked fonts below take precedence. Default ON;
+    /// sidecars written before this field existed get `true`.
+    #[serde(default = "default_true")]
+    pub theme_fonts: bool,
+    /// User-picked font families per slot (Settings font pickers). `None` =
+    /// not customized; blank strings are treated as unset by resolve_font.
+    /// Sidecars written before these fields existed get `None`.
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    #[serde(default)]
+    pub machine_font: Option<String>,
+    #[serde(default)]
+    pub mono_font: Option<String>,
 }
 
 impl Default for ViewState {
@@ -79,11 +101,16 @@ impl Default for ViewState {
         ViewState {
             positions: BTreeMap::new(),
             ui_scale: default_ui_scale(),
+            font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
+            theme_fonts: true,
+            ui_font: None,
+            machine_font: None,
+            mono_font: None,
         }
     }
 }
@@ -138,11 +165,16 @@ pub struct EditorModel {
     pub input: String,
     pub output: String,
     pub ui_scale: f32,
+    pub font_scale: f32,
     pub show_output: bool,
     pub show_inspector: bool,
     pub theme: ThemeId,
     pub natural_scroll: Option<bool>,
     pub snap_to_grid: bool,
+    pub theme_fonts: bool,
+    pub ui_font: Option<String>,
+    pub machine_font: Option<String>,
+    pub mono_font: Option<String>,
     /// Unsaved-changes marker (drives the tab `*` and the close confirm strip).
     pub dirty: bool,
 }
@@ -161,11 +193,16 @@ impl EditorModel {
             input: "[]".to_string(),
             output: String::new(),
             ui_scale: default_ui_scale(),
+            font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
+            theme_fonts: true,
+            ui_font: None,
+            machine_font: None,
+            mono_font: None,
             dirty: false,
         }
     }
@@ -176,36 +213,24 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale, show_output, show_inspector, theme, natural_scroll, snap) =
-            match sidecar {
-                Some(v) => (
-                    v.positions,
-                    v.ui_scale,
-                    v.show_output,
-                    v.show_inspector,
-                    v.theme,
-                    v.natural_scroll,
-                    v.snap_to_grid,
-                ),
-                None => (
-                    auto_layout(&graph),
-                    default_ui_scale(),
-                    true,
-                    true,
-                    default_theme(),
-                    None,
-                    false,
-                ),
-            };
+        let (positions, v) = match sidecar {
+            Some(v) => (v.positions.clone(), v),
+            None => (auto_layout(&graph), ViewState::default()),
+        };
         let mut m = Self::new_empty();
         m.graph = graph;
         m.positions = positions;
-        m.ui_scale = ui_scale;
-        m.show_output = show_output;
-        m.show_inspector = show_inspector;
-        m.theme = theme;
-        m.natural_scroll = natural_scroll;
-        m.snap_to_grid = snap;
+        m.ui_scale = v.ui_scale;
+        m.font_scale = v.font_scale;
+        m.show_output = v.show_output;
+        m.show_inspector = v.show_inspector;
+        m.theme = v.theme;
+        m.natural_scroll = v.natural_scroll;
+        m.snap_to_grid = v.snap_to_grid;
+        m.theme_fonts = v.theme_fonts;
+        m.ui_font = v.ui_font;
+        m.machine_font = v.machine_font;
+        m.mono_font = v.mono_font;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         m.dirty = false;
@@ -224,11 +249,16 @@ impl EditorModel {
         let vs = ViewState {
             positions: self.positions.clone(),
             ui_scale: self.ui_scale,
+            font_scale: self.font_scale,
             show_output: self.show_output,
             show_inspector: self.show_inspector,
             theme: self.theme,
             natural_scroll: self.natural_scroll,
             snap_to_grid: self.snap_to_grid,
+            theme_fonts: self.theme_fonts,
+            ui_font: self.ui_font.clone(),
+            machine_font: self.machine_font.clone(),
+            mono_font: self.mono_font.clone(),
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -245,6 +275,24 @@ impl EditorModel {
             self.dirty = false;
         }
         r
+    }
+
+    /// User-picked font family for a slot (`None` = not customized).
+    pub fn user_font(&self, slot: FontSlot) -> Option<&String> {
+        match slot {
+            FontSlot::Ui => self.ui_font.as_ref(),
+            FontSlot::Machine => self.machine_font.as_ref(),
+            FontSlot::Mono => self.mono_font.as_ref(),
+        }
+    }
+
+    /// Set (Some) or clear (None) the user-picked font family for a slot.
+    pub fn set_user_font(&mut self, slot: FontSlot, value: Option<String>) {
+        match slot {
+            FontSlot::Ui => self.ui_font = value,
+            FontSlot::Machine => self.machine_font = value,
+            FontSlot::Mono => self.mono_font = value,
+        }
     }
 
     pub fn unique_id(&self, kind: &NodeKind) -> NodeId {
@@ -377,6 +425,14 @@ pub fn rem_px(ui_scale: f32) -> f32 {
     REM_BASE * clamp_ui_scale(ui_scale)
 }
 
+/// One font-scale step up (x1.25) or down (/1.25), clamped to [MIN, MAX] —
+/// same step/clamp semantics as the UI scale; the pref is applied to text
+/// sizes only (the window rem stays REM_BASE x ui_scale), so font size scales
+/// text WITHOUT scaling chrome layout.
+pub fn step_font_scale(s: f32, up: bool) -> f32 {
+    step_ui_scale(s, up)
+}
+
 /// The OS-level "natural scrolling" preference, resolved once and cached.
 /// macOS: `defaults read -g com.apple.swipescrolldirection` (1 = natural; the key
 /// is absent by default and macOS ships with natural ON, so a missing key = true).
@@ -445,6 +501,24 @@ pub fn grid_step(cell_world: f32, zoom: f32) -> i64 {
     step
 }
 
+/// Max word characters that fit on a tile at the given screen px size, for a
+/// text span of `span` (fraction of MACHINE_W). Char width is approximated at
+/// 0.56 x font px; 8px side padding. Zoom-scaled text therefore truncates less
+/// aggressively when zoomed in (node text scales with the tile, UI.md item 1).
+pub fn word_max_chars(span: f32, word_px: f32) -> usize {
+    (((MACHINE_W * span - 8.0) / (word_px * 0.56)).floor() as usize).max(4)
+}
+
+/// Truncate a word to `max_chars` with an ellipsis (same rule as the tile label).
+pub fn truncate_word(word: &str, max_chars: usize) -> String {
+    if word.chars().count() > max_chars {
+        let keep = max_chars.saturating_sub(1);
+        format!("{}…", word.chars().take(keep).collect::<String>())
+    } else {
+        word.to_string()
+    }
+}
+
 pub fn out_port(p: Pos) -> (f32, f32) {
     (p.x + MACHINE_W, p.y + MACHINE_H / 2.0)
 }
@@ -453,11 +527,95 @@ pub fn in_port(p: Pos) -> (f32, f32) {
     (p.x, p.y + MACHINE_H / 2.0)
 }
 
-pub fn hit_machine(positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<NodeId> {
+/// Silhouette outline of a machine kind in local tile coords
+/// (0..MACHINE_W x 0..MACHINE_H), as a closed polygon. This one pure function is
+/// the single source for BOTH the shapes-canvas paint in `ui.rs` and the
+/// shape-aware `hit_machine` below, so clicks hit exactly what is painted.
+/// Source = disc (24-gon), Filter = right-pointing triangle, Transform =
+/// hexagon, AI = diamond, Sink = square. Ports sit at the bounding-box edge
+/// midpoints, which lie on every silhouette's boundary, so ports/belts are
+/// unchanged. (docs/UI.md decision log 2026-12-03, item 2)
+pub fn kind_outline(kind: &NodeKind) -> Vec<(f32, f32)> {
+    const S: f32 = 1.0; // inset so the ~1.5px border stays inside the tile bounds
+    let (w, h) = (MACHINE_W, MACHINE_H);
+    match kind {
+        NodeKind::Sink => vec![(S, S), (w - S, S), (w - S, h - S), (S, h - S)],
+        NodeKind::Ai => vec![(w / 2.0, S), (w - S, h / 2.0), (w / 2.0, h - S), (S, h / 2.0)],
+        NodeKind::Transform => vec![
+            (w * 0.25, S),
+            (w * 0.75, S),
+            (w - S, h / 2.0),
+            (w * 0.75, h - S),
+            (w * 0.25, h - S),
+            (S, h / 2.0),
+        ],
+        NodeKind::Filter => vec![(S, S), (S, h - S), (w - S, h / 2.0)],
+        NodeKind::Source => (0..24)
+            .map(|i| {
+                let a = i as f32 / 24.0 * std::f32::consts::TAU;
+                (
+                    w / 2.0 + a.cos() * (w / 2.0 - S),
+                    h / 2.0 + a.sin() * (h / 2.0 - S),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Fraction of MACHINE_W usable for the word text inside a kind's silhouette
+/// (drives width-aware truncation on the tile).
+pub fn kind_text_span(kind: &NodeKind) -> f32 {
+    match kind {
+        NodeKind::Source => 0.80,
+        NodeKind::Filter => 0.55,
+        NodeKind::Transform => 0.72,
+        NodeKind::Ai => 0.62,
+        NodeKind::Sink => 0.92,
+    }
+}
+
+/// Point-in-polygon (ray casting) — exact hit-test for any silhouette.
+pub fn point_in_poly(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Inset a tile-local polygon by `d` world units (per-axis scale about the tile
+/// center — exact for the rect, visually uniform for the convex silhouettes).
+/// Used to paint the border as outer-fill + inset-fill (gpui 0.2.2 `paint_path`
+/// fills; there is no stroke primitive).
+pub fn inset_outline(pts: &[(f32, f32)], w: f32, h: f32, d: f32) -> Vec<(f32, f32)> {
+    let sx = ((w - 2.0 * d) / w).max(0.0);
+    let sy = ((h - 2.0 * d) / h).max(0.0);
+    pts.iter()
+        .map(|(x, y)| (w / 2.0 + (x - w / 2.0) * sx, h / 2.0 + (y - h / 2.0) * sy))
+        .collect()
+}
+
+/// Shape-aware hit test: a click hits a machine iff the world point is inside
+/// its kind's silhouette (not the old bounding rect).
+pub fn hit_machine(graph: &Graph, positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<NodeId> {
     positions
         .iter()
-        .filter(|(_, p)| {
-            wx >= p.x && wx <= p.x + MACHINE_W && wy >= p.y && wy <= p.y + MACHINE_H
+        .filter(|(id, p)| match graph.nodes.get(*id) {
+            Some(n) => {
+                let poly = kind_outline(&n.kind);
+                point_in_poly(&poly, wx - p.x, wy - p.y)
+            }
+            None => false,
         })
         .map(|(id, _)| id.clone())
         .next()
@@ -941,14 +1099,94 @@ mod tests {
     }
 
     #[test]
+    fn word_truncation_is_width_aware() {
+        // wider span / smaller px => more chars fit
+        let wide = word_max_chars(0.92, 8.0);
+        let narrow = word_max_chars(0.55, 8.0);
+        assert!(wide > narrow);
+        assert!(wide >= 4, "always at least a few chars");
+        // zoomed-in text (bigger px) fits fewer chars
+        assert!(word_max_chars(0.92, 13.0) < wide);
+        assert_eq!(truncate_word("short", 10), "short");
+        assert_eq!(truncate_word("a very long word indeed", 8), "a very …");
+        assert_eq!(truncate_word("abcde", 5), "abcde");
+        assert_eq!(truncate_word("abcdef", 5), "abcd…");
+        assert_eq!(truncate_word("abc", 1), "…");
+    }
+
+    #[test]
     fn hit_machine_and_ports() {
+        let mut g = Graph::new();
+        g.add_node(Node { id: "a".into(), kind: NodeKind::Sink, word: "w".into(), contract: None }).unwrap();
+        g.add_node(Node { id: "b".into(), kind: NodeKind::Source, word: "w".into(), contract: None }).unwrap();
         let mut pos = BTreeMap::new();
         pos.insert("a".to_string(), Pos { x: 0.0, y: 0.0 });
-        assert_eq!(hit_machine(&pos, 10.0, 10.0), Some("a".to_string()));
-        assert_eq!(hit_machine(&pos, 200.0, 10.0), None);
+        pos.insert("b".to_string(), Pos { x: 200.0, y: 0.0 });
+        // rect (sink) hits its bounding corner; disc (source) does not
+        assert_eq!(hit_machine(&g, &pos, 2.0, 2.0), Some("a".to_string()));
+        assert_eq!(hit_machine(&g, &pos, 202.0, 2.0), None, "disc corner is outside the silhouette");
+        assert_eq!(hit_machine(&g, &pos, 238.0, 26.0), Some("b".to_string()), "disc center hits");
+        assert_eq!(hit_machine(&g, &pos, 400.0, 10.0), None);
+        // ports are unchanged (bounding-box edge midpoints lie on every silhouette)
         assert_eq!(hit_port(&pos, MACHINE_W, MACHINE_H / 2.0), Some(("a".to_string(), true)));
         assert_eq!(hit_port(&pos, 0.0, MACHINE_H / 2.0), Some(("a".to_string(), false)));
         assert_eq!(hit_port(&pos, 40.0, 26.0), None);
+    }
+
+    #[test]
+    fn kind_outlines_are_bounded_distinct_and_hit_testable() {
+        let kinds = [NodeKind::Source, NodeKind::Filter, NodeKind::Transform, NodeKind::Ai, NodeKind::Sink];
+        let mut outlines: Vec<Vec<(f32, f32)>> = Vec::new();
+        for k in &kinds {
+            let poly = kind_outline(k);
+            assert!(poly.len() >= 3);
+            for (x, y) in &poly {
+                assert!(*x >= 0.0 && *x <= MACHINE_W && *y >= 0.0 && *y <= MACHINE_H, "outline in bounds: {k:?}");
+            }
+            // tile center is inside every silhouette
+            assert!(point_in_poly(&poly, MACHINE_W / 2.0, MACHINE_H / 2.0), "center inside: {k:?}");
+            // edge midpoints (where the ports sit) are inside or on the boundary
+            assert!(point_in_poly(&poly, 3.0, MACHINE_H / 2.0), "in-port edge: {k:?}");
+            assert!(point_in_poly(&poly, MACHINE_W - 3.0, MACHINE_H / 2.0), "out-port edge: {k:?}");
+            outlines.push(poly);
+        }
+        // all five silhouettes are distinct
+        for i in 0..outlines.len() {
+            for j in i + 1..outlines.len() {
+                assert_ne!(outlines[i], outlines[j], "silhouettes must differ");
+            }
+        }
+        // shape specifics: rect corner inside for sink, outside for disc/diamond;
+        // triangle excludes its top-right corner
+        let sink = kind_outline(&NodeKind::Sink);
+        let disc = kind_outline(&NodeKind::Source);
+        let dia = kind_outline(&NodeKind::Ai);
+        let tri = kind_outline(&NodeKind::Filter);
+        assert!(point_in_poly(&sink, 2.0, 2.0));
+        assert!(!point_in_poly(&disc, 2.0, 2.0));
+        assert!(!point_in_poly(&dia, 2.0, 2.0));
+        assert!(!point_in_poly(&tri, MACHINE_W - 2.0, 2.0));
+        assert!(point_in_poly(&tri, 2.0, MACHINE_H / 2.0), "triangle left edge");
+    }
+
+    #[test]
+    fn point_in_poly_and_inset_outline() {
+        let sq = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        assert!(point_in_poly(&sq, 5.0, 5.0));
+        assert!(!point_in_poly(&sq, 15.0, 5.0));
+        assert!(!point_in_poly(&sq[..2], 5.0, 5.0), "degenerate");
+        assert!(!point_in_poly(&[], 0.0, 0.0));
+        // concave: arrow-ish polygon
+        let concave = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 5.0), (0.0, 10.0)];
+        assert!(point_in_poly(&concave, 2.0, 2.0));
+        assert!(!point_in_poly(&concave, 8.0, 9.0), "notch is outside");
+        // inset of a rect by d moves every corner inward by d (per-axis)
+        let ins = inset_outline(&sq, 10.0, 10.0, 1.0);
+        assert_eq!(ins[0], (1.0, 1.0));
+        assert_eq!(ins[2], (9.0, 9.0));
+        // over-inset clamps to the center, never negative
+        let ins2 = inset_outline(&sq, 10.0, 10.0, 99.0);
+        assert!(ins2.iter().all(|(x, y)| *x == 5.0 && *y == 5.0));
     }
 
     #[test]
@@ -1042,30 +1280,49 @@ mod tests {
         m.path = Some(f.clone());
         let a = m.stamp(NodeKind::Source, 60.0, 44.0);
         m.ui_scale = 1.5;
+        m.font_scale = 1.25;
         m.show_output = false;
         m.show_inspector = false;
         m.theme = ThemeId::Base;
         m.natural_scroll = Some(true);
         m.snap_to_grid = true;
+        m.theme_fonts = false;
+        m.ui_font = Some("Comic Sans MS".to_string());
+        m.mono_font = Some("Fira Code".to_string());
         m.save().unwrap();
         // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
         assert!(!raw.contains("positions"));
         assert!(!raw.contains("ui_scale"));
+        assert!(!raw.contains("font_scale"));
         assert!(!raw.contains("show_output"));
         assert!(!raw.contains("\"theme\""));
         assert!(!raw.contains("natural_scroll"));
         assert!(!raw.contains("snap_to_grid"));
+        assert!(!raw.contains("theme_fonts"));
+        assert!(!raw.contains("ui_font"));
+        assert!(!raw.contains("Comic Sans"));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
-        let m2 = EditorModel::open(&f).unwrap();
+        let mut m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
+        assert!((m2.font_scale - 1.25).abs() < 1e-6);
         assert!(!m2.show_output && !m2.show_inspector);
         assert_eq!(m2.theme, ThemeId::Base);
         assert_eq!(m2.natural_scroll, Some(true));
         assert!(m2.snap_to_grid);
+        assert!(!m2.theme_fonts, "theme_fonts round-trips through the sidecar");
+        assert_eq!(m2.ui_font.as_deref(), Some("Comic Sans MS"));
+        assert_eq!(m2.machine_font, None);
+        assert_eq!(m2.mono_font.as_deref(), Some("Fira Code"));
+        assert_eq!(m2.user_font(FontSlot::Ui).map(|s| s.as_str()), Some("Comic Sans MS"));
+        assert_eq!(m2.user_font(FontSlot::Machine), None);
+        m2.set_user_font(FontSlot::Machine, Some("Inter".to_string()));
+        assert_eq!(m2.user_font(FontSlot::Machine).map(|s| s.as_str()), Some("Inter"));
+        m2.set_user_font(FontSlot::Machine, None);
+        assert_eq!(m2.user_font(FontSlot::Machine), None);
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1082,17 +1339,31 @@ mod tests {
         // sidecars written before these fields existed get defaults
         let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
         assert_eq!(old.ui_scale, 1.0);
+        assert_eq!(old.font_scale, 1.0, "old sidecars default font_scale to 1.0");
+        assert!((step_font_scale(1.0, true) - 1.25).abs() < 1e-6);
+        assert_eq!(step_font_scale(MAX_UI_SCALE, true), MAX_UI_SCALE);
+        assert_eq!(step_font_scale(MIN_UI_SCALE, false), MIN_UI_SCALE);
         assert!(old.show_output && old.show_inspector);
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
         assert_eq!(old.natural_scroll, None, "old sidecars default to system");
         assert!(!old.snap_to_grid, "old sidecars default to free placement");
+        assert!(old.theme_fonts, "old sidecars default theme_fonts to ON");
+        assert_eq!(old.ui_font, None, "old sidecars default fonts to unset");
+        assert_eq!(old.machine_font, None);
+        assert_eq!(old.mono_font, None);
         assert_eq!(ViewState::default().ui_scale, 1.0);
+        assert_eq!(ViewState::default().font_scale, 1.0);
+        assert_eq!(EditorModel::new_empty().font_scale, 1.0);
         assert_eq!(ViewState::default().theme, ThemeId::Pixel);
         assert_eq!(ViewState::default().natural_scroll, None);
         assert!(!ViewState::default().snap_to_grid);
         assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
         assert_eq!(EditorModel::new_empty().natural_scroll, None);
         assert!(!EditorModel::new_empty().snap_to_grid);
+        assert!(ViewState::default().theme_fonts);
+        assert_eq!(ViewState::default().ui_font, None);
+        assert!(EditorModel::new_empty().theme_fonts);
+        assert_eq!(EditorModel::new_empty().mono_font, None);
     }
 
     #[test]

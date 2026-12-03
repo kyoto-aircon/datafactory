@@ -43,6 +43,7 @@ actions!(
         ResetStageView,
         SetThemeBase,
         SetThemePixel,
+        SetThemeBlueprint,
         NaturalScrollSystem,
         NaturalScrollOn,
         NaturalScrollOff,
@@ -139,6 +140,7 @@ pub fn menu_specs() -> Vec<MenuSpec> {
                     items: vec![
                         item!("Pixel (default)", None, SetThemePixel),
                         item!("Base", None, SetThemeBase),
+                        item!("Blueprint", None, SetThemeBlueprint),
                     ],
                 },
                 SpecItem::Sub {
@@ -339,7 +341,7 @@ mod tests {
             })
             .collect();
         assert_eq!(subs.len(), 3);
-        assert_eq!(subs[0], ("Theme", vec!["Pixel (default)", "Base"]));
+        assert_eq!(subs[0], ("Theme", vec!["Pixel (default)", "Base", "Blueprint"]));
         assert_eq!(
             subs[1],
             ("Natural Scrolling", vec!["System (default)", "On", "Off"])
@@ -353,6 +355,7 @@ mod tests {
                 if let SpecItem::Item { label, key, .. } = leaf {
                     if label.contains("Pixel")
                         || *label == "Base"
+                        || *label == "Blueprint"
                         || label.contains("System")
                         || label.contains("default")
                         || *label == "On"
