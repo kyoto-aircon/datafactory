@@ -35,3 +35,7 @@ sidecar — never in the canonical graph).
 The core bet: the graph is the source of truth you can audit, AI is a compile step you never have to read, and generated code is a disposable build artifact — like assembly.
 
 Interfaces: the `df` CLI (cli/) and an MCP server (`df-mcp`, mcp/) exposing the CLI as a `factory` tool over stdio JSON-RPC. builds, wires, validates, compiles, gates, runs, and documents factories entirely through the canonical format (docs/FORMAT.md). In active development: a GPUI (Rust) desktop app as the first GUI host, with the AI backend provided by any ACP agent (opencode, Vibe CLI, others) selected in runtime config \u2014 the backend crate defines the Agent trait the ACP stdio client plugs into. See docs/PLAN.md for the layering, roadmap, and end-state.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Bundled third-party assets keep their own licenses (Heroicons: MIT; vendored xattr patch: MIT/Apache-2.0, see vendor/xattr/).
