@@ -193,9 +193,11 @@ What we ship:
   (`config.json` in the app data dir — `%LOCALAPPDATA%\DataFactory` on Windows,
   `~/Library/Application Support/DataFactory` on macOS, `$XDG_CONFIG_HOME/DataFactory`
   on Linux), never in a sidecar or the graph. The channel picks the upstream:
-  `release` queries `releases/latest` (numbered releases published by the
-  tag-triggered release workflow, compared semver-ish against `CARGO_PKG_VERSION`);
-  `nightly` queries the rolling `nightly` release built per commit on main and
+  `release` queries `releases/latest` (numbered releases published by
+  `.github/workflows/release.yml` on `v*` tags, compared semver-ish against
+  `CARGO_PKG_VERSION`);
+  `nightly` queries the rolling `nightly` release built per commit on main by
+  `.github/workflows/nightly.yml` and
   compares its name (set by CI to the short commit SHA) against the build's
   embedded commit (`DATAFACTORY_GIT_SHA` from app/build.rs). When the check (on
   start-up if the toggle is on, or via "Check now") finds something newer, the
