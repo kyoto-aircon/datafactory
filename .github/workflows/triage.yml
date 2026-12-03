@@ -1,0 +1,36 @@
+name: Triage
+
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  reply:
+    if: github.event.sender.type != 'Bot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post canned triage reply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "issues" ]; then
+            cat > /tmp/triage-body.md <<'EOF'
+          Thanks for opening this issue — DataFactory is a small project maintained in spare time, so please allow a few days for a response.
+
+          If this is a bug, a minimal repro helps a lot: a small `.dfactory` file or a short `df` command sequence that shows the problem.
+          EOF
+            gh issue comment "${{ github.event.issue.number }}" --repo "${{ github.repository }}" --body-file /tmp/triage-body.md
+          else
+            cat > /tmp/triage-body.md <<'EOF'
+          Thanks for the PR — CI runs automatically on this branch. DataFactory is maintained in spare time, so please allow a few days for a review.
+
+          If this fixes a bug, linking the issue (or including a minimal repro) helps speed things up.
+          EOF
+            gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" --body-file /tmp/triage-body.md
+          fi
