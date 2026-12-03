@@ -1,6 +1,6 @@
 [package]
 name = "datafactory-app"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "First GUI host: GPUI desktop app over the canonical graph format. Cross-platform (Windows/Linux/macOS). gpui is pinned to the crates.io release 0.2.2 (zed-industries/zed)."
