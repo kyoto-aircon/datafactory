@@ -2434,7 +2434,9 @@ impl FactoryView {
             .bg(rgba(th.panel_alt))
             .border_l_1()
             .border_color(rgba(th.border_soft))
-            .overflow_y_scroll();
+            // the header stays pinned: only the `settings-scroll` body below it
+            // scrolls (docs/UI.md "Menus & settings")
+            .overflow_hidden();
 
         // pane header: title + close `x` (same toggle as Edit → Settings…)
         p = p.child(Self::pane_header(this, th, fs, "settings-close", "Settings", |v, _| {
