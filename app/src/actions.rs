@@ -67,8 +67,9 @@ actions!(
         ToolDelete,
         // Help
         About,
-        // chip-only (Settings panel), no menu entry, no keybind
+        // chip-only (Settings panel / titlebar), no menu entry, no keybind
         PickAgentConfig,
+        Update,
     ]
 );
 

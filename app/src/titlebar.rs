@@ -28,8 +28,17 @@ const GLYPH: f32 = 0.8;
 
 /// Render the custom titlebar row. `doc` is the active document's display name
 /// (with a trailing " *" when dirty); `maximized` switches the middle glyph
-/// between maximize and restore.
-pub fn render(th: &Theme, doc: &str, maximized: bool) -> Stateful<Div> {
+/// between maximize and restore. When `update_version` is `Some`, an "Update"
+/// button appears to the LEFT of the window controls; clicking it fires
+/// `on_update` (the view prompts to save unsaved files first — if the user
+/// doesn't save, the update cancels).
+pub fn render(
+    th: &Theme,
+    doc: &str,
+    maximized: bool,
+    update_version: Option<String>,
+    on_update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let drag = div()
         .id(ElementId::Name("titlebar-drag".into()))
         .flex_1()
@@ -74,7 +83,7 @@ pub fn render(th: &Theme, doc: &str, maximized: bool) -> Stateful<Div> {
                 .child(format!("— {doc}")),
         );
 
-    div()
+    let mut bar = div()
         .id(ElementId::Name("titlebar".into()))
         .flex()
         .flex_row()
@@ -83,7 +92,11 @@ pub fn render(th: &Theme, doc: &str, maximized: bool) -> Stateful<Div> {
         .bg(rgba(th.panel))
         .border_b_1()
         .border_color(rgba(th.border))
-        .child(drag)
+        .child(drag);
+    if let Some(v) = update_version {
+        bar = bar.child(update_button(th, &format!("Update {v}"), on_update));
+    }
+    bar
         .child(ctrl_button(
             "tb-min",
             WindowControlArea::Min,
@@ -108,6 +121,30 @@ pub fn render(th: &Theme, doc: &str, maximized: bool) -> Stateful<Div> {
             rgba(th.danger),
             |_ev, window, _cx| window.remove_window(),
         ))
+}
+
+/// The update button: labeled text (not a canvas glyph) in the accent color,
+/// sitting left of the minimize button. Plain client area — no
+/// `window_control_area`, so the click always reaches our handler.
+fn update_button(
+    th: &Theme,
+    label: &str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name("tb-update".into()))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_2()
+        .cursor_pointer()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgba(th.accent_bright))
+        .hover(|s| s.bg(rgba(th.chip_active_bg)))
+        .on_click(move |ev, window, cx| on_click(ev, window, cx))
+        .child(label.to_string())
 }
 
 /// One window-control button: square hit area, hover bg, canvas-drawn glyph.

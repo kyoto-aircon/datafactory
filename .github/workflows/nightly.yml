@@ -1,0 +1,76 @@
+name: Nightly (per-commit)
+
+# Rolling per-commit builds of main, published as the `nightly` release. The
+# app's "Per commit (nightly)" update channel polls releases/tags/nightly and
+# compares the release NAME (set here to the short commit SHA) against the
+# running build's embedded commit SHA — so the title MUST stay the short SHA.
+# Assets are clobbered on every push; same naming contract as release.yml.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: datafactory-windows-x86_64.exe
+            binary: target/release/datafactory.exe
+          - os: macos-latest
+            asset: datafactory-macos-aarch64
+            binary: target/release/datafactory
+          - os: ubuntu-latest
+            asset: datafactory-linux-x86_64
+            binary: target/release/datafactory
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux system deps for gpui
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev \
+            xorg-dev libxcb1-dev libxcb-composite0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
+      - name: Build release binary
+        run: cargo build --release -p datafactory-app
+      - name: Stage binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.binary }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: datafactory-*
+          path: dist
+          merge-multiple: true
+      - name: Publish rolling nightly release (name = short commit SHA)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha="$(git rev-parse --short HEAD)"
+          notes="Per-commit build of main at $sha. Unvetted — use the latest numbered release for stable installs."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release edit nightly --title "$sha" --notes "$notes"
+          else
+            gh release create nightly --title "$sha" --prerelease --notes "$notes"
+          fi
+          gh release upload nightly dist/* --clobber

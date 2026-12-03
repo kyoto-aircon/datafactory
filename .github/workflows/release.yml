@@ -1,0 +1,72 @@
+name: Release
+
+# Automatic numbered releases: pushing a tag `vX.Y.Z` cross-builds the app and
+# publishes a GitHub release marked "latest" — the endpoint the app's "Releases
+# only" update channel polls (releases/latest). Asset names are a contract with
+# app/src/updates.rs `pick_asset`: they must contain the OS keyword
+# (windows/macos/linux), the arch keyword (x86_64/aarch64), and end in .exe on
+# Windows.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: datafactory-windows-x86_64.exe
+            binary: target/release/datafactory.exe
+          - os: macos-latest
+            asset: datafactory-macos-aarch64
+            binary: target/release/datafactory
+          - os: ubuntu-latest
+            asset: datafactory-linux-x86_64
+            binary: target/release/datafactory
+    runs-on: ${{ matrix.os }}
+    steps:
+      # fetch-depth: 0 so app/build.rs can embed the commit SHA (DATAFACTORY_GIT_SHA)
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux system deps for gpui
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev \
+            xorg-dev libxcb1-dev libxcb-composite0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
+      - name: Build release binary
+        run: cargo build --release -p datafactory-app
+      - name: Stage binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.binary }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: datafactory-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release (marked latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" --title "$tag" --latest \
+            --notes "DataFactory $tag — download the asset for your OS/arch and run it."
+          gh release upload "$tag" dist/* --clobber
