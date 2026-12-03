@@ -1,6 +1,7 @@
 //! ACP (Agent Client Protocol) client: spawns a configured agent subprocess and
-//! drives it over stdio with Content-Length-framed JSON-RPC 2.0, per the ACP
-//! spec (Zed's integration is the reference implementation).
+//! drives it over stdio with newline-delimited JSON-RPC 2.0, per the ACP spec.
+//! (Unlike LSP, ACP does not use Content-Length headers: each message is one
+//! line of JSON.)
 //!
 //! Agent-agnostic by config: `command` + `args` name any ACP agent (opencode,
 //! Vibe CLI, a registry agent). The graph never records which agent fulfilled a
@@ -42,17 +43,16 @@ impl AgentConfig {
     }
 }
 
-/// Write one Content-Length-framed JSON-RPC message.
+/// Write one newline-delimited JSON-RPC message (ACP stdio framing).
 pub fn write_message(w: &mut impl Write, msg: &Value) -> Result<(), AgentError> {
     let body = serde_json::to_string(msg).unwrap();
-    write!(w, "Content-Length: {}\r\n\r\n{}", body.len(), body)
+    writeln!(w, "{body}")
         .and_then(|_| w.flush())
         .map_err(|e| AgentError::Protocol(format!("write to agent failed: {e}")))
 }
 
-/// Read one Content-Length-framed JSON-RPC message. `Ok(None)` on clean EOF.
+/// Read one newline-delimited JSON-RPC message. `Ok(None)` on clean EOF.
 pub fn read_message(r: &mut impl BufRead) -> Result<Option<Value>, AgentError> {
-    let mut content_length = None;
     loop {
         let mut line = String::new();
         let n = r
@@ -61,22 +61,14 @@ pub fn read_message(r: &mut impl BufRead) -> Result<Option<Value>, AgentError> {
         if n == 0 {
             return Ok(None);
         }
-        let line = line.trim_end();
+        let line = line.trim();
         if line.is_empty() {
-            break;
+            continue;
         }
-        if let Some(v) = line.strip_prefix("Content-Length:") {
-            content_length = v.trim().parse::<usize>().ok();
-        }
+        return serde_json::from_str(line)
+            .map(Some)
+            .map_err(|e| AgentError::Protocol(format!("agent sent invalid JSON: {e}")));
     }
-    let len = content_length
-        .ok_or_else(|| AgentError::Protocol("agent message missing Content-Length".to_string()))?;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .map_err(|e| AgentError::Protocol(format!("read from agent failed: {e}")))?;
-    serde_json::from_slice(&buf)
-        .map(Some)
-        .map_err(|e| AgentError::Protocol(format!("agent sent invalid JSON: {e}")))
 }
 
 /// A live ACP session with one agent subprocess.
@@ -169,7 +161,7 @@ impl AcpSession {
             "session/prompt",
             json!({
                 "sessionId": self.session_id,
-                "prompt": { "parts": [ { "type": "text", "text": text } ] }
+                "prompt": [ { "type": "text", "text": text } ]
             }),
         )?;
         if !texts.is_empty() {

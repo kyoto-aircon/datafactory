@@ -1,6 +1,6 @@
 # AGENTS.md — DataFactory
 
-Start here in any fresh session. Full design: `docs/PLAN.md`. Format spec: `docs/FORMAT.md`. UI design doc (doctrine for the desktop app): `docs/UI.md`. Prototype (frozen behavioral reference): `prototype/index.html`.
+Start here in any fresh session. Full design: `docs/PLAN.md`. Format spec: `docs/FORMAT.md`. UI design doc (doctrine for the desktop app): `docs/UI.md`. Versioning doctrine (what version to set, how releases/nightlies automate): `docs/VERSIONING.md`. Prototype (frozen behavioral reference): `prototype/index.html`.
 
 ## What this is
 
@@ -19,7 +19,7 @@ source of truth; code and docs are disposable projections.
 | `cli/` | Interface | `df` binary: `new/add/connect/validate/compile/gate/run/doc/diagram`; `gate` takes `--agent-config <path.json>` to use a real ACP agent |
 | `mcp/` | Interface | `df-mcp`: MCP server over stdio exposing the `df` CLI as one `factory` tool |
 | `projections/` | Format | Graph → Markdown docs + Mermaid diagrams |
-| `app/` | Interface | `datafactory` GPUI desktop app (first GUI host; design doctrine in `docs/UI.md`); positions + UI scale + theme live in a `<file>.view.json` sidecar, never in the graph; themes are pure data in `app/src/theme.rs` (Base + Pixel, Pixel default). On Windows the binary is a GUI-subsystem exe (`windows_subsystem = "windows"` in `app/src/main.rs`), so double-clicking it opens no console window; startup and panics are appended to `%LOCALAPPDATA%\DataFactory\datafactory.log` (see `app/src/logging.rs`; `$TMPDIR/datafactory.log` on other OSes) |
+| `app/` | Interface | `datafactory` GPUI desktop app (first GUI host; design doctrine in `docs/UI.md`); positions + UI scale + theme live in a `<file>.view.json` sidecar, never in the graph; themes are pure data in `app/src/theme.rs` (Base + Pixel, Pixel default). On Windows the binary is a GUI-subsystem exe (`windows_subsystem = "windows"` in `app/src/main.rs`), so double-clicking it opens no console window; startup and panics are appended to `%LOCALAPPDATA%\DataFactory\datafactory.log` (see `app/src/logging.rs`; `$TMPDIR/datafactory.log` on other OSes); in-app update checking lives in `app/src/updates.rs` (Settings "check on start-up" toggle in app-global `config.json`, titlebar Update button, Scoop vs GitHub-release installs) |
 
 ## Commands
 

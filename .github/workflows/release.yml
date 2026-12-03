@@ -1,0 +1,106 @@
+name: Release
+
+# Automatic numbered releases (see docs/VERSIONING.md): pushing a tag `vX.Y.Z`
+# that matches the workspace version cross-builds the app and publishes a
+# GitHub release marked "latest" — the endpoint the app's "Releases only"
+# update channel polls (releases/latest). Two asset flavors per platform:
+# - `datafactory-<os>-<arch>[.exe]` — the raw app binary, what the in-app
+#   updater downloads (app/src/updates.rs `pick_asset` prefers it over archives;
+#   names must contain the OS keyword, the arch keyword, and end in .exe on
+#   Windows).
+# - `datafactory-<os>-<arch>.zip` — scoop layout: contains `dist/` with all
+#   three binaries (datafactory, df, df-mcp); the bucket manifest's
+#   `extract_dir: "dist"` expects exactly that.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: datafactory-windows-x86_64
+            raw: datafactory.exe
+          - os: macos-latest
+            asset: datafactory-macos-aarch64
+            raw: datafactory
+          - os: ubuntu-latest
+            asset: datafactory-linux-x86_64
+            raw: datafactory
+    runs-on: ${{ matrix.os }}
+    steps:
+      # fetch-depth: 0 so app/build.rs can embed the commit SHA (DATAFACTORY_GIT_SHA)
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux system deps for gpui
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev \
+            xorg-dev libxcb1-dev libxcb-composite0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
+      - name: Build release binaries (app + df CLI + df-mcp)
+        run: cargo build --release -p datafactory-app -p datafactory-cli -p datafactory-mcp
+      # Stage under ASSET names (not raw binary names): the release job
+      # downloads with merge-multiple, so file names inside artifacts are what
+      # become release asset names.
+      - name: Stage raw binary + scoop-layout zip
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist payload/dist
+          exe="${{ matrix.raw }}"
+          cp "target/release/$exe" "dist/${{ matrix.asset }}$( [ "$exe" = "${exe%.exe}" ] || echo .exe )"
+          # scoop zip: dist/ holds all three binaries (manifest extract_dir: dist)
+          cp "target/release/datafactory${exe#datafactory}" "payload/dist/$exe"
+          cp "target/release/df${exe#datafactory}" "payload/dist/df${exe#datafactory}"
+          cp "target/release/df-mcp${exe#datafactory}" "payload/dist/df-mcp${exe#datafactory}"
+          tar -a -c -f "dist/${{ matrix.asset }}.zip" -C payload dist
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Guard — tag must equal the workspace version (docs/VERSIONING.md)
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(grep -m1 '^version' app/Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          if [ "$tag" != "$ver" ]; then
+            echo "tag $GITHUB_REF_NAME does not match app version $ver — see docs/VERSIONING.md"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: datafactory-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release (marked latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          notes="DataFactory $tag — download the asset for your OS/arch and run it."
+          # tolerate re-runs against an existing release (e.g. attaching assets
+          # to a manually created tag)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$tag" --notes "$notes"
+          else
+            gh release create "$tag" --title "$tag" --latest --notes "$notes"
+          fi
+          gh release upload "$tag" dist/* --clobber
