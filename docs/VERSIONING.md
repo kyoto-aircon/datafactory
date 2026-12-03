@@ -46,9 +46,16 @@ release) with nightlies on top as `nightly (<sha>)`.
    `nightly` release. The app picks the package from its update channel
    (`scoop_package` in `app/src/updates.rs`): releases-only →
    `scoop update datafactory`, per-commit → `scoop update datafactory-nightly`
-   (falling back to `scoop install` if that package isn't installed yet). The
-   bucket manifests live in the scoop bucket repo, not here — bump them there;
-   the nightly manifest's URL/hash must follow each `nightly` release.
+   (falling back to `scoop install` if that package isn't installed yet).
+   Each release publishes, per platform, the raw app binary
+   (`datafactory-<os>-<arch>[.exe]`, used by the in-app updater) AND
+   `datafactory-<os>-<arch>.zip` containing `dist/{datafactory,df,df-mcp}` — the
+   layout the bucket manifest's `extract_dir: "dist"` expects. The bucket
+   manifests live in the GitLab bucket repo
+   (`gitlab.com/npid-ultimate/scoop-bucket`, `bucket/*.json`), not here —
+   after each release, bump `bucket/datafactory.json` (version, url, sha256 of
+   the zip) and `bucket/datafactory-nightly.json` (version = short SHA, hash of
+   the nightly zip).
 
 ## Update channels (app side)
 
