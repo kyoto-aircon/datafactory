@@ -55,24 +55,34 @@ in Windows/Linux order**, each ~2.75rem wide, flush to the top-right corner. Gly
 all colors come from `theme.rs` (`panel` bg, `border` hairline under the bar,
 `text_muted` glyphs, `hover` button hover, `danger` bg on close hover).
 
-Behavior per OS (gpui 0.2.2 surface, verified against the crate source):
+Behavior per OS (gpui 0.2.2 surface, verified against the crate source; on Windows
+the native hit-test path below is **not** applied, so the client handlers are what
+run, and they drive the window through Win32 themselves):
 
 - **Drag**: the left/middle strip carries a `WindowControlArea::Drag` hitbox
-  (`window_control_area`) — on Windows that maps to `HTCAPTION`, so dragging and
-  double-click-maximize are native there. On Linux, mouse-down on the strip calls
-  `Window::start_window_move()` (implemented for Wayland and X11). On macOS gpui
-  0.2.2 exposes **no programmatic window-move API** (`start_window_move` is a no-op
-  outside Linux), so the documented fallback is **double-click the titlebar to
-  toggle maximize** (`click_count >= 2` → `Window::zoom_window()`), which works on
-  all three OSes. Right-click on the strip calls `Window::show_window_menu`
-  (Wayland system menu; no-op elsewhere).
+  (`window_control_area`; on Windows that is `HTCAPTION` in gpui's `WM_NCHITTEST`
+  handler) **and** its own mouse-down handler. On Windows that handler starts a
+  native caption drag itself — `ReleaseCapture()` then
+  `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)`, with the `HWND` taken from
+  `raw_window_handle::HasWindowHandle` — because gpui's
+  `Window::start_window_move()` is a **no-op** there (default trait impl outside
+  Linux). On Linux, mouse-down on the strip calls `Window::start_window_move()`
+  (implemented for Wayland and X11). On macOS gpui 0.2.2 exposes **no
+  programmatic window-move API** (`start_window_move` is a no-op outside Linux),
+  so the documented fallback is **double-click the titlebar to toggle maximize**
+  (`click_count >= 2`), which works on all three OSes. Right-click on the strip
+  calls `Window::show_window_menu` (Wayland system menu; no-op elsewhere).
 - **Buttons** (work on all three OSes): each button carries its own
-  `WindowControlArea` hitbox (`Min` / `Max` / `Close`). On Windows those map to
-  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`, so the OS handles minimize,
-  maximize-**toggle** and close natively — necessary because gpui 0.2.2's
-  `zoom()` on Windows is `SW_MAXIMIZE`-only and never restores. On macOS and
-  Linux the hit-test callback is a no-op, the buttons stay client area, and the
-  `on_click` handlers run instead: `Window::minimize_window()` /
+  `WindowControlArea` hitbox (`Min` / `Max` / `Close`; on Windows
+  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE` in gpui's hit test) **and** an
+  `on_click` handler, which is what runs because that hit-test path is not
+  applied here. Windows handlers: `Window::minimize_window()`; a Win32
+  maximize-**toggle** — `IsZoomed(hwnd)` → `ShowWindowAsync(hwnd, SW_RESTORE)`
+  else `ShowWindowAsync(hwnd, SW_MAXIMIZE)`, then `Window::refresh()` to repaint
+  (gpui 0.2.2's `zoom()` on Windows is `SW_MAXIMIZE`-only and **never restores**,
+  which is why a second click did nothing before); and `Window::remove_window()`.
+  On macOS and Linux the hit-test callback is a no-op, the buttons stay client
+  area, and the `on_click` handlers run instead: `Window::minimize_window()` /
   `Window::zoom_window()` (both toggle on macOS/Linux) / `Window::remove_window()`.
   The glyph switches between maximize and restore on `Window::is_maximized()`.
 
@@ -627,3 +637,21 @@ sidebar.
   and the View menu only grew a second settings submenu for Theme; the
   `NaturalScrollSystem/On/Off` actions and their Settings chips are unchanged
   (still no keybind).
+- 2026-12-03 — titlebar drag and maximize-restore fixed on Windows (see
+  "Titlebar"): both reported symptoms ("press-drag on the strip does nothing",
+  "maximize works once then a second click does nothing") had **one root cause** —
+  the `WM_NCHITTEST` mapping of `WindowControlArea` to
+  HTCAPTION/HTMAXBUTTON is not applied in this app, so the client handlers run,
+  and both gpui fallbacks are useless on Windows (`start_window_move()` is the
+  default no-op outside Linux; `zoom()` is `ShowWindowAsync(SW_MAXIMIZE)`-only
+  and never restores). The titlebar now drives the window itself, **Windows
+  only**, through four hand-declared user32 calls (`#[link(name = "user32")]`, no
+  `windows-sys` dependency): drag = `ReleaseCapture()` +
+  `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)`; maximize/restore = `IsZoomed` →
+  `ShowWindowAsync(SW_RESTORE | SW_MAXIMIZE)` plus `Window::refresh()` so the
+  glyph follows `Window::is_maximized()` (`&mut App` has no `notify()`). The
+  `HWND` comes from `raw_window_handle::HasWindowHandle` — new Windows-only
+  `raw-window-handle = "0.6"` dependency in `app/Cargo.toml` (the same release
+  gpui 0.2.2 already uses, so `Cargo.lock` gains one line). The
+  `window_control_area` hitboxes stay (harmless if the native path ever starts
+  working, and required on Linux/macOS), and macOS/Linux behavior is unchanged.
