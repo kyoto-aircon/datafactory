@@ -22,6 +22,13 @@ fn rad(th: &Theme, rem: f32) -> AbsoluteLength {
     }
 }
 
+/// Inline chip glyph size (docs/UI.md "Icons"). Heroicons draw inside a padded
+/// 24×24 box and read at 11px; a language mark is drawn to the edge of its box
+/// (the JavaScript badge is full-bleed) and needs a step up to stay legible at
+/// 1x DPI, where 11px sinks the Python and Rust detail into a blob.
+const CHIP_ICON: f32 = 11.0;
+const LANG_ICON: f32 = 14.0;
+
 /// Font-size scale (`font_scale`, sidecar, Settings stepper) applied on top of
 /// gpui's rem-based text shorthands at every text site in this file. The window
 /// rem stays `REM_BASE x ui_scale`, so this scales TEXT ONLY — chrome layout is
@@ -857,9 +864,9 @@ impl FactoryView {
         Self::chip_x(this, th, fs, id, Some(label), active, None, None, action)
     }
 
-    /// Chip with an optional inline vector icon and/or a color swatch.
-    /// Convention (docs/UI.md): an icon marks a tool/action; a swatch marks a
-    /// machine kind (the colored tile it stamps).
+    /// Chip with an optional inline vector icon (`path`, glyph size in px) and/or
+    /// a color swatch. Convention (docs/UI.md): an icon marks a tool/action; a
+    /// swatch marks a machine kind (the colored tile it stamps).
     #[allow(clippy::too_many_arguments)]
     fn chip_x(
         this: &Entity<Self>,
@@ -868,7 +875,7 @@ impl FactoryView {
         id: &str,
         label: Option<&str>,
         active: bool,
-        icon: Option<&'static str>,
+        icon: Option<(&'static str, f32)>,
         swatch: Option<u32>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
@@ -898,8 +905,8 @@ impl FactoryView {
                     cx.notify();
                 });
             });
-        if let Some(d) = icon {
-            c = c.child(svg().path(d).size(px(11.0)).text_color(rgba(icon_color)));
+        if let Some((d, glyph)) = icon {
+            c = c.child(svg().path(d).size(px(glyph)).text_color(rgba(icon_color)));
         }
         if let Some(color) = swatch {
             c = c.child(
@@ -1156,10 +1163,11 @@ impl Render for FactoryView {
 
         /* ----- top-bar chips, grouped (docs/UI.md) -----
            New/Open…/Save are NOT duplicated here — they live in the File menu
-           with their keystrokes shown. One bar, four labeled groups separated
+           with their keystrokes shown. One bar, five labeled groups separated
            by hairlines: TOOLS (modes; icon) · STAMP (machine kinds; kind-color
-           swatch) · PROJECT (Validate/Compile/Run + target) · VIEW (Output,
-           UI scale, Settings). Factory-only groups hide on text docs. */
+           swatch) · PROJECT (Validate/Compile/Run) · TARGET (one language mark
+           per compile target) · VIEW (Output, Settings). Factory-only groups
+           hide on text docs. */
         // group label only on wide windows (compact mode keeps one row)
         let gl = |t: &str| -> Option<gpui::Div> {
             if compact { None } else { Some(Self::glabel(th, fs, t)) }
@@ -1174,13 +1182,13 @@ impl Render for FactoryView {
             topbar = topbar
                 .child(Self::vdiv(th))
                 .children(gl("tools"))
-                .child(Self::chip_x(&this, th, fs, "tool-select", lab("Select"), current_tool == Tool::Select, Some(icons::SELECT), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-select", lab("Select"), current_tool == Tool::Select, Some((icons::SELECT, CHIP_ICON)), None, |v, _| {
                     v.do_set_tool(Tool::Select);
                 }))
-                .child(Self::chip_x(&this, th, fs, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some(icons::CONNECT), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some((icons::CONNECT, CHIP_ICON)), None, |v, _| {
                     v.do_set_tool(Tool::Connect);
                 }))
-                .child(Self::chip_x(&this, th, fs, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some(icons::DELETE), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some((icons::DELETE, CHIP_ICON)), None, |v, _| {
                     v.do_set_tool(Tool::Delete);
                 }));
             // stamp: machine kinds — kind-color swatch (+ label on wide windows)
@@ -1198,21 +1206,28 @@ impl Render for FactoryView {
                     v.do_set_tool(Tool::Stamp(kind.clone()));
                 }));
             }
-            // project: graph ops + compile target
+            // project: graph ops
             topbar = topbar
                 .child(Self::vdiv(th))
                 .children(gl("project"))
-                .child(Self::chip_x(&this, th, fs, "validate", lab("Validate"), false, Some(icons::VALIDATE), None, |v, _| v.do_validate()))
-                .child(Self::chip_x(&this, th, fs, "compile", lab("Compile"), false, Some(icons::COMPILE), None, |v, _| v.do_compile()))
-                .child(Self::chip_x(&this, th, fs, "run", lab("Run"), false, Some(icons::RUN), None, |v, _| v.do_run()));
-            for (label, target) in [("JS", "javascript"), ("PY", "python"), ("RS", "rust")] {
-                let active = self.model.target == target;
-                let target = target.to_string();
-                topbar = topbar.child(Self::chip(&this, th, fs, &format!("tgt-{label}"), label, active, move |v, _| {
-                    v.do_set_target(&target);
+                .child(Self::chip_x(&this, th, fs, "validate", lab("Validate"), false, Some((icons::VALIDATE, CHIP_ICON)), None, |v, _| v.do_validate()))
+                .child(Self::chip_x(&this, th, fs, "compile", lab("Compile"), false, Some((icons::COMPILE, CHIP_ICON)), None, |v, _| v.do_compile()))
+                .child(Self::chip_x(&this, th, fs, "run", lab("Run"), false, Some((icons::RUN, CHIP_ICON)), None, |v, _| v.do_run()));
+            // target: each language's own brand mark instead of a "JS"/"PY"/"RS"
+            // initialism — the words live in Factory ▸ Compile Target and in the
+            // Settings list (docs/UI.md "Icons")
+            topbar = topbar.child(Self::vdiv(th)).children(gl("target"));
+            for target in datafactory_compilers::SUPPORTED_TARGETS {
+                let active = self.model.target == *target;
+                let icon = icons::lang_icon(target);
+                // a target with no artwork falls back to its name, never a blank chip
+                let label = if icon.is_some() { None } else { Some(icons::lang_name(target)) };
+                let t = target.to_string();
+                topbar = topbar.child(Self::chip_x(&this, th, fs, &format!("tgt-{target}"), label, active, icon.map(|i| (i, LANG_ICON)), None, move |v, _| {
+                    v.do_set_target(&t);
                 }));
             }
-            topbar = topbar.child(Self::chip_x(&this, th, fs, "output", lab("Output"), self.model.show_output, Some(icons::OUTPUT), None, |v, _| {
+            topbar = topbar.child(Self::chip_x(&this, th, fs, "output", lab("Output"), self.model.show_output, Some((icons::OUTPUT, CHIP_ICON)), None, |v, _| {
                 v.do_toggle_output();
             }));
         }
@@ -1223,7 +1238,7 @@ impl Render for FactoryView {
         topbar = topbar
             .child(Self::vdiv(th))
             .children(gl("view"))
-            .child(Self::chip_x(&this, th, fs, "settings", lab("Settings"), self.settings_open, Some(icons::SETTINGS), None, |v, _| {
+            .child(Self::chip_x(&this, th, fs, "settings", lab("Settings"), self.settings_open, Some((icons::SETTINGS, CHIP_ICON)), None, |v, _| {
                 v.do_settings();
             }));
 
@@ -2371,11 +2386,12 @@ impl FactoryView {
             ]));
         }
 
-        // compile target
-        let targets: Vec<AnyElement> = ["javascript", "python", "rust"]
+        // compile target — language mark + full name; the top bar shows the
+        // marks alone, so this is where the words live
+        let targets: Vec<AnyElement> = datafactory_compilers::SUPPORTED_TARGETS
             .iter()
             .map(|t| {
-                Self::chip(this, th, fs, &format!("set-tgt-{t}"), t, &self.model.target == t, {
+                Self::chip_x(this, th, fs, &format!("set-tgt-{t}"), Some(icons::lang_name(t)), self.model.target == *t, icons::lang_icon(t).map(|i| (i, LANG_ICON)), None, {
                     let t = t.to_string();
                     move |v, _| v.do_set_target(&t)
                 })

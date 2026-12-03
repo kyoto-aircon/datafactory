@@ -138,7 +138,7 @@ What we ship:
   commands read as messy. The bar keeps only chips that earn their place: the bar
   does NOT duplicate File-menu commands (New/Open…/Save live in the File menu with
   their keystrokes shown); it carries Validate/Compile/Run, the tool chips (they
-  have no keybinds), target chips, Output, and Settings. UI size and font size live
+  have no keybinds), target chips (language marks), Output, and Settings. UI size and font size live
   ONLY in the Settings panel (never as top-bar chips); the View menu keeps the
   UI Zoom In/Out/Reset entries + keybinds.
   On macOS the native menu bar plays the menu role and the top bar is chips-only.
@@ -146,8 +146,9 @@ What we ship:
 - **The top bar is grouped, not a flat strip.** Chips sit in labeled clusters
   separated by hairline dividers with a tiny uppercase label: `TOOLS` (Select /
   Connect / Delete — modes), `STAMP` (Source / Filter / Transform / AI Node /
-  Sink — the machine kinds), `PROJECT` (Validate / Compile / Run + JS/PY/RS
-  target + Output), `VIEW` (Settings). Factory-only groups hide
+  Sink — the machine kinds), `PROJECT` (Validate / Compile / Run),
+  `TARGET` (one language mark per compile target), `VIEW` (Output, Settings).
+  Factory-only groups hide
   on text docs. So "which chips are tools vs buildings vs settings" is answered
   by position and label, not by reading every chip.
 - **Icons, not emoji, and not text-only.** Frequent tools/actions carry a small
@@ -159,6 +160,17 @@ What we ship:
   recognize Select/Connect/Delete/Run. On narrow windows (< 1500 px) the bar
   goes compact — group labels and chip text drop, icons/swatches remain — so it
   stays ONE row instead of wrapping into a second bar.
+- **Compile targets carry their language's own mark, not a "JS"/"PY"/"RS"
+  initialism.** The marks are the official logos from Simple Icons v16.39.0
+  (CC0 1.0, https://simpleicons.org), one monochrome path on a 24×24 grid, served
+  through the same `EmbeddedAssets` (`lang-*.svg`) and tinted with the chip's text
+  color like every other icon — gpui paints SVGs as an alpha mask, so the
+  single-path monochrome form is what the renderer wants anyway (brand colors
+  would be flattened). `icons::lang_icon(target)` is the only mapping, driven by
+  `datafactory_compilers::SUPPORTED_TARGETS`, so a new target without artwork
+  falls back to text instead of a blank chip. The words that used to sit in the
+  bar live where they belong: Factory ▸ Compile Target, the Settings "Compile
+  target" list (mark + full name), and the status message on switch.
 - **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
   Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
   (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
@@ -346,7 +358,7 @@ Rules:
   menu bar on macOS). Left to
   right: File · Edit · View · Factory · Help | Validate · Compile · Run → tools
   (Select, Source, Filter, Transform, AI Node, Sink, Connect, Delete) → targets
-  (JS/PY/RS) → Output → Settings. New/Open…/Save are
+  (one brand mark per language: JavaScript, Python, Rust) → Output → Settings. New/Open…/Save are
   NOT duplicated as chips — they live in the File menu with their keystrokes shown
   right-aligned. UI size and font size are NOT top-bar chips — they live in the
   Settings panel (the View menu keeps UI Zoom). The bar wraps instead of
@@ -611,3 +623,25 @@ sidebar.
      connections read as a tree. The expand/collapse chevron stays the ASCII
      `v` / `>`. All colors come from theme tokens, so it works in Base / Pixel /
      Blueprint unchanged.
+- 2026-12-03 — compile-target marks, sourced instead of lettered: the target chips read
+  `JS` / `PY` / `RS`, three abbreviations the user had to decode and the only lettering left
+  in a bar of icons. They now render each language's own brand mark — JavaScript, Python,
+  Rust — from **Simple Icons v16.39.0** (CC0 1.0, https://simpleicons.org), i.e. a maintained
+  icon database like the one Zed's file icons come from, instead of hand-drawn artwork. The
+  three files are vendored as `app/assets/icons/lang-*.svg` with `<title>` stripped, one path
+  on the 24×24 grid, and source URL + license + trademark note kept in an XML comment inside
+  each file; they are embedded through the same `EmbeddedAssets` as the heroicons, so there is
+  still no asset file on disk at runtime. gpui paints an SVG as an alpha mask filled with
+  `text_color`, so a monochrome single-path mark is exactly the form the renderer consumes
+  (multi-color brand SVGs would be flattened to one color, a rasterized logo would need
+  `img()`); checked by rendering the vendored files through usvg at chip size before wiring
+  them up. Marks render at 14px (`LANG_ICON`) against the heroicons' 11px (`CHIP_ICON`): a heroicon
+  keeps its padding inside the 24×24 box, a language mark is drawn to the edge of it, and at 11px
+  the Python and Rust detail dissolved into a blob at 1x DPI (both sizes rendered and compared
+  before choosing). Targets gained their own `TARGET` group so the bar still answers "what are those three?"
+  now that the words left; the words live in Factory ▸ Compile Target, the Settings list (mark
+  + `JavaScript` / `Python` / `Rust`), and the status message on switch. `icons::lang_icon` /
+  `icons::lang_name` are the only mapping and are driven by
+  `datafactory_compilers::SUPPORTED_TARGETS`, so a fourth target degrades to a text chip rather
+  than a blank one; tests pin every icon const to a served asset (a missing match arm renders
+  blank at runtime, never fails to compile) and assert each mark is a single-path 24-grid SVG.

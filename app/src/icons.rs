@@ -3,6 +3,11 @@
 //! Artwork: Heroicons v2 solid, 24x24, MIT License (c) Tailwind Labs,
 //! https://heroicons.com. No emoji anywhere in the UI.
 //!
+//! The `lang-*.svg` marks are not heroicons: they are the official language
+//! logos from Simple Icons v16.39.0 (CC0 1.0, https://simpleicons.org), so a
+//! compile target shows its brand mark instead of a "JS" / "PY" / "RS" text
+//! initialism. Single monochrome path on a 24x24 grid — see `lang_icon`.
+//!
 //! gpui 0.2 `svg().path(...)` takes an *asset path* (resolved through the
 //! AssetSource), not raw path data — so `EmbeddedAssets` below serves these.
 
@@ -38,6 +43,9 @@ macro_rules! icons {
                     "icon.png" => Some(Cow::Borrowed(crate::icon::APP_ICON_PNG)),
                     concat!("icons/", "folder.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "folder.svg")).as_bytes())),
                     concat!("icons/", "document.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "document.svg")).as_bytes())),
+                    concat!("icons/", "lang-javascript.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "lang-javascript.svg")).as_bytes())),
+                    concat!("icons/", "lang-python.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "lang-python.svg")).as_bytes())),
+                    concat!("icons/", "lang-rust.svg") => Some(Cow::Borrowed(include_str!(concat!("../assets/icons/", "lang-rust.svg")).as_bytes())),
                     _ => None,
                 })
             }
@@ -67,4 +75,77 @@ icons! {
     PLUS => "plus.svg",
     FOLDER => "folder.svg",
     DOCUMENT => "document.svg",
+    LANG_JAVASCRIPT => "lang-javascript.svg",
+    LANG_PYTHON => "lang-python.svg",
+    LANG_RUST => "lang-rust.svg",
 }
+
+/// Brand mark for a compile target, or `None` for a target this build has no
+/// artwork for (`lang_name` still renders it as text).
+pub fn lang_icon(target: &str) -> Option<&'static str> {
+    match target {
+        "javascript" => Some(LANG_JAVASCRIPT),
+        "python" => Some(LANG_PYTHON),
+        "rust" => Some(LANG_RUST),
+        _ => None,
+    }
+}
+
+/// Display name of a compile target, spelled as Factory ▸ Compile Target does
+/// ("Rust"). Unknown targets pass through unchanged.
+pub fn lang_name(target: &str) -> &str {
+    match target {
+        "javascript" => "JavaScript",
+        "python" => "Python",
+        "rust" => "Rust",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: &[&str] = &[
+        SELECT, CONNECT, DELETE, SOURCE, FILTER, TRANSFORM, AI, SINK, VALIDATE, COMPILE, RUN,
+        OUTPUT, SETTINGS, MINUS, PLUS, FOLDER, DOCUMENT, LANG_JAVASCRIPT, LANG_PYTHON, LANG_RUST,
+    ];
+
+    /// A const the macro declares but `load` does not serve renders as a blank
+    /// chip at runtime, never as a compile error — so pin the two lists together.
+    #[test]
+    fn every_icon_const_is_served() {
+        for icon in ALL {
+            let bytes = EmbeddedAssets.load(icon).unwrap();
+            assert!(
+                bytes.is_some_and(|b| !b.is_empty()),
+                "{icon} is declared but EmbeddedAssets does not serve it"
+            );
+        }
+    }
+
+    #[test]
+    fn every_compile_target_has_a_brand_mark() {
+        for target in datafactory_compilers::SUPPORTED_TARGETS {
+            assert!(lang_icon(target).is_some(), "no language icon for '{target}'");
+            assert_ne!(lang_name(target), *target, "no display name for '{target}'");
+        }
+    }
+
+    /// gpui paints an SVG as an alpha mask filled with `text_color`, so artwork
+    /// has to be one monochrome path on the 24x24 grid — a multi-color or
+    /// rasterized mark would collapse into a blob.
+    #[test]
+    fn language_marks_are_single_path_24_grid_svgs() {
+        for target in datafactory_compilers::SUPPORTED_TARGETS {
+            let path = lang_icon(target).unwrap();
+            let bytes = EmbeddedAssets.load(path).unwrap().unwrap();
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            assert!(svg.contains(r#"viewBox="0 0 24 24""#), "{path}: not on the 24 grid");
+            assert_eq!(svg.matches("<path").count(), 1, "{path}: not a single path");
+            assert!(!svg.contains("<title"), "{path}: carries a <title>");
+            assert!(!svg.contains("<image"), "{path}: embeds a raster image");
+        }
+    }
+}
+
