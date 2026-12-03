@@ -22,6 +22,29 @@ fn rad(th: &Theme, rem: f32) -> AbsoluteLength {
     }
 }
 
+/// Font-size scale (`font_scale`, sidecar, Settings stepper) applied on top of
+/// gpui's rem-based text shorthands at every text site in this file. The window
+/// rem stays `REM_BASE x ui_scale`, so this scales TEXT ONLY — chrome layout is
+/// untouched by it (gpui 0.2.2 has no window-level text-scale knob:
+/// `with_text_style` refinements are overridden by every child that sets its own
+/// `text_size`, so per-site multiplication is the simplest thing that works).
+/// (docs/UI.md decision log 2026-12-03, item 4)
+trait FsExt: Styled + Sized {
+    /// text_xs (0.75rem) x fs
+    fn t_xs(self, fs: f32) -> Self {
+        self.text_size(rems(0.75 * fs))
+    }
+    /// text_sm (0.875rem) x fs
+    fn t_sm(self, fs: f32) -> Self {
+        self.text_size(rems(0.875 * fs))
+    }
+    /// an explicit px size x fs
+    fn t_px(self, p: f32, fs: f32) -> Self {
+        self.text_size(px(p * fs))
+    }
+}
+impl<T: Styled> FsExt for T {}
+
 pub struct FactoryView {
     pub model: EditorModel,
     focus: FocusHandle,
@@ -508,6 +531,18 @@ impl FactoryView {
         self.model.ui_scale = 1.0;
     }
 
+    fn do_font_scale_in(&mut self) {
+        self.model.font_scale = step_font_scale(self.model.font_scale, true);
+    }
+
+    fn do_font_scale_out(&mut self) {
+        self.model.font_scale = step_font_scale(self.model.font_scale, false);
+    }
+
+    fn do_font_scale_reset(&mut self) {
+        self.model.font_scale = 1.0;
+    }
+
     fn do_toggle_output(&mut self) {
         self.model.show_output = !self.model.show_output;
     }
@@ -727,12 +762,13 @@ impl FactoryView {
     fn chip(
         this: &Entity<Self>,
         th: &Theme,
+        fs: f32,
         id: &str,
         label: &str,
         active: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        Self::chip_x(this, th, id, Some(label), active, None, None, action)
+        Self::chip_x(this, th, fs, id, Some(label), active, None, None, action)
     }
 
     /// Chip with an optional inline vector icon and/or a color swatch.
@@ -742,6 +778,7 @@ impl FactoryView {
     fn chip_x(
         this: &Entity<Self>,
         th: &Theme,
+        fs: f32,
         id: &str,
         label: Option<&str>,
         active: bool,
@@ -763,7 +800,7 @@ impl FactoryView {
             .bg(if active { rgba(th.chip_active_bg) } else { rgba(th.chip_bg) })
             .border_1()
             .border_color(if active { rgba(th.accent) } else { rgba(th.border_strong) })
-            .text_xs()
+            .t_xs(fs)
             .text_color(rgba(th.text_body))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(th.hover)))
@@ -799,10 +836,10 @@ impl FactoryView {
     }
 
     /// Tiny uppercase label naming a top-bar group ("tools", "stamp", ...).
-    fn glabel(th: &Theme, text: &str) -> Div {
+    fn glabel(th: &Theme, fs: f32, text: &str) -> Div {
         div()
             .px_1()
-            .text_size(px(9.0))
+            .t_px(9.0, fs)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(th.text_muted))
             .child(text.to_uppercase())
@@ -826,9 +863,10 @@ impl FactoryView {
         // node text scales WITH the tile (stage zoom), clamped so it stays
         // legible at the 30% zoom floor and does not blow up at 250%
         // (docs/UI.md decision log 2026-12-03, item 1)
-        let label_px = (9.0 * self.zoom).clamp(6.0, 15.0);
-        let word_px = (8.0 * self.zoom).clamp(5.0, 13.0);
-        let badge_px = (7.0 * self.zoom).clamp(4.5, 11.0);
+        let fs = self.model.font_scale;
+        let label_px = (9.0 * self.zoom * fs).clamp(6.0, 15.0);
+        let word_px = (8.0 * self.zoom * fs).clamp(5.0, 13.0);
+        let badge_px = (7.0 * self.zoom * fs).clamp(4.5, 11.0);
         let word = truncate_word(&node.word, word_max_chars(kind_text_span(&node.kind), word_px));
         div()
             .absolute()
@@ -954,6 +992,7 @@ impl Render for FactoryView {
 
         /* ----- single top bar: menus (Win/Linux) | separator | chips ----- */
         let th = themes::theme(self.model.theme);
+        let fs = self.model.font_scale;
         let active_factory = self.active_is_factory();
         // Narrow window: drop group labels and chip text (icons/swatches remain),
         // so the bar stays ONE row instead of wrapping into a second bar.
@@ -989,7 +1028,7 @@ impl Render for FactoryView {
                         .items_center()
                         .rounded(rad(th, 0.125))
                         .bg(if open { rgba(th.chip_active_bg) } else { rgba(th.panel) })
-                        .text_xs()
+                        .t_xs(fs)
                         .text_color(if open { rgba(th.accent) } else { rgba(th.text_body) })
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(th.hover)))
@@ -1029,7 +1068,7 @@ impl Render for FactoryView {
            UI scale, Settings). Factory-only groups hide on text docs. */
         // group label only on wide windows (compact mode keeps one row)
         let gl = |t: &str| -> Option<gpui::Div> {
-            if compact { None } else { Some(Self::glabel(th, t)) }
+            if compact { None } else { Some(Self::glabel(th, fs, t)) }
         };
         // chip label only on wide windows when an icon/swatch carries the meaning
         let lab = |t: &'static str| -> Option<&'static str> {
@@ -1041,13 +1080,13 @@ impl Render for FactoryView {
             topbar = topbar
                 .child(Self::vdiv(th))
                 .children(gl("tools"))
-                .child(Self::chip_x(&this, th, "tool-select", lab("Select"), current_tool == Tool::Select, Some(icons::SELECT), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-select", lab("Select"), current_tool == Tool::Select, Some(icons::SELECT), None, |v, _| {
                     v.do_set_tool(Tool::Select);
                 }))
-                .child(Self::chip_x(&this, th, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some(icons::CONNECT), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-connect", lab("Connect"), current_tool == Tool::Connect, Some(icons::CONNECT), None, |v, _| {
                     v.do_set_tool(Tool::Connect);
                 }))
-                .child(Self::chip_x(&this, th, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some(icons::DELETE), None, |v, _| {
+                .child(Self::chip_x(&this, th, fs, "tool-delete", lab("Delete"), current_tool == Tool::Delete, Some(icons::DELETE), None, |v, _| {
                     v.do_set_tool(Tool::Delete);
                 }));
             // stamp: machine kinds — kind-color swatch (+ label on wide windows)
@@ -1061,7 +1100,7 @@ impl Render for FactoryView {
             ] {
                 let active = current_tool == Tool::Stamp(kind.clone());
                 let swatch = th.kind_color(&kind);
-                topbar = topbar.child(Self::chip_x(&this, th, id, lab(label), active, None, Some(swatch), move |v, _| {
+                topbar = topbar.child(Self::chip_x(&this, th, fs, id, lab(label), active, None, Some(swatch), move |v, _| {
                     v.do_set_tool(Tool::Stamp(kind.clone()));
                 }));
             }
@@ -1069,32 +1108,28 @@ impl Render for FactoryView {
             topbar = topbar
                 .child(Self::vdiv(th))
                 .children(gl("project"))
-                .child(Self::chip_x(&this, th, "validate", lab("Validate"), false, Some(icons::VALIDATE), None, |v, _| v.do_validate()))
-                .child(Self::chip_x(&this, th, "compile", lab("Compile"), false, Some(icons::COMPILE), None, |v, _| v.do_compile()))
-                .child(Self::chip_x(&this, th, "run", lab("Run"), false, Some(icons::RUN), None, |v, _| v.do_run()));
+                .child(Self::chip_x(&this, th, fs, "validate", lab("Validate"), false, Some(icons::VALIDATE), None, |v, _| v.do_validate()))
+                .child(Self::chip_x(&this, th, fs, "compile", lab("Compile"), false, Some(icons::COMPILE), None, |v, _| v.do_compile()))
+                .child(Self::chip_x(&this, th, fs, "run", lab("Run"), false, Some(icons::RUN), None, |v, _| v.do_run()));
             for (label, target) in [("JS", "javascript"), ("PY", "python"), ("RS", "rust")] {
                 let active = self.model.target == target;
                 let target = target.to_string();
-                topbar = topbar.child(Self::chip(&this, th, &format!("tgt-{label}"), label, active, move |v, _| {
+                topbar = topbar.child(Self::chip(&this, th, fs, &format!("tgt-{label}"), label, active, move |v, _| {
                     v.do_set_target(&target);
                 }));
             }
-            topbar = topbar.child(Self::chip_x(&this, th, "output", lab("Output"), self.model.show_output, Some(icons::OUTPUT), None, |v, _| {
+            topbar = topbar.child(Self::chip_x(&this, th, fs, "output", lab("Output"), self.model.show_output, Some(icons::OUTPUT), None, |v, _| {
                 v.do_toggle_output();
             }));
         }
 
-        // view group: always visible — UI − · <pct> (click resets) · UI + · Settings
-        let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
+        // view group: always visible — Settings only. UI size and font size are
+        // NOT top-bar chips anymore; they live in the Settings panel (the View menu
+        // keeps UI Zoom In/Out/Reset + keybinds). (docs/UI.md item 4)
         topbar = topbar
             .child(Self::vdiv(th))
             .children(gl("view"))
-            .child(Self::chip_x(&this, th, "ui-out", lab("UI −"), false, Some(icons::MINUS), None, |v, _| v.do_ui_zoom_out()))
-            .child(Self::chip(&this, th, "ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
-                v.do_ui_zoom_reset();
-            }))
-            .child(Self::chip_x(&this, th, "ui-in", lab("UI +"), false, Some(icons::PLUS), None, |v, _| v.do_ui_zoom_in()))
-            .child(Self::chip_x(&this, th, "settings", lab("Settings"), self.settings_open, Some(icons::SETTINGS), None, |v, _| {
+            .child(Self::chip_x(&this, th, fs, "settings", lab("Settings"), self.settings_open, Some(icons::SETTINGS), None, |v, _| {
                 v.do_settings();
             }));
 
@@ -1383,17 +1418,17 @@ impl Render for FactoryView {
                 .bg(rgba(th.panel))
                 .border_b_1()
                 .border_color(rgba(th.border))
-                .text_xs()
+                .t_xs(fs)
                 .text_color(rgba(th.text_body))
                 .child(format!("unsaved changes in {name} —"));
             bar = bar
-                .child(Self::chip(&this, th, "confirm-save", "Save", false, |v, _| {
+                .child(Self::chip(&this, th, fs, "confirm-save", "Save", false, |v, _| {
                     v.confirm_close_save();
                 }))
-                .child(Self::chip(&this, th, "confirm-discard", "Don't save", false, |v, _| {
+                .child(Self::chip(&this, th, fs, "confirm-discard", "Don't save", false, |v, _| {
                     v.confirm_close_discard();
                 }))
-                .child(Self::chip(&this, th, "confirm-cancel", "Cancel", false, |v, _| {
+                .child(Self::chip(&this, th, fs, "confirm-cancel", "Cancel", false, |v, _| {
                     v.confirm_close_cancel();
                 }));
             bar.into_any_element()
@@ -1421,7 +1456,7 @@ impl Render for FactoryView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
+                .t_xs(fs)
                 .text_color(rgba(th.text_muted))
                 .child(msg)
                 .into_any_element()
@@ -1438,7 +1473,7 @@ impl Render for FactoryView {
             .gap_3()
             .px_2()
             .py_1()
-            .text_xs()
+            .t_xs(fs)
             .text_color(rgba(th.text_muted))
             .bg(rgba(th.panel_alt))
             .border_t_1()
@@ -1469,7 +1504,7 @@ impl Render for FactoryView {
                 .border_color(rgba(th.border_soft))
                 .bg(rgba(th.panel_deep))
                 .p_2()
-                .text_xs()
+                .t_xs(fs)
                 .text_color(rgba(th.output_text))
                 .child(self.model.output.clone())
                 .into_any_element()
@@ -1698,6 +1733,7 @@ impl FactoryView {
         top: f32,
         this: &Entity<Self>,
     ) -> Stateful<Div> {
+        let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut dd = div()
             .id(ElementId::Name(format!("{id_prefix}").into()))
@@ -1732,7 +1768,7 @@ impl FactoryView {
                             .items_center()
                             .rounded(rad(th, 0.125))
                             .bg(if open { rgba(th.chip_active_bg) } else { rgba(th.panel) })
-                            .text_xs()
+                            .t_xs(fs)
                             .text_color(rgba(th.text_body))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(th.hover)))
@@ -1743,7 +1779,7 @@ impl FactoryView {
                                 });
                             })
                             .child(label.to_string())
-                            .child(div().text_xs().text_color(rgba(th.text_faint)).child(">")),
+                            .child(div().t_xs(fs).text_color(rgba(th.text_faint)).child(">")),
                     );
                 }
                 SpecItem::Item { label, key, make } => {
@@ -1760,7 +1796,7 @@ impl FactoryView {
                             .justify_between()
                             .items_center()
                             .rounded(rad(th, 0.125))
-                            .text_xs()
+                            .t_xs(fs)
                             .text_color(rgba(th.text_body))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(th.hover)))
@@ -1768,7 +1804,7 @@ impl FactoryView {
                                 window.dispatch_action(make(), cx);
                             })
                             .child(label.to_string())
-                            .child(div().text_xs().text_color(rgba(th.text_faint)).child(keytxt)),
+                            .child(div().t_xs(fs).text_color(rgba(th.text_faint)).child(keytxt)),
                     );
                 }
             }
@@ -1776,9 +1812,9 @@ impl FactoryView {
         dd
     }
 
-    fn section_label(th: &Theme, text: &str) -> Div {
+    fn section_label(th: &Theme, fs: f32, text: &str) -> Div {
         div()
-            .text_xs()
+            .t_xs(fs)
             .font_weight(FontWeight::BOLD)
             .text_color(rgba(th.text_muted))
             .child(text.to_string())
@@ -1799,6 +1835,7 @@ impl FactoryView {
     /// closes it (dirty → inline confirm) and stops propagation so it does not
     /// also activate. (docs/UI.md decision log 2026-12-03, item 3)
     fn tab_strip(&self, this: &Entity<Self>) -> Stateful<Div> {
+        let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut bar = div()
             .id(ElementId::Name("tabstrip".into()))
@@ -1833,7 +1870,7 @@ impl FactoryView {
                     .bg(if active { rgba(th.chip_active_bg) } else { rgba(th.chip_bg) })
                     .border_1()
                     .border_color(if active { rgba(th.accent) } else { rgba(th.border_strong) })
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(if active { rgba(th.accent) } else { rgba(th.text_body) })
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(th.hover)))
@@ -1875,6 +1912,7 @@ impl FactoryView {
     /// Project tree sidebar (Zed-style): recursive, skips hidden/.git/target/
     /// node_modules; dirs expand/collapse; files open as tabs.
     fn tree_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
+        let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let rem = rem_px(self.model.ui_scale);
         let root = self.ws.root.clone().unwrap_or_default();
@@ -1904,7 +1942,7 @@ impl FactoryView {
             .unwrap_or_else(|| root.display().to_string());
         p = p.child(
             div()
-                .text_xs()
+                .t_xs(fs)
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgba(th.text_muted))
                 .px_1()
@@ -1935,7 +1973,7 @@ impl FactoryView {
                     .items_center()
                     .rounded(rad(th, 0.125))
                     .bg(if is_active { rgba(th.chip_active_bg) } else { rgba(th.panel_alt) })
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(if is_active {
                         rgba(th.accent)
                     } else if is_dir {
@@ -1966,6 +2004,7 @@ impl FactoryView {
     /// Text document pane: header (name, path, Convert to Factory) + scrollable
     /// buffer. Editing is lite: type appends, Backspace deletes last char.
     fn text_pane(&self, _this: &Entity<Self>) -> Stateful<Div> {
+        let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let name = self.active_doc_name();
         let dirty = self.active_dirty();
@@ -1988,12 +2027,12 @@ impl FactoryView {
         header = header
             .child(
                 div()
-                    .text_xs()
+                    .t_xs(fs)
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgba(th.accent))
                     .child(format!("{name}{}", if dirty { "*" } else { "" })),
             )
-            .child(div().text_xs().text_color(rgba(th.text_faint)).child(path_txt))
+            .child(div().t_xs(fs).text_color(rgba(th.text_faint)).child(path_txt))
             .child(div().flex_1());
         header = header.child(
             div()
@@ -2004,7 +2043,7 @@ impl FactoryView {
                 .bg(rgba(th.chip_bg))
                 .border_1()
                 .border_color(rgba(th.border_strong))
-                .text_xs()
+                .t_xs(fs)
                 .text_color(rgba(th.text_body))
                 .cursor_pointer()
                 .hover(|st| st.bg(rgba(th.hover)))
@@ -2027,7 +2066,7 @@ impl FactoryView {
                     .flex_1()
                     .overflow_y_scroll()
                     .p_2()
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(rgba(th.output_text))
                     .bg(rgba(th.panel_deep))
                     .child(self.text.content.clone()),
@@ -2037,6 +2076,7 @@ impl FactoryView {
     /// Settings surface — an in-window panel (not a modal), per the doctrine:
     /// settings never interrupt the canvas. Shown in place of the inspector.
     fn settings_panel(&self, this: &Entity<Self>) -> Div {
+        let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut p = div()
             .w(rems(18.75))
@@ -2052,12 +2092,12 @@ impl FactoryView {
 
         p = p.child(Self::row(vec![
             div()
-                .text_sm()
+                .t_sm(fs)
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgba(th.accent))
                 .child("Settings".to_string())
                 .into_any_element(),
-            Self::chip(this, th, "settings-close", "Close", false, |v, _| v.do_settings())
+            Self::chip(this, th, fs, "settings-close", "Close", false, |v, _| v.do_settings())
                 .into_any_element(),
         ]));
 
@@ -2071,14 +2111,14 @@ impl FactoryView {
                 } else {
                     t.name().to_string()
                 };
-                Self::chip(this, th, &format!("set-theme-{t:?}"), &label, self.model.theme == t, move |v, _| {
+                Self::chip(this, th, fs, &format!("set-theme-{t:?}"), &label, self.model.theme == t, move |v, _| {
                     v.do_set_theme(t);
                 })
                 .into_any_element()
             })
             .collect();
         p = p
-            .child(Self::section_label(th, "Theme"))
+            .child(Self::section_label(th, fs, "Theme"))
             .child(Self::row(theme_chips));
 
         // natural scrolling: system (default) / on / off
@@ -2091,14 +2131,14 @@ impl FactoryView {
             .iter()
             .map(|(v, label)| {
                 let v = *v;
-                Self::chip(this, th, &format!("set-scroll-{v:?}"), label, self.model.natural_scroll == v, move |vw, _| {
+                Self::chip(this, th, fs, &format!("set-scroll-{v:?}"), label, self.model.natural_scroll == v, move |vw, _| {
                     vw.do_set_natural_scroll(v);
                 })
                 .into_any_element()
             })
             .collect();
         p = p
-            .child(Self::section_label(th, "Natural scrolling (stage wheel)"))
+            .child(Self::section_label(th, fs, "Natural scrolling (stage wheel)"))
             .child(Self::row(scroll_chips));
 
         // snap to grid: off by default (free placement)
@@ -2106,35 +2146,49 @@ impl FactoryView {
             .iter()
             .map(|(v, label)| {
                 let v = *v;
-                Self::chip(this, th, &format!("set-snap-{v}"), label, self.model.snap_to_grid == v, move |vw, _| {
+                Self::chip(this, th, fs, &format!("set-snap-{v}"), label, self.model.snap_to_grid == v, move |vw, _| {
                     vw.do_set_snap(v);
                 })
                 .into_any_element()
             })
             .collect();
         p = p
-            .child(Self::section_label(th, "Snap to grid (machine placement)"))
+            .child(Self::section_label(th, fs, "Snap to grid (machine placement)"))
             .child(Self::row(snap_chips));
 
-        // UI scale
+        // UI scale (chrome layout — the window rem size)
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
         p = p
-            .child(Self::section_label(th, "UI scale (chrome; stage zoom is the wheel)"))
+            .child(Self::section_label(th, fs, "UI scale (chrome; stage zoom is the wheel)"))
             .child(Self::row(vec![
-                Self::chip(this, th, "set-ui-out", "−", false, |v, _| v.do_ui_zoom_out())
+                Self::chip(this, th, fs, "set-ui-out", "−", false, |v, _| v.do_ui_zoom_out())
                     .into_any_element(),
-                Self::chip(this, th, "set-ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
+                Self::chip(this, th, fs, "set-ui-reset", &ui_pct, self.model.ui_scale != 1.0, |v, _| {
                     v.do_ui_zoom_reset();
                 })
                 .into_any_element(),
-                Self::chip(this, th, "set-ui-in", "+", false, |v, _| v.do_ui_zoom_in()).into_any_element(),
+                Self::chip(this, th, fs, "set-ui-in", "+", false, |v, _| v.do_ui_zoom_in()).into_any_element(),
+            ]));
+
+        // font size (text only — multiplies every text size; persisted as font_scale)
+        let font_pct = format!("{:.0}%", self.model.font_scale * 100.0);
+        p = p
+            .child(Self::section_label(th, fs, "Font size (all text; UI scale is layout)"))
+            .child(Self::row(vec![
+                Self::chip(this, th, fs, "set-font-out", "−", false, |v, _| v.do_font_scale_out())
+                    .into_any_element(),
+                Self::chip(this, th, fs, "set-font-reset", &font_pct, self.model.font_scale != 1.0, |v, _| {
+                    v.do_font_scale_reset();
+                })
+                .into_any_element(),
+                Self::chip(this, th, fs, "set-font-in", "+", false, |v, _| v.do_font_scale_in()).into_any_element(),
             ]));
 
         // compile target
         let targets: Vec<AnyElement> = ["javascript", "python", "rust"]
             .iter()
             .map(|t| {
-                Self::chip(this, th, &format!("set-tgt-{t}"), t, &self.model.target == t, {
+                Self::chip(this, th, fs, &format!("set-tgt-{t}"), t, &self.model.target == t, {
                     let t = t.to_string();
                     move |v, _| v.do_set_target(&t)
                 })
@@ -2142,25 +2196,25 @@ impl FactoryView {
             })
             .collect();
         p = p
-            .child(Self::section_label(th, "Compile target"))
+            .child(Self::section_label(th, fs, "Compile target"))
             .child(Self::row(targets));
 
         // panels
         p = p
-            .child(Self::section_label(th, "Panels"))
+            .child(Self::section_label(th, fs, "Panels"))
             .child(Self::row(vec![
-                Self::chip(this, th, "set-output", "Output", self.model.show_output, |v, _| {
+                Self::chip(this, th, fs, "set-output", "Output", self.model.show_output, |v, _| {
                     v.do_toggle_output();
                 })
                 .into_any_element(),
-                Self::chip(this, th, "set-inspector", "Inspector", self.model.show_inspector, |v, _| {
+                Self::chip(this, th, fs, "set-inspector", "Inspector", self.model.show_inspector, |v, _| {
                     v.do_toggle_inspector();
                 })
                 .into_any_element(),
             ]))
             .child(Self::row(vec![Self::chip(
                 this,
-                th,
+                th, fs,
                 "set-stage-reset",
                 "Reset stage view",
                 false,
@@ -2170,13 +2224,13 @@ impl FactoryView {
 
         // workspace chrome (session-only — not persisted in any sidecar)
         p = p
-            .child(Self::section_label(th, "Workspace (session)"))
+            .child(Self::section_label(th, fs, "Workspace (session)"))
             .child(Self::row(vec![
-                Self::chip(this, th, "set-tabs", "Tab bar", self.ws.show_tabs, |v, _| {
+                Self::chip(this, th, fs, "set-tabs", "Tab bar", self.ws.show_tabs, |v, _| {
                     v.do_toggle_tabs();
                 })
                 .into_any_element(),
-                Self::chip(this, th, "set-tree", "Project tree", self.ws.show_tree, |v, _| {
+                Self::chip(this, th, fs, "set-tree", "Project tree", self.ws.show_tree, |v, _| {
                     v.do_toggle_tree();
                 })
                 .into_any_element(),
@@ -2191,7 +2245,7 @@ impl FactoryView {
             .unwrap_or_else(|| "none".to_string());
         p = p
             .child(Self::section_label(
-                th,
+                th, fs,
                 "Agent config (Convert to Factory; session-only)",
             ))
             .child(Self::row(vec![
@@ -2203,7 +2257,7 @@ impl FactoryView {
                     .bg(rgba(th.chip_bg))
                     .border_1()
                     .border_color(rgba(th.border_strong))
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(rgba(th.text_body))
                     .cursor_pointer()
                     .hover(|st| st.bg(rgba(th.hover)))
@@ -2213,7 +2267,7 @@ impl FactoryView {
                     .child("Set…")
                     .into_any_element(),
                 div()
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(rgba(th.text_muted))
                     .overflow_hidden()
                     .child(agent_txt)
@@ -2231,23 +2285,23 @@ impl FactoryView {
                 .unwrap_or_else(|| "none".to_string())
         );
         p = p
-            .child(Self::section_label(th, "About"))
+            .child(Self::section_label(th, fs, "About"))
             .child(
                 div()
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(rgba(th.text_body))
                     .child("DataFactory 0.1.0 — GPUI desktop host over the canonical graph format.".to_string()),
             )
-            .child(div().text_xs().text_color(rgba(th.text_muted)).child(ws_txt))
+            .child(div().t_xs(fs).text_color(rgba(th.text_muted)).child(ws_txt))
             .child(
                 div()
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(rgba(th.text_muted))
                     .child("docs: docs/UI.md (doctrine) · docs/FORMAT.md (format) · docs/PLAN.md (roadmap)".to_string()),
             )
             .child(
                 div()
-                    .text_xs()
+                    .t_xs(fs)
                     .text_color(rgba(th.text_faint))
                     .child("shortcuts are shown in the menu bar; open it with Alt".to_string()),
             );
@@ -2255,6 +2309,7 @@ impl FactoryView {
     }
 
     fn inspector_panel(&self, this: &Entity<Self>) -> Div {
+        let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut panel = div()
             .w(rems(18.75))
@@ -2275,26 +2330,26 @@ impl FactoryView {
                     panel = panel
                         .child(
                             div()
-                                .text_sm()
+                                .t_sm(fs)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgba(th.accent))
                                 .child(format!("{} ({})", id, kind_label(&node.kind))),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .t_xs(fs)
                                 .text_color(rgba(th.text_dim))
                                 .child("word (select + type to edit):"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .t_xs(fs)
                                 .text_color(rgba(th.text_word))
                                 .child(node.word.clone()),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .t_xs(fs)
                                 .text_color(if blocked { rgba(th.danger_bright) } else { rgba(th.ok) })
                                 .child(if blocked {
                                     "BLOCKED: unverified AI node — gate it with `df gate <file> <id> <target>` (CLI), then reopen".to_string()
@@ -2311,7 +2366,7 @@ impl FactoryView {
                                     }
                                 }),
                         )
-                        .child(Self::chip(this, th, &format!("del-{id}"), "Delete node", false, {
+                        .child(Self::chip(this, th, fs, &format!("del-{id}"), "Delete node", false, {
                             let id = id.clone();
                             move |v, _| v.model.delete_node(&id)
                         }));
@@ -2320,7 +2375,7 @@ impl FactoryView {
             None => {
                 panel = panel.child(
                     div()
-                        .text_xs()
+                        .t_xs(fs)
                         .text_color(rgba(th.text_muted))
                         .child("No machine selected. Stamp machines from the top bar, wire them with belts, Save writes the canonical graph to a `.dfactory` file (positions live in a sidecar)."),
                 );

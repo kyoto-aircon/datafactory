@@ -45,6 +45,10 @@ fn default_ui_scale() -> f32 {
     1.0
 }
 
+fn default_font_scale() -> f32 {
+    1.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -56,6 +60,10 @@ pub struct ViewState {
     pub positions: BTreeMap<NodeId, Pos>,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Font-size scale multiplier applied to all text sizes (chrome AND machine
+    /// labels). Default 1.0; old sidecars without the field load as 1.0.
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
     #[serde(default = "default_true")]
     pub show_output: bool,
     #[serde(default = "default_true")]
@@ -79,6 +87,7 @@ impl Default for ViewState {
         ViewState {
             positions: BTreeMap::new(),
             ui_scale: default_ui_scale(),
+            font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
             theme: default_theme(),
@@ -138,6 +147,7 @@ pub struct EditorModel {
     pub input: String,
     pub output: String,
     pub ui_scale: f32,
+    pub font_scale: f32,
     pub show_output: bool,
     pub show_inspector: bool,
     pub theme: ThemeId,
@@ -161,6 +171,7 @@ impl EditorModel {
             input: "[]".to_string(),
             output: String::new(),
             ui_scale: default_ui_scale(),
+            font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
             theme: default_theme(),
@@ -176,11 +187,12 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale, show_output, show_inspector, theme, natural_scroll, snap) =
+        let (positions, ui_scale, font_scale, show_output, show_inspector, theme, natural_scroll, snap) =
             match sidecar {
                 Some(v) => (
                     v.positions,
                     v.ui_scale,
+                    v.font_scale,
                     v.show_output,
                     v.show_inspector,
                     v.theme,
@@ -190,6 +202,7 @@ impl EditorModel {
                 None => (
                     auto_layout(&graph),
                     default_ui_scale(),
+                    default_font_scale(),
                     true,
                     true,
                     default_theme(),
@@ -201,6 +214,7 @@ impl EditorModel {
         m.graph = graph;
         m.positions = positions;
         m.ui_scale = ui_scale;
+        m.font_scale = font_scale;
         m.show_output = show_output;
         m.show_inspector = show_inspector;
         m.theme = theme;
@@ -224,6 +238,7 @@ impl EditorModel {
         let vs = ViewState {
             positions: self.positions.clone(),
             ui_scale: self.ui_scale,
+            font_scale: self.font_scale,
             show_output: self.show_output,
             show_inspector: self.show_inspector,
             theme: self.theme,
@@ -375,6 +390,14 @@ pub fn step_ui_scale(s: f32, up: bool) -> f32 {
 /// The gpui window rem size for a given UI scale.
 pub fn rem_px(ui_scale: f32) -> f32 {
     REM_BASE * clamp_ui_scale(ui_scale)
+}
+
+/// One font-scale step up (x1.25) or down (/1.25), clamped to [MIN, MAX] —
+/// same step/clamp semantics as the UI scale; the pref is applied to text
+/// sizes only (the window rem stays REM_BASE x ui_scale), so font size scales
+/// text WITHOUT scaling chrome layout.
+pub fn step_font_scale(s: f32, up: bool) -> f32 {
+    step_ui_scale(s, up)
 }
 
 /// The OS-level "natural scrolling" preference, resolved once and cached.
@@ -1224,6 +1247,7 @@ mod tests {
         m.path = Some(f.clone());
         let a = m.stamp(NodeKind::Source, 60.0, 44.0);
         m.ui_scale = 1.5;
+        m.font_scale = 1.25;
         m.show_output = false;
         m.show_inspector = false;
         m.theme = ThemeId::Base;
@@ -1234,6 +1258,7 @@ mod tests {
         let raw = std::fs::read_to_string(&f).unwrap();
         assert!(!raw.contains("positions"));
         assert!(!raw.contains("ui_scale"));
+        assert!(!raw.contains("font_scale"));
         assert!(!raw.contains("show_output"));
         assert!(!raw.contains("\"theme\""));
         assert!(!raw.contains("natural_scroll"));
@@ -1244,6 +1269,7 @@ mod tests {
         let m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
+        assert!((m2.font_scale - 1.25).abs() < 1e-6);
         assert!(!m2.show_output && !m2.show_inspector);
         assert_eq!(m2.theme, ThemeId::Base);
         assert_eq!(m2.natural_scroll, Some(true));
@@ -1264,11 +1290,17 @@ mod tests {
         // sidecars written before these fields existed get defaults
         let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
         assert_eq!(old.ui_scale, 1.0);
+        assert_eq!(old.font_scale, 1.0, "old sidecars default font_scale to 1.0");
+        assert!((step_font_scale(1.0, true) - 1.25).abs() < 1e-6);
+        assert_eq!(step_font_scale(MAX_UI_SCALE, true), MAX_UI_SCALE);
+        assert_eq!(step_font_scale(MIN_UI_SCALE, false), MIN_UI_SCALE);
         assert!(old.show_output && old.show_inspector);
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
         assert_eq!(old.natural_scroll, None, "old sidecars default to system");
         assert!(!old.snap_to_grid, "old sidecars default to free placement");
         assert_eq!(ViewState::default().ui_scale, 1.0);
+        assert_eq!(ViewState::default().font_scale, 1.0);
+        assert_eq!(EditorModel::new_empty().font_scale, 1.0);
         assert_eq!(ViewState::default().theme, ThemeId::Pixel);
         assert_eq!(ViewState::default().natural_scroll, None);
         assert!(!ViewState::default().snap_to_grid);
