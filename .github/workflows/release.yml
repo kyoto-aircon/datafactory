@@ -75,6 +75,11 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    # Job-level so the step `if` below can test it: the `secrets` context is not
+    # available in `if` (GitHub rejects the whole workflow with "Unrecognized
+    # named-value: 'secrets'", so the run dies with no jobs at all), only `env` is.
+    env:
+      GITLAB_BUCKET_TOKEN: ${{ secrets.GITLAB_BUCKET_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Guard — tag must equal the workspace version (docs/VERSIONING.md)
@@ -108,9 +113,9 @@ jobs:
       # in sync automatically — needs the GITLAB_BUCKET_TOKEN repo secret (a
       # GitLab PAT with write_repository on that project). See docs/VERSIONING.md.
       - name: Update scoop bucket manifest (GitLab)
-        if: ${{ secrets.GITLAB_BUCKET_TOKEN != '' }}
+        if: env.GITLAB_BUCKET_TOKEN != ''
         env:
-          GITLAB_TOKEN: ${{ secrets.GITLAB_BUCKET_TOKEN }}
+          GITLAB_TOKEN: ${{ env.GITLAB_BUCKET_TOKEN }}
           GL_PROJECT: npid-ultimate%2Fscoop-bucket
         shell: bash
         run: |
@@ -125,7 +130,7 @@ jobs:
           base="https://gitlab.com/api/v4/projects/$GL_PROJECT"
           current=$(curl -fsSL -H "PRIVATE-TOKEN: $GITLAB_TOKEN" "$base/repository/files/$enc?ref=main" | jq -r .content | base64 -d)
           updated=$(printf '%s' "$current" | jq --arg v "$ver" --arg u "$url" --arg h "$hash" \
-            '.version=$v | .architecture["64bit"].url=$u | .architecture["64bit"].hash=$h | .autoupdate.architecture["64bit"].url="https://github.com/kyoto-aircon/datafactory/releases/download/v$version/datafactory-windows-x86_64.zip"')
+            '.version=$v | .architecture["64bit"].url=$u | .architecture["64bit"].hash=$h | .autoupdate.architecture["64bit"].url=("https://github.com/kyoto-aircon/datafactory/releases/download/v" + $v + "/datafactory-windows-x86_64.zip")')
           payload=$(jq -n --arg c "$updated" --arg m "datafactory: bump to $ver (release $tag)" \
             '{branch:"main", commit_message:$m, actions:[{action:"update", file_path:"bucket/datafactory.json", content:$c}]}')
           curl -fsSL -X POST -H "PRIVATE-TOKEN: $GITLAB_TOKEN" -H "Content-Type: application/json" \
