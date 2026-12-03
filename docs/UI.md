@@ -184,7 +184,13 @@ What we ship:
   width (14rem) further right. When the bar wraps at high UI scale, the menu row
   is still the first row and the panel overlays the wrapped chip rows (normal
   menu behavior). Dropdowns are painted last (gpui 0.2.2 has no z-index — paint
-  order is tree order).
+  order is tree order). **Dismissal:** clicking away closes the dropdown — while a
+  menu is open an absolute `.inset_0()` backdrop sits over everything BELOW the top
+  bar (tab strip, confirm strip, stage/panels, output, status bar) and its mouse-down
+  clears `menu_open`/`sub_open`. Menu buttons stay clickable (they are outside that
+  column): another menu switches, the open one closes. The backdrop swallows the
+  click, so dismissing never also stamps/selects/activates; Esc and any menu
+  item/action/chip close it as before.
 - **Keymap:** `cx.bind_keys` with `secondary-…` (Cmd on macOS, Ctrl elsewhere).
   Never bind plain letters — those keys type into the selected node's word
   (enforced by a unit test).
@@ -674,3 +680,14 @@ sidebar.
   height (taffy's automatic minimum size). Same pattern as `tree_panel` and the
   text pane; wheel-scrolled, since gpui 0.2.2 paints no scrollbar itself. Content
   list unchanged.
+- 2026-12-03 — click-away menu dismissal: everything below the top bar (tab strip,
+  confirm strip, main row, output, status bar) is now ONE `.relative()` column, and
+  while `menu_open` is set that column gets a last-child `absolute .inset_0()`
+  backdrop whose mouse-down clears `menu_open`/`sub_open`. The top bar stays outside
+  the column, so its buttons keep toggling (switch / close); the dropdown panels stay
+  root children appended after it, so they paint above the backdrop. Both the backdrop
+  and each dropdown panel are `occlude()`d: gpui hit-tests *all* overlapping hitboxes
+  (not just the topmost), so without the panel's occlusion the backdrop would also see
+  an item click and drop that item's pending click, and without the backdrop's
+  occlusion the click would leak to the stage/tab/panel under it. No root-level
+  `on_mouse_down` — it would race the menu-button toggle.
