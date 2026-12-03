@@ -23,14 +23,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            asset: datafactory-windows-x86_64.exe
-            binary: target/release/datafactory.exe
+            asset: datafactory-windows-x86_64
+            raw: datafactory.exe
           - os: macos-latest
             asset: datafactory-macos-aarch64
-            binary: target/release/datafactory
+            raw: datafactory
           - os: ubuntu-latest
             asset: datafactory-linux-x86_64
-            binary: target/release/datafactory
+            raw: datafactory
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,20 +44,24 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev \
             xorg-dev libxcb1-dev libxcb-composite0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
-      - name: Build release binary
-        run: cargo build --release -p datafactory-app
-      # Stage under the ASSET name (not the raw binary name): the release job
-      # downloads with merge-multiple, so the file name inside the artifact is
-      # what ends up as the release asset name.
-      - name: Stage binary under its release asset name
+      - name: Build release binaries (app + df CLI + df-mcp)
+        run: cargo build --release -p datafactory-app -p datafactory-cli -p datafactory-mcp
+      - name: Stage raw binary + scoop-layout zip
+        shell: bash
         run: |
-          mkdir -p dist
-          cp "${{ matrix.binary }}" "dist/${{ matrix.asset }}"
-      - name: Upload artifact
+          set -e
+          mkdir -p dist payload/dist
+          exe="${{ matrix.raw }}"
+          cp "target/release/$exe" "dist/${{ matrix.asset }}$( [ "$exe" = "${exe%.exe}" ] || echo .exe )"
+          cp "target/release/datafactory${exe#datafactory}" "payload/dist/$exe"
+          cp "target/release/df${exe#datafactory}" "payload/dist/df${exe#datafactory}"
+          cp "target/release/df-mcp${exe#datafactory}" "payload/dist/df-mcp${exe#datafactory}"
+          tar -a -c -f "dist/${{ matrix.asset }}.zip" -C payload dist
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/*
 
   release:
     needs: build
