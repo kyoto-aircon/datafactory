@@ -1,7 +1,6 @@
-//! ACP (Agent Client Protocol) client: spawns a configured agent subprocess and
-//! drives it over stdio with newline-delimited JSON-RPC 2.0, per the ACP spec.
-//! (Unlike LSP, ACP does not use Content-Length headers: each message is one
-//! line of JSON.)
+//! ACP (Agent Client Protocol) client backed by the official
+//! `agent-client-protocol` SDK (protocol v1, stdio transport, newline-delimited
+//! JSON-RPC owned by the SDK).
 //!
 //! Agent-agnostic by config: `command` + `args` name any ACP agent (opencode,
 //! Vibe CLI, a registry agent). The graph never records which agent fulfilled a
@@ -9,14 +8,14 @@
 //! file or the graph.
 
 use crate::agent::{Agent, AgentError};
+use agent_client_protocol as acp;
 use datafactory_format::{Example, Implementation, TestCase};
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-const ACP_PROTOCOL_VERSION: u32 = 1;
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Runtime config for the agent subprocess. Lives beside the app (e.g. next to
 /// the factory file or in a config dir), never inside the graph.
@@ -27,6 +26,8 @@ pub struct AgentConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 impl AgentConfig {
@@ -43,163 +44,6 @@ impl AgentConfig {
     }
 }
 
-/// Write one newline-delimited JSON-RPC message (ACP stdio framing).
-pub fn write_message(w: &mut impl Write, msg: &Value) -> Result<(), AgentError> {
-    let body = serde_json::to_string(msg).unwrap();
-    writeln!(w, "{body}")
-        .and_then(|_| w.flush())
-        .map_err(|e| AgentError::Protocol(format!("write to agent failed: {e}")))
-}
-
-/// Read one newline-delimited JSON-RPC message. `Ok(None)` on clean EOF.
-pub fn read_message(r: &mut impl BufRead) -> Result<Option<Value>, AgentError> {
-    loop {
-        let mut line = String::new();
-        let n = r
-            .read_line(&mut line)
-            .map_err(|e| AgentError::Protocol(format!("read from agent failed: {e}")))?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        return serde_json::from_str(line)
-            .map(Some)
-            .map_err(|e| AgentError::Protocol(format!("agent sent invalid JSON: {e}")));
-    }
-}
-
-/// A live ACP session with one agent subprocess.
-pub struct AcpSession {
-    child: Child,
-    stdin: ChildStdin,
-    reader: BufReader<Box<dyn Read + Send>>,
-    next_id: u64,
-    pub session_id: String,
-}
-
-impl AcpSession {
-    /// Spawn the agent, run `initialize` + `session/new`, return the session.
-    pub fn start(config: &AgentConfig) -> Result<Self, AgentError> {
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
-            .current_dir(config.cwd.as_deref().unwrap_or("."))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| AgentError::Spawn(config.command.clone(), e.to_string()))?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut session = AcpSession {
-            child,
-            stdin,
-            reader: BufReader::new(Box::new(stdout)),
-            next_id: 0,
-            session_id: String::new(),
-        };
-        session.rpc(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {},
-                "clientInfo": { "name": "datafactory", "version": env!("CARGO_PKG_VERSION") }
-            }),
-        )?;
-        let cwd = config.cwd.clone().unwrap_or_else(|| ".".to_string());
-        let result = session.rpc("session/new", json!({ "cwd": cwd, "mcpServers": [] }))?;
-        session.session_id = result
-            .get("sessionId")
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| AgentError::Protocol("session/new returned no sessionId".to_string()))?
-            .to_string();
-        Ok(session)
-    }
-
-    /// Send a request and wait for its response, skipping notifications.
-    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, AgentError> {
-        let (result, _notifications) = self.rpc_collect(method, params)?;
-        Ok(result)
-    }
-
-    /// Like `rpc`, but also collects text from `session/update` notifications.
-    fn rpc_collect(&mut self, method: &str, params: Value) -> Result<(Value, Vec<String>), AgentError> {
-        self.next_id += 1;
-        let id = self.next_id;
-        write_message(
-            &mut self.stdin,
-            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-        )?;
-        let mut texts = Vec::new();
-        loop {
-            match read_message(&mut self.reader)? {
-                None => return Err(AgentError::Protocol("agent closed the stream".to_string())),
-                Some(msg) => {
-                    if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
-                        if let Some(err) = msg.get("error") {
-                            return Err(AgentError::Failed(format!(
-                                "agent rejected {method}: {}",
-                                err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown")
-                            )));
-                        }
-                        return Ok((msg.get("result").cloned().unwrap_or(Value::Null), texts));
-                    }
-                    if let Some(text) = notification_text(&msg) {
-                        texts.push(text);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Prompt the session; returns the agent's reply text (from session/update
-    /// notifications, or the prompt result when the agent puts it there).
-    pub fn prompt(&mut self, text: &str) -> Result<String, AgentError> {
-        let (result, texts) = self.rpc_collect(
-            "session/prompt",
-            json!({
-                "sessionId": self.session_id,
-                "prompt": [ { "type": "text", "text": text } ]
-            }),
-        )?;
-        if !texts.is_empty() {
-            return Ok(texts.join(""));
-        }
-        Ok(result
-            .get("content")
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string())
-    }
-}
-
-impl Drop for AcpSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Extract text from a `session/update` agent message chunk, if that is what
-/// this notification is.
-fn notification_text(msg: &Value) -> Option<String> {
-    if msg.get("method").and_then(|m| m.as_str()) != Some("session/update") {
-        return None;
-    }
-    let update = msg.get("params")?.get("update")?;
-    if update.get("sessionUpdate").and_then(|s| s.as_str()) != Some("agent_message_chunk") {
-        return None;
-    }
-    let content = update.get("content")?;
-    if content.get("type").and_then(|t| t.as_str()) == Some("text") {
-        content.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())
-    } else {
-        None
-    }
-}
-
 /// An `Agent` backed by a real ACP agent subprocess, selected by runtime config.
 pub struct AcpAgent {
     config: AgentConfig,
@@ -208,6 +52,11 @@ pub struct AcpAgent {
 impl AcpAgent {
     pub fn new(config: AgentConfig) -> Self {
         AcpAgent { config }
+    }
+
+    /// Send one prompt to a fresh agent session and return the reply text.
+    fn prompt(&self, text: &str) -> Result<String, AgentError> {
+        run_with_agent(&self.config, text)
     }
 }
 
@@ -220,15 +69,145 @@ impl Agent for AcpAgent {
         examples: &[Example],
     ) -> Result<Implementation, AgentError> {
         let request = build_prompt(prompt, target, tests, examples);
-        let mut session = AcpSession::start(&self.config)?;
-        let reply = session.prompt(&request)?;
+        let reply = self.prompt(&request)?;
         extract_implementation(&reply, target)
     }
 
     fn convert(&self, request: &str) -> Result<String, AgentError> {
-        let mut session = AcpSession::start(&self.config)?;
-        session.prompt(request)
+        self.prompt(request)
     }
+}
+
+/// Resolve the session `cwd`. The ACP spec requires an absolute path; fall back
+/// to the process working directory when the config does not set one.
+fn resolve_cwd(config: &AgentConfig) -> Result<PathBuf, AgentError> {
+    let raw = config
+        .cwd
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::canonicalize(&raw).map_err(|e| {
+        AgentError::Protocol(format!(
+            "cannot resolve agent working directory {}: {e}",
+            raw.display()
+        ))
+    })
+}
+
+fn map_acp_error(command: &str, e: acp::Error) -> AgentError {
+    let msg = e.to_string();
+    if msg.to_lowercase().contains("spawn") {
+        AgentError::Spawn(command.to_string(), msg)
+    } else {
+        AgentError::Protocol(msg)
+    }
+}
+
+/// Drive one one-shot ACP session synchronously: spawn the agent, initialize,
+/// create a session, send the prompt, collect reply text until the stop reason.
+fn run_with_agent(config: &AgentConfig, prompt_text: &str) -> Result<String, AgentError> {
+    let timeout = Duration::from_secs(config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
+    let command = config.command.clone();
+    let args = config.args.clone();
+    let cwd = resolve_cwd(config)?;
+    let prompt_text = prompt_text.to_string();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AgentError::Protocol(format!("cannot start async runtime: {e}")))?;
+    let result = runtime.block_on(async move {
+        tokio::time::timeout(timeout, async move {
+            let local = tokio::task::LocalSet::new();
+            local.run_until(run_client(command, args, cwd, prompt_text)).await
+        })
+        .await
+    });
+    match result {
+        Err(_) => Err(AgentError::Failed(format!(
+            "agent timed out after {}s",
+            timeout.as_secs()
+        ))),
+        Ok(Err(e)) => Err(map_acp_error(&config.command, e)),
+        Ok(Ok(text)) => Ok(text),
+    }
+}
+
+async fn run_client(
+    command: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    prompt_text: String,
+) -> Result<String, acp::Error> {
+    use acp::schema::ProtocolVersion;
+    use acp::schema::v1::{
+        ContentBlock, Implementation as ClientInfo, InitializeRequest,
+        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+        SessionNotification, SessionUpdate, StopReason,
+    };
+
+    let agent = acp::AcpAgent::new(acp::AcpAgentConfig::new(command).args(args));
+    acp::Client
+        .builder()
+        .name("datafactory")
+        // Non-interactive gate: answer every permission request with `cancelled`
+        // so tool-using agents never deadlock waiting for a response.
+        .on_receive_request(
+            async |_req: RequestPermissionRequest, responder, _cx| {
+                responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Cancelled,
+                ))?;
+                Ok(())
+            },
+            acp::on_receive_request!(),
+        )
+        .connect_with(agent, async move |cx| {
+            // ACP requires initialize before session setup; check the negotiated
+            // version and refuse to continue on a mismatch.
+            let init = cx
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_info(ClientInfo::new(
+                        "datafactory",
+                        env!("CARGO_PKG_VERSION"),
+                    )),
+                )
+                .block_task()
+                .await?;
+            if init.protocol_version != ProtocolVersion::V1 {
+                return Err(acp::Error::internal_error().data(format!(
+                    "agent negotiated unsupported protocol version {:?}, client supports v1",
+                    init.protocol_version
+                )));
+            }
+            let mut session = cx.build_session(cwd).block_task().start_session().await?;
+            session.send_prompt(prompt_text)?;
+            let mut text = String::new();
+            loop {
+                match session.read_update().await? {
+                    acp::SessionMessage::StopReason(stop) => {
+                        if stop != StopReason::EndTurn {
+                            return Err(acp::Error::internal_error()
+                                .data(format!("agent stopped with {stop:?}")));
+                        }
+                        break;
+                    }
+                    acp::SessionMessage::SessionMessage(dispatch) => {
+                        let _ = acp::util::MatchDispatch::new(dispatch)
+                            .if_notification(async |notif: SessionNotification| {
+                                if let SessionUpdate::AgentMessageChunk(chunk) = notif.update {
+                                    if let ContentBlock::Text(t) = chunk.content {
+                                        text.push_str(&t.text);
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(text)
+        })
+        .await
 }
 
 /// Build the fulfillment request sent to the agent. The reply contract: exactly
