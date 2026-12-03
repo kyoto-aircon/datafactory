@@ -22,8 +22,20 @@ use std::process::Command;
 
 /// GitHub repo that publishes releases.
 pub const REPO: &str = "kyoto-aircon/datafactory";
-/// Scoop package updated when the app was installed via Scoop.
+/// Scoop package updated when the app was installed via Scoop on the
+/// releases-only channel.
 pub const SCOOP_PACKAGE: &str = "datafactory";
+/// Scoop package for the per-commit (nightly) channel — the bucket manifest
+/// `datafactory-nightly` tracks the rolling `nightly` GitHub release.
+pub const SCOOP_PACKAGE_NIGHTLY: &str = "datafactory-nightly";
+
+/// The scoop package matching the update channel (docs/VERSIONING.md).
+pub fn scoop_package(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Release => SCOOP_PACKAGE,
+        UpdateChannel::Nightly => SCOOP_PACKAGE_NIGHTLY,
+    }
+}
 /// The running build's version (app/Cargo.toml).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The running build's commit, embedded at compile time by app/build.rs
@@ -371,23 +383,39 @@ pub enum ApplyOutcome {
     RestartRequired(String),
 }
 
-pub fn apply_update(info: &UpdateInfo, method: InstallMethod) -> Result<ApplyOutcome, String> {
+pub fn apply_update(
+    info: &UpdateInfo,
+    method: InstallMethod,
+    channel: UpdateChannel,
+) -> Result<ApplyOutcome, String> {
     match method {
-        InstallMethod::Scoop => apply_scoop(info),
+        InstallMethod::Scoop => apply_scoop(info, channel),
         InstallMethod::GitHubRelease => apply_github(info),
     }
 }
 
-fn apply_scoop(info: &UpdateInfo) -> Result<ApplyOutcome, String> {
+fn apply_scoop(info: &UpdateInfo, channel: UpdateChannel) -> Result<ApplyOutcome, String> {
+    let pkg = scoop_package(channel);
+    // `scoop update <pkg>` fails when the package isn't installed yet (e.g. a
+    // release-channel install switching to the nightly package) — fall back
+    // to installing it.
     let out = Command::new("scoop")
-        .args(["update", SCOOP_PACKAGE])
+        .args(["update", pkg])
         .output()
         .map_err(|e| format!("run scoop (is it on PATH?): {e}"))?;
+    let out = if out.status.success() {
+        out
+    } else {
+        Command::new("scoop")
+            .args(["install", pkg])
+            .output()
+            .map_err(|e| format!("run scoop (is it on PATH?): {e}"))?
+    };
     if !out.status.success() {
-        return Err(format!("scoop update {SCOOP_PACKAGE} failed ({})", out.status));
+        return Err(format!("scoop update/install {pkg} failed ({})", out.status));
     }
     Ok(ApplyOutcome::RestartRequired(format!(
-        "updated to {} via scoop — restart DataFactory to run it",
+        "updated to {} via scoop ({pkg}) — restart DataFactory to run it",
         info.version
     )))
 }
@@ -596,6 +624,12 @@ mod tests {
         assert_eq!(serde_json::from_str::<UpdateChannel>("\"nightly\"").unwrap(), UpdateChannel::Nightly);
         assert_eq!(UpdateChannel::Nightly.label(), "Per commit (nightly)");
         assert_eq!(UpdateChannel::Release.label(), "Releases only (default)");
+    }
+
+    #[test]
+    fn scoop_package_matches_channel() {
+        assert_eq!(scoop_package(UpdateChannel::Release), "datafactory");
+        assert_eq!(scoop_package(UpdateChannel::Nightly), "datafactory-nightly");
     }
 
     #[test]

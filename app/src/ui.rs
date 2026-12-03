@@ -396,10 +396,11 @@ impl FactoryView {
         };
         self.model.status = format!("updating to {}…", info.version);
         let method = updates::detect_install_method();
+        let channel = self.app_config.update_channel;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { updates::apply_update(&info, method) })
+                .spawn(async move { updates::apply_update(&info, method, channel) })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 match result {

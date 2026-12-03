@@ -41,8 +41,14 @@ release) with nightlies on top as `nightly (<sha>)`.
    compare as *older* than the plain release (`0.1.0-alpha` < `0.1.0`), but the
    public releases since 0.1.0 use plain numbers — don't reintroduce suffixes
    on release tags.
-5. Scoop installs don't carry the app version at all — the scoop bucket
-   manifest is bumped separately; `scoop update datafactory` just follows it.
+5. **Scoop** has two packages mirroring the two channels: `datafactory`
+   tracks the latest numbered release, `datafactory-nightly` tracks the rolling
+   `nightly` release. The app picks the package from its update channel
+   (`scoop_package` in `app/src/updates.rs`): releases-only →
+   `scoop update datafactory`, per-commit → `scoop update datafactory-nightly`
+   (falling back to `scoop install` if that package isn't installed yet). The
+   bucket manifests live in the scoop bucket repo, not here — bump them there;
+   the nightly manifest's URL/hash must follow each `nightly` release.
 
 ## Update channels (app side)
 
