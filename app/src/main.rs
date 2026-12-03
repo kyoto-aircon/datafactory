@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //! DataFactory desktop app — first GUI host over the canonical graph format.
 //! See docs/UI.md (design doctrine) and docs/PLAN.md (roadmap, Phase 1).
 //!
@@ -7,6 +8,7 @@
 
 mod actions;
 mod icons;
+mod logging;
 mod model;
 mod theme;
 mod ui;
@@ -14,6 +16,7 @@ mod ui;
 use gpui::*;
 
 fn main() {
+    logging::init();
     let file = std::env::args().nth(1);
     Application::new()
         .with_assets(icons::EmbeddedAssets)
