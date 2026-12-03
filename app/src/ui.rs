@@ -2051,8 +2051,29 @@ impl FactoryView {
             } else {
                 e.name.clone()
             };
-            let indent = px(e.depth as f32 * rem * 0.9);
             let is_dir = e.is_dir;
+            // Zed-style row (docs/UI.md decision log 2026-12-03, item 7):
+            // one hairline indent guide per ancestor depth, then a folder /
+            // document icon (Heroicons, EmbeddedAssets), then the label.
+            let icon = if is_dir { icons::FOLDER } else { icons::DOCUMENT };
+            let row_color = if is_active {
+                th.accent
+            } else if is_dir {
+                th.text_body
+            } else {
+                th.text_dim
+            };
+            let seg_w = rem * 0.9;
+            let guides: Vec<AnyElement> = (0..e.depth)
+                .map(|_| {
+                    div()
+                        .w(px(seg_w))
+                        .h_full()
+                        .border_l_1()
+                        .border_color(rgba(th.border_soft))
+                        .into_any_element()
+                })
+                .collect();
             let path = e.path.clone();
             let this_e = this.clone();
             p = p.child(
@@ -2060,20 +2081,14 @@ impl FactoryView {
                     .id(ElementId::Name(format!("tree-{}", e.path.display()).into()))
                     .w_full()
                     .h(rems(1.5))
-                    .pl(indent)
                     .pr_1()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .rounded(rad(th, 0.125))
                     .bg(if is_active { rgba(th.chip_active_bg) } else { rgba(th.panel_alt) })
                     .t_xs(fs)
-                    .text_color(if is_active {
-                        rgba(th.accent)
-                    } else if is_dir {
-                        rgba(th.text_body)
-                    } else {
-                        rgba(th.text_dim)
-                    })
+                    .text_color(rgba(row_color))
                     .cursor_pointer()
                     .hover(|st| st.bg(rgba(th.hover)))
                     .on_click(move |_, _, cx| {
@@ -2088,7 +2103,15 @@ impl FactoryView {
                             cx.notify();
                         });
                     })
-                    .child(div().overflow_hidden().child(label)),
+                    .children(guides)
+                    .child(
+                        svg()
+                            .path(icon)
+                            .size(px(11.0))
+                            .flex_none()
+                            .text_color(rgba(row_color)),
+                    )
+                    .child(div().px_1().overflow_hidden().child(label)),
             );
         }
         p
