@@ -44,11 +44,18 @@ jobs:
             libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
       - name: Build release binary
         run: cargo build --release -p datafactory-app
-      - name: Stage binary as artifact
+      # Stage under the ASSET name (not the raw binary name): the release job
+      # downloads with merge-multiple, so the file name inside the artifact is
+      # what ends up as the release asset name.
+      - name: Stage binary under its release asset name
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.binary }}
+          path: dist/${{ matrix.asset }}
 
   release:
     needs: build
