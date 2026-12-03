@@ -14,6 +14,7 @@ mod model;
 mod theme;
 mod titlebar;
 mod ui;
+mod updates;
 
 use gpui::*;
 
@@ -48,6 +49,8 @@ fn main() {
             move |window, cx| {
                 let focus = cx.focus_handle();
                 let view = cx.new(|_cx| ui::FactoryView::new(file.clone(), focus.clone()));
+                // "check for updates on start-up" toggle (Settings, app-global config)
+                ui::FactoryView::check_on_startup(&view, cx);
                 window.focus(&focus);
                 view
             },

@@ -53,7 +53,11 @@ active doc name (muted, `*` when dirty); right = **minimize, maximize/restore, c
 in Windows/Linux order**, each ~2.75rem wide, flush to the top-right corner. Glyphs
 (minus bar, square / overlapping squares, X) are painted in code on a `canvas`;
 all colors come from `theme.rs` (`panel` bg, `border` hairline under the bar,
-`text_muted` glyphs, `hover` button hover, `danger` bg on close hover).
+`text_muted` glyphs, `hover` button hover, `danger` bg on close hover). When an update
+is available (see "Updates" under Menus & settings), a labeled **Update {version}**
+button in the accent color appears immediately LEFT of the minimize button (plain
+client area, no `window_control_area`); clicking it dispatches the `Update` action,
+which prompts to save unsaved files first — if the user doesn't save, the update cancels.
 
 Behavior per OS (gpui 0.2.2 surface, verified against the crate source):
 
@@ -180,6 +184,23 @@ What we ship:
   `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
   `show_inspector`); whether the panel is open, the tab bar/tree toggles, the
   font-editing buffer, and the agent-config path are session state.
+- **Updates:** in-app update checking lives in `app/src/updates.rs` (std-only: `curl`
+  fetches the GitHub `releases/latest` API, serde_json parses it — no new deps).
+  Settings has an **Updates** section with a "Check on start-up" toggle, a
+  "Check now" chip, and the last check result. The toggle is APP-GLOBAL config
+  (`config.json` in the app data dir — `%LOCALAPPDATA%\DataFactory` on Windows,
+  `~/Library/Application Support/DataFactory` on macOS, `$XDG_CONFIG_HOME/DataFactory`
+  on Linux), never in a sidecar or the graph. When the check (on start-up if the
+  toggle is on, or via "Check now") finds a newer release, the titlebar shows the
+  Update button. Clicking it: if any open document is dirty, an inline confirm strip
+  (same pattern as the tab close confirm — never a modal) asks "save N unsaved files
+  first?" with **Save & Update** / **Cancel** — Cancel (or an unsaved untitled doc
+  that can't be auto-saved) cancels the update. Applying an update depends on the
+  installation method, detected from the running exe path: under a `scoop` directory
+  → `scoop update datafactory` (restart required); otherwise the GitHub release asset
+  matching OS/arch is downloaded and swapped in (Windows: a detached helper script
+  renames the running exe aside after quit, then relaunches; Unix: rename-over +
+  relaunch immediately), and the app quits.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or

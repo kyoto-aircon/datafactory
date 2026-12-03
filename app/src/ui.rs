@@ -6,6 +6,7 @@ use crate::actions::*;
 use crate::icons;
 use crate::model::*;
 use crate::theme::{self as themes, FontSlot, Theme, ThemeId};
+use crate::updates;
 use datafactory_format::{Graph, NodeId, NodeKind};
 use gpui::prelude::*;
 use gpui::*;
@@ -69,6 +70,15 @@ pub struct FactoryView {
     confirm_close: Option<usize>,
     /// Settings font picker being edited: (slot, keystroke buffer).
     edit_font: Option<(FontSlot, String)>,
+    /// App-global config (update-check toggle) — persisted in the app data dir,
+    /// never in a sidecar or the graph.
+    app_config: updates::AppConfig,
+    /// Newer release found (drives the titlebar Update button).
+    update_available: Option<updates::UpdateInfo>,
+    /// One-line result of the last update check (Settings panel).
+    update_status: String,
+    /// Update clicked with unsaved files — inline confirm strip, never a modal.
+    confirm_update: bool,
 }
 
 enum Drag {
@@ -99,6 +109,10 @@ impl FactoryView {
             loaded: usize::MAX,
             confirm_close: None,
             edit_font: None,
+            app_config: updates::load_config(),
+            update_available: None,
+            update_status: String::new(),
+            confirm_update: false,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -240,6 +254,163 @@ impl FactoryView {
 
     fn confirm_close_cancel(&mut self) {
         self.confirm_close = None;
+    }
+
+    /* ---------- in-app updates (app/src/updates.rs) ---------- */
+
+    /// Startup hook (called from main.rs): honor the Settings toggle.
+    pub fn check_on_startup(this: &Entity<Self>, cx: &mut App) {
+        if this.read(cx).app_config.check_for_updates_on_startup {
+            Self::spawn_update_check(this.clone(), cx);
+        }
+    }
+
+    /// Run the GitHub release check off the UI thread, then record the result.
+    fn spawn_update_check(this: Entity<Self>, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updates::check_for_update() })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(Some(info)) => {
+                        v.update_status = format!("update available: {}", info.version);
+                        v.update_available = Some(info);
+                    }
+                    Ok(None) => {
+                        v.update_status = format!("up to date ({})", updates::CURRENT_VERSION);
+                    }
+                    Err(e) => {
+                        v.update_status = format!("update check failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Settings "Check now" chip.
+    fn do_check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.update_status = "checking for updates…".to_string();
+        let this = cx.entity().clone();
+        Self::spawn_update_check(this, cx);
+    }
+
+    /// Settings "check for updates on start-up" toggle (app-global config).
+    fn do_toggle_update_check(&mut self) {
+        self.app_config.check_for_updates_on_startup = !self.app_config.check_for_updates_on_startup;
+        let on = self.app_config.check_for_updates_on_startup;
+        self.model.status = match updates::save_config(&self.app_config) {
+            Ok(()) => format!("check for updates on start-up: {}", if on { "on" } else { "off" }),
+            Err(e) => format!("could not save config: {e}"),
+        };
+    }
+
+    /// Any open document with unsaved changes (active tab included).
+    fn any_dirty(&self) -> bool {
+        self.active_dirty()
+            || (0..self.ws.docs.len()).any(|i| i != self.ws.active && self.ws.dirty(i))
+    }
+
+    fn dirty_count(&self) -> usize {
+        (0..self.ws.docs.len())
+            .filter(|&i| (i == self.ws.active && self.active_dirty()) || (i != self.ws.active && self.ws.dirty(i)))
+            .count()
+    }
+
+    /// Titlebar Update button: prompt to save unsaved files first — if the
+    /// user doesn't save, the update cancels.
+    fn do_update(&mut self, cx: &mut Context<Self>) {
+        if self.any_dirty() {
+            self.confirm_update = true;
+        } else {
+            self.run_update(cx);
+        }
+    }
+
+    /// "Save & Update": save every dirty document that has a path, then update.
+    fn confirm_update_save(&mut self, cx: &mut Context<Self>) {
+        self.confirm_update = false;
+        let mut err: Option<String> = None;
+        for i in 0..self.ws.docs.len() {
+            if i == self.ws.active {
+                continue;
+            }
+            match &mut self.ws.docs[i] {
+                Doc::Factory(m) if m.dirty && m.path.is_some() => {
+                    if let Err(e) = m.save() {
+                        err = Some(e);
+                    }
+                }
+                Doc::Text(t) if t.dirty && t.path.is_some() => {
+                    if let Err(e) = t.save() {
+                        err = Some(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.active_dirty() {
+            self.do_save();
+        }
+        if let Some(e) = err {
+            self.model.status = e;
+            return;
+        }
+        if self.any_dirty() {
+            // untitled dirty docs can't be saved without a Save As path
+            self.model.status =
+                "update canceled — save the untitled document(s) first (Save As)".to_string();
+            return;
+        }
+        self.run_update(cx);
+    }
+
+    /// "Cancel": don't save — the update cancels.
+    fn confirm_update_cancel(&mut self) {
+        self.confirm_update = false;
+        self.model.status = "update canceled — unsaved files were not saved".to_string();
+    }
+
+    /// Apply the pending update per the installation method (Scoop vs GitHub
+    /// release download), off the UI thread.
+    fn run_update(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.update_available.clone() else {
+            self.model.status = "no update available".to_string();
+            return;
+        };
+        self.model.status = format!("updating to {}…", info.version);
+        let method = updates::detect_install_method();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updates::apply_update(&info, method) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(updates::ApplyOutcome::QuitNow(msg)) => {
+                        v.update_available = None;
+                        v.update_status = msg.clone();
+                        v.model.status = msg;
+                        cx.notify();
+                        cx.quit();
+                    }
+                    Ok(updates::ApplyOutcome::RestartRequired(msg)) => {
+                        v.update_available = None;
+                        v.update_status = msg.clone();
+                        v.model.status = msg;
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        v.model.status = format!("update failed: {e}");
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_file(&mut self, path: PathBuf) {
@@ -1526,6 +1697,43 @@ impl Render for FactoryView {
             div().into_any_element()
         };
 
+        /* ----- update confirm strip: save unsaved files or cancel the update ----- */
+        let update_strip: AnyElement = if self.confirm_update {
+            let n = self.dirty_count();
+            let ver = self
+                .update_available
+                .as_ref()
+                .map(|u| u.version.clone())
+                .unwrap_or_default();
+            let mut bar = div()
+                .id(ElementId::Name("confirm-update".into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .bg(rgba(th.panel))
+                .border_b_1()
+                .border_color(rgba(th.border))
+                .t_xs(fs)
+                .text_color(rgba(th.text_body))
+                .child(format!(
+                    "update {ver} available — save {n} unsaved file{} first? (not saving cancels the update)",
+                    if n == 1 { "" } else { "s" }
+                ));
+            bar = bar
+                .child(Self::chip(&this, th, fs, "confirm-update-save", "Save & Update", false, |v, cx| {
+                    v.confirm_update_save(cx);
+                }))
+                .child(Self::chip(&this, th, fs, "confirm-update-cancel", "Cancel", false, |v, _| {
+                    v.confirm_update_cancel();
+                }));
+            bar.into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
         /* ----- main area: [tree] (stage | text pane | welcome) [right panel] ----- */
         let tree_side: Vec<AnyElement> = if self.ws.root.is_some() && self.ws.show_tree {
             vec![self.tree_panel(&this).into_any_element()]
@@ -1678,6 +1886,17 @@ impl Render for FactoryView {
         };
         let root = {
             let this = this.clone();
+            root.on_action::<Update>(move |_, _, cx| {
+                this.update(cx, |v, cx| {
+                    v.do_update(cx);
+                    v.menu_open = None;
+                    v.sub_open = None;
+                    cx.notify();
+                });
+            })
+        };
+        let root = {
+            let this = this.clone();
             root.on_action::<ConvertToFactory>(move |_, _, cx| {
                 match this.read(cx).convert_inputs() {
                     Err(msg) => {
@@ -1758,10 +1977,13 @@ impl Render for FactoryView {
                 th,
                 &format!("{}{}", self.active_doc_name(), if self.active_dirty() { " *" } else { "" }),
                 window.is_maximized(),
+                self.update_available.as_ref().map(|u| u.version.clone()),
+                |_, window, cx| window.dispatch_action(Box::new(Update), cx),
             ))
             .child(topbar)
             .child(tab_strip)
             .child(confirm_strip)
+            .child(update_strip)
             .child(
                 div()
                     .flex()
@@ -2460,6 +2682,40 @@ impl FactoryView {
                     .child(agent_txt)
                     .into_any_element(),
             ]));
+
+        // updates: app-global config (app data dir, never a sidecar). The titlebar
+        // shows an Update button when a newer release was found.
+        let upd_label = if self.app_config.check_for_updates_on_startup {
+            "Check on start-up: On"
+        } else {
+            "Check on start-up: Off"
+        };
+        p = p
+            .child(Self::section_label(th, fs, "Updates"))
+            .child(Self::row(vec![
+                Self::chip(
+                    this,
+                    th,
+                    fs,
+                    "set-update-check",
+                    upd_label,
+                    self.app_config.check_for_updates_on_startup,
+                    |v, _| v.do_toggle_update_check(),
+                )
+                .into_any_element(),
+                Self::chip(this, th, fs, "check-now", "Check now", false, |v, cx| {
+                    v.do_check_for_updates(cx);
+                })
+                .into_any_element(),
+            ]));
+        if !self.update_status.is_empty() {
+            p = p.child(
+                div()
+                    .t_xs(fs)
+                    .text_color(rgba(th.text_muted))
+                    .child(self.update_status.clone()),
+            );
+        }
 
         // about
         let ws_txt = format!(
