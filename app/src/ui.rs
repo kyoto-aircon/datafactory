@@ -2223,6 +2223,22 @@ impl FactoryView {
                 .into_any_element(),
         ]));
 
+        // Everything under the header scrolls: past 100% UI scale the theme /
+        // fonts / agent / about rows are taller than the window, so the header
+        // stays pinned and the sections live in a scrolling column. gpui 0.2.2
+        // keeps a div's scroll offset in its element state, so the scrolling
+        // div needs an `ElementId` (same pattern as `tree_panel`), and
+        // `min_h_0` lets it shrink inside the panel's flex column instead of
+        // growing to its content height. (docs/UI.md "Menus & settings")
+        let mut body = div()
+            .id(ElementId::Name("settings-scroll".into()))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll();
+
         // theme (persisted in the sidecar on Save; default is pixel)
         let theme_chips: Vec<AnyElement> = themes::ALL_THEMES
             .iter()
@@ -2239,7 +2255,7 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Theme"))
             .child(Self::row(theme_chips));
 
@@ -2259,7 +2275,7 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Natural scrolling (stage wheel)"))
             .child(Self::row(scroll_chips));
 
@@ -2274,13 +2290,13 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Snap to grid (machine placement)"))
             .child(Self::row(snap_chips));
 
         // UI scale (chrome layout — the window rem size)
         let ui_pct = format!("{:.0}%", self.model.ui_scale * 100.0);
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "UI scale (chrome; stage zoom is the wheel)"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-ui-out", "−", false, |v, _| v.do_ui_zoom_out())
@@ -2294,7 +2310,7 @@ impl FactoryView {
 
         // font size (text only — multiplies every text size; persisted as font_scale)
         let font_pct = format!("{:.0}%", self.model.font_scale * 100.0);
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Font size (all text; UI scale is layout)"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-font-out", "−", false, |v, _| v.do_font_scale_out())
@@ -2314,7 +2330,7 @@ impl FactoryView {
         } else {
             "Theme fonts: Off"
         };
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Fonts"))
             .child(Self::row(vec![Self::chip(
                 this,
@@ -2343,7 +2359,7 @@ impl FactoryView {
             };
             let this_f = this.clone();
             let fid = format!("font-field-{:?}", slot).to_lowercase();
-            p = p.child(Self::row(vec![
+            body = body.child(Self::row(vec![
                 div()
                     .t_xs(fs)
                     .w(rems(6.5))
@@ -2387,12 +2403,12 @@ impl FactoryView {
                 .into_any_element()
             })
             .collect();
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Compile target"))
             .child(Self::row(targets));
 
         // panels
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Panels"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-output", "Output", self.model.show_output, |v, _| {
@@ -2415,7 +2431,7 @@ impl FactoryView {
             .into_any_element()]));
 
         // workspace chrome (session-only — not persisted in any sidecar)
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "Workspace (session)"))
             .child(Self::row(vec![
                 Self::chip(this, th, fs, "set-tabs", "Tab bar", self.ws.show_tabs, |v, _| {
@@ -2435,7 +2451,7 @@ impl FactoryView {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none".to_string());
-        p = p
+        body = body
             .child(Self::section_label(
                 th, fs,
                 "Agent config (Convert to Factory; session-only)",
@@ -2476,7 +2492,7 @@ impl FactoryView {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string())
         );
-        p = p
+        body = body
             .child(Self::section_label(th, fs, "About"))
             .child(
                 div()
@@ -2497,7 +2513,7 @@ impl FactoryView {
                     .text_color(rgba(th.text_faint))
                     .child("shortcuts are shown in the menu bar; open it with Alt".to_string()),
             );
-        p
+        p.child(body)
     }
 
     fn inspector_panel(&self, this: &Entity<Self>) -> Div {

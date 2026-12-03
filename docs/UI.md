@@ -197,7 +197,13 @@ What we ship:
   the sidecar (`theme`, `ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
   `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
   `show_inspector`); whether the panel is open, the tab bar/tree toggles, the
-  font-editing buffer, and the agent-config path are session state.
+  font-editing buffer, and the agent-config path are session state. The
+  `Settings` + Close header is pinned; every section below it lives in one
+  scrolling column (`flex_1` + `min_h_0` + `overflow_y_scroll`) so the panel
+  stays usable at UI scales above 100% instead of clipping the last rows.
+  Wheel-scrolled like the project tree and the text pane (gpui 0.2.2 paints no
+  scrollbar of its own, and a scroll div needs an `ElementId` to keep its
+  offset).
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
@@ -655,3 +661,16 @@ sidebar.
   gpui 0.2.2 already uses, so `Cargo.lock` gains one line). The
   `window_control_area` hitboxes stay (harmless if the native path ever starts
   working, and required on Linux/macOS), and macOS/Linux behavior is unchanged.
+- 2026-12-03 — **Settings panel scrolls.** Above 100% UI scale the theme /
+  fonts / agent / about rows were taller than the window and were clipped with
+  no way to reach them. The panel now pins its `Settings` + Close header and puts
+  the sections in one inner column: `.id(ElementId::Name("settings-scroll"))`,
+  `flex_1`, `min_h_0`, `overflow_y_scroll`; the outer panel keeps
+  `h_full`/`overflow_hidden`/border. Verified in the gpui 0.2.2 source:
+  `overflow_y_scroll` only produces an offset when the div has an `ElementId`
+  (the offset is stored in `InteractiveElementState.scroll_offset`, keyed by the
+  global element id — without an id the state is `None` and the scroll listener
+  is never painted), and a flex child needs `min_h_0` to shrink below its content
+  height (taffy's automatic minimum size). Same pattern as `tree_panel` and the
+  text pane; wheel-scrolled, since gpui 0.2.2 paints no scrollbar itself. Content
+  list unchanged.
