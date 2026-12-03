@@ -1,6 +1,6 @@
 [package]
 name = "datafactory-cli"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "MIT"
 description = "First interface host: build, wire, validate, compile, gate, run, and document factories entirely through the canonical format."
