@@ -1,8 +1,29 @@
+<p align="center">
+  <img src="app/assets/icon.png" width="96" alt="DataFactory app icon — pixel-art belt carrying machine tiles">
+</p>
+
 # DataFactory
 
 Build programs the way you build factories. A Factorio-like visual environment where machines process data on belts, you never write a language, and AI is the compiler.
 
 Status: prototype plus a working Rust core. The CLI (`df`), canonical format v2, deterministic JavaScript/Python compilers, test gate, and doc/diagram projections are tested crates in this workspace (`cargo test --workspace`, 43 tests). The full plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
+
+## Preview
+
+The desktop app (Pixel theme) running the demo factory committed at
+[examples/demo-factory.json](examples/demo-factory.json) — a small "import a project"
+pipeline: two sources (`src/index.ts`, `package.json`) feed a parse → filter → join chain
+plus a frozen AI node, then smoke tests and two sinks (`dist/report.md`, `logs/build.log`).
+Ten machines, nine belts, all validated and runnable. Open it yourself with
+`target/debug/datafactory examples/demo-factory.json` (machine positions live in the
+committed [examples/demo-factory.json.view.json](examples/demo-factory.json.view.json)
+sidecar — never in the canonical graph).
+
+![Overview of the demo factory on the Pixel theme](docs/screenshots/preview-overview.png)
+
+![Inspector with the selected frozen AI node](docs/screenshots/preview-inspector.png)
+
+![Output panel after Run](docs/screenshots/preview-output.png)
 
 ## How it works
 

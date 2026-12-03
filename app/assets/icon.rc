@@ -1,0 +1,6 @@
+// Windows resource script: app icon as exe resource ID 1 (RT_GROUP_ICON).
+// gpui 0.2.2 has no runtime window-icon API; its Windows platform loads the
+// window-class icon via LoadImageW(GetModuleHandleW(None), 1, IMAGE_ICON, ..),
+// so this resource sets both the .exe icon and the runtime window/taskbar icon.
+// Compiled by app/build.rs through embed-resource (Windows targets only).
+1 ICON "icon.ico"

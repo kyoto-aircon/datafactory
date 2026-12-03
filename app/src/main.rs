@@ -7,6 +7,7 @@
 //! opens as a project (tree sidebar).
 
 mod actions;
+mod icon;
 mod icons;
 mod logging;
 mod model;

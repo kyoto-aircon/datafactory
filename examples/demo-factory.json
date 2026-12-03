@@ -1,0 +1,271 @@
+{
+  "format_version": 2,
+  "nodes": {
+    "ai-summary": {
+      "id": "ai-summary",
+      "kind": "ai",
+      "word": "summarize the entry point in one sentencer",
+      "contract": {
+        "prompt": "summarize the entry point in one sentence",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: summarize the entry point in one sentence */"
+          },
+          {
+            "target": "python",
+            "function": "lambda x: str(x) + '!'"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "f7fa71034d15e4e87d1d1bee9b53f9308de31c50533279aa4464e012ef79c447",
+          "node_version": 2
+        }
+      }
+    },
+    "flt-deps": {
+      "id": "flt-deps",
+      "kind": "filter",
+      "word": "keep production dependencies only",
+      "contract": {
+        "prompt": "keep production dependencies only",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: keep production dependencies only */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "e50cb1304c60fbcb050bbde14c1f1c0eb3995ca7442f146bf3b806d78ef1e4c9",
+          "node_version": 1
+        }
+      }
+    },
+    "flt-smoke": {
+      "id": "flt-smoke",
+      "kind": "filter",
+      "word": "drop skipped smoke tests",
+      "contract": {
+        "prompt": "drop skipped smoke tests",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: drop skipped smoke tests */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "3993863657fbbbc1504ac52ee311de904152475efb27bd36a781df8a0b66d9fd",
+          "node_version": 1
+        }
+      }
+    },
+    "snk-log": {
+      "id": "snk-log",
+      "kind": "sink",
+      "word": "write logs/build.log",
+      "contract": {
+        "prompt": "write logs/build.log",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: write logs/build.log */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "72bb4d307513bd3234aabb151d849109c3efc18b537c772eefdc3ccbfb33c96d",
+          "node_version": 1
+        }
+      }
+    },
+    "snk-report": {
+      "id": "snk-report",
+      "kind": "sink",
+      "word": "write dist/report.md",
+      "contract": {
+        "prompt": "write dist/report.md",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: write dist/report.md */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "5ab7c032bf788d13fb1e9609a7be175c7f5c606f1f706c5255763bc2400e31bb",
+          "node_version": 1
+        }
+      }
+    },
+    "src-index": {
+      "id": "src-index",
+      "kind": "source",
+      "word": "read src/index.ts rows"
+    },
+    "src-pkg": {
+      "id": "src-pkg",
+      "kind": "source",
+      "word": "read package.json"
+    },
+    "trn-join": {
+      "id": "trn-join",
+      "kind": "transform",
+      "word": "join entry summary with dep rows",
+      "contract": {
+        "prompt": "join entry summary with dep rows",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: join entry summary with dep rows */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "d5ee9e1107d68944fbc8fddcff7a9240d5fac00dabdbd7d6f2da70fb9cb6f0e7",
+          "node_version": 1
+        }
+      }
+    },
+    "trn-parse": {
+      "id": "trn-parse",
+      "kind": "transform",
+      "word": "parse package.json into dep rows",
+      "contract": {
+        "prompt": "parse package.json into dep rows",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: parse package.json into dep rows */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "bdecf2082a88b31bad281cbe156ad9cb1c349f67885319ed4b6ea32b49e26617",
+          "node_version": 1
+        }
+      }
+    },
+    "trn-tests": {
+      "id": "trn-tests",
+      "kind": "transform",
+      "word": "generate smoke-test rows for exports",
+      "contract": {
+        "prompt": "generate smoke-test rows for exports",
+        "tests": [],
+        "examples": [],
+        "implementations": [
+          {
+            "target": "javascript",
+            "function": "(x) => String(x) + '!' /* mock for: generate smoke-test rows for exports */"
+          }
+        ],
+        "frozen": {
+          "contract_hash": "178dedd7fc3accd6bc43d82fee6a0cea8f0175ac3df6bd377a0cb31f850ef16a",
+          "node_version": 1
+        }
+      }
+    }
+  },
+  "belts": [
+    {
+      "from": {
+        "node": "src-index",
+        "port": "out"
+      },
+      "to": {
+        "node": "ai-summary",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "src-pkg",
+        "port": "out"
+      },
+      "to": {
+        "node": "trn-parse",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "trn-parse",
+        "port": "out"
+      },
+      "to": {
+        "node": "flt-deps",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "ai-summary",
+        "port": "out"
+      },
+      "to": {
+        "node": "trn-join",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "flt-deps",
+        "port": "out"
+      },
+      "to": {
+        "node": "trn-join",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "trn-join",
+        "port": "out"
+      },
+      "to": {
+        "node": "trn-tests",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "trn-tests",
+        "port": "out"
+      },
+      "to": {
+        "node": "flt-smoke",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "flt-smoke",
+        "port": "out"
+      },
+      "to": {
+        "node": "snk-report",
+        "port": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "flt-smoke",
+        "port": "out"
+      },
+      "to": {
+        "node": "snk-log",
+        "port": "in"
+      }
+    }
+  ]
+}
