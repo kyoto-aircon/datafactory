@@ -310,7 +310,9 @@ impl FactoryView {
             prompt: None,
         });
         let this = this.clone();
-        let _ = cx.spawn(async move |cx| {
+        // NB: a dropped gpui Task is CANCELED (async-task semantics) — detach it so the
+        // dialog result is actually processed (see docs/UI.md decision log 2026-12-03).
+        cx.spawn(async move |cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(p) = paths.into_iter().next() {
                     let _ = this.update(cx, |v, cx| {
@@ -319,7 +321,8 @@ impl FactoryView {
                     });
                 }
             }
-        });
+        })
+        .detach();
     }
 
     fn open_folder_dialog(this: &Entity<Self>, cx: &mut App) {
@@ -330,7 +333,7 @@ impl FactoryView {
             prompt: None,
         });
         let this = this.clone();
-        let _ = cx.spawn(async move |cx| {
+        cx.spawn(async move |cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(p) = paths.into_iter().next() {
                     let _ = this.update(cx, |v, cx| {
@@ -339,7 +342,8 @@ impl FactoryView {
                     });
                 }
             }
-        });
+        })
+        .detach();
     }
 
     fn pick_agent_config_dialog(this: &Entity<Self>, cx: &mut App) {
@@ -350,7 +354,7 @@ impl FactoryView {
             prompt: None,
         });
         let this = this.clone();
-        let _ = cx.spawn(async move |cx| {
+        cx.spawn(async move |cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(p) = paths.into_iter().next() {
                     let _ = this.update(cx, |v, cx| {
@@ -360,7 +364,8 @@ impl FactoryView {
                     });
                 }
             }
-        });
+        })
+        .detach();
     }
 
     fn save_as_dialog(this: &Entity<Self>, cx: &mut App) {
@@ -371,7 +376,7 @@ impl FactoryView {
             prompt: None,
         });
         let this = this.clone();
-        let _ = cx.spawn(async move |cx| {
+        cx.spawn(async move |cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(p) = paths.into_iter().next() {
                     let _ = this.update(cx, |v, cx| {
@@ -380,7 +385,8 @@ impl FactoryView {
                     });
                 }
             }
-        });
+        })
+        .detach();
     }
 
     /// Inputs for Convert to Factory; Err carries a status-bar message.
@@ -1522,7 +1528,7 @@ impl Render for FactoryView {
                     Ok((name, source, config_path)) => {
                         let this2 = this.clone();
                         let name_task = name.clone();
-                        let _ = cx.spawn(async move |cx| {
+                        cx.spawn(async move |cx| {
                             let spec = include_str!("../../docs/FORMAT.md").to_string();
                             let result = cx
                                 .background_executor()
@@ -1542,7 +1548,8 @@ impl Render for FactoryView {
                                 v.on_convert_result(result, name);
                                 cx.notify();
                             });
-                        });
+                        })
+                        .detach();
                     }
                 }
             })

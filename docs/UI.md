@@ -394,3 +394,11 @@ sidebar.
   copied from Zed: switching tabs never prompts; closing a dirty tab asks via a non-modal inline
   strip. Text docs are editable-lite; "Convert to Factory" runs the ACP agent (config path from
   Settings, session-only) and opens the graph as an unsaved tab without writing anything.
+- 2026-12-03 — dialog-opening menu items (File → Open… / Open Folder…, Save As on untitled,
+  agent-config pick, Convert to Factory) actually open things again: the root view's action
+  handlers call `App::prompt_for_paths` and hand the oneshot receiver to a task that applies the
+  picked path. Root cause of the regression: the spawned `Task` was dropped (`let _ = cx.spawn(…)`),
+  and gpui's `Task` cancels on drop (async-task semantics), so the dialog result was never
+  processed — the native dialog opened but the file never loaded. Fix: `.detach()` every spawned
+  dialog-result task. The CLI-arg path never went through a spawned task, which is why it kept
+  working. Same rule for any future async action handler: spawn + `detach()`, never drop.
