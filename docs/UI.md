@@ -206,7 +206,9 @@ What we ship:
   first?" with **Save & Update** / **Cancel** — Cancel (or an unsaved untitled doc
   that can't be auto-saved) cancels the update. Applying an update depends on the
   installation method, detected from the running exe path: under a `scoop` directory
-  → `scoop update datafactory` (restart required); otherwise the GitHub release asset
+  → `scoop update datafactory` on the releases-only channel, `scoop update
+  datafactory-nightly` (install fallback) on the nightly channel (restart required);
+  otherwise the GitHub release asset
   matching OS/arch is downloaded and swapped in (Windows: a detached helper script
   renames the running exe aside after quit, then relaunches; Unix: rename-over +
   relaunch immediately), and the app quits.
