@@ -40,6 +40,54 @@ pub fn default_theme() -> ThemeId {
 
 pub const ALL_THEMES: [ThemeId; 3] = [ThemeId::Base, ThemeId::Pixel, ThemeId::Blueprint];
 
+/// The three font slots themes can declare fonts for (Settings shows a picker
+/// per slot; the "Theme fonts" switch decides whether theme or user fonts win).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontSlot {
+    /// chrome: menus, chips, tabs, settings, status bar
+    Ui,
+    /// stage: machine kind labels + words
+    Machine,
+    /// output panel + text documents
+    Mono,
+}
+
+impl FontSlot {
+    pub fn name(self) -> &'static str {
+        match self {
+            FontSlot::Ui => "UI / chrome",
+            FontSlot::Machine => "Machines",
+            FontSlot::Mono => "Output / text",
+        }
+    }
+}
+
+/// Platform mono stack (gpui resolves unknown families via fallback, but these
+/// are the real mono faces on each desktop OS).
+pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(windows) {
+    "Consolas"
+} else {
+    "DejaVu Sans Mono"
+};
+
+/// Generic UI face name; falls back to the platform default if unresolved.
+pub const SYSTEM_UI_FONT: &str = "system-ui";
+
+/// Resolve the effective font for a slot: `theme_fonts` ON = the theme-declared
+/// font wins; OFF = the user-chosen font takes precedence (theme font as
+/// fallback when the user slot is unset/blank).
+pub fn resolve_font(th: &Theme, slot: FontSlot, theme_fonts: bool, user: Option<&str>) -> String {
+    if theme_fonts {
+        return th.font(slot).to_string();
+    }
+    match user {
+        Some(u) if !u.trim().is_empty() => u.trim().to_string(),
+        _ => th.font(slot).to_string(),
+    }
+}
+
 impl ThemeId {
     pub fn name(self) -> &'static str {
         match self {
@@ -90,6 +138,10 @@ pub struct Theme {
     pub output_text: u32,
     /// Per-kind machine colors: source, filter, transform, ai, sink.
     pub kinds: [u32; 5],
+    /* ----- fonts (per-slot families; applied via .font_family in ui.rs) ----- */
+    pub ui_font: &'static str,      // chrome text
+    pub machine_font: &'static str, // stage machine label/word
+    pub mono_font: &'static str,    // output panel / text docs
     /* ----- pixel backdrop (pixel theme only) ----- */
     pub dot: u32,        // faint grid dot
     pub dot_bright: u32, // rare sparkle pixel
@@ -100,6 +152,14 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn font(&self, slot: FontSlot) -> &'static str {
+        match slot {
+            FontSlot::Ui => self.ui_font,
+            FontSlot::Machine => self.machine_font,
+            FontSlot::Mono => self.mono_font,
+        }
+    }
+
     pub fn kind_color(&self, kind: &NodeKind) -> u32 {
         match kind {
             NodeKind::Source => self.kinds[0],
@@ -156,6 +216,9 @@ pub static BASE: Theme = Theme {
     machine_shadow: 0x000000ff,
     output_text: 0xd9e6c8ff,
     kinds: [0x5d8a46ff, 0xa08a2eff, 0xb06a1aff, 0x7a4fa0ff, 0x3e6a7aff],
+    ui_font: SYSTEM_UI_FONT,
+    machine_font: SYSTEM_UI_FONT,
+    mono_font: MONO_FONT,
     dot: 0x232230ff,
     dot_bright: 0x232230ff,
     ramp_cool: [0x232230ff; 16],
@@ -206,6 +269,9 @@ pub static PIXEL: Theme = Theme {
         0xa989f5ff, // ai      — --brand-purple-01
         0x32c5d2ff, // sink    — data-viz aqua-700
     ],
+    ui_font: MONO_FONT,      // pixel theme chrome is monospace microcopy
+    machine_font: MONO_FONT,
+    mono_font: MONO_FONT,
     dot: 0x9d99ad66,       // uniform grid dot, ~40% alpha (clearly visible, subtle)
     dot_bright: 0xf7f7f5ff,  // sparkle
     // Beam ramps lifted from the site's GateBackdrop generator (view.js),
@@ -262,12 +328,15 @@ pub static BLUEPRINT: Theme = Theme {
     machine_shadow: 0x062052ff,
     output_text: 0xeaf4ffff,
     kinds: [
-        0xa9d6ffff, // source  — pale blue
+        0xa9d6ff, // source  — pale blue
         0xfff3c4ff, // filter  — pale yellow
         0xffd9a8ff, // transform — pale orange
-        0xe3ccff,   // ai      — pale lavender
+        0xe3ccffff, // ai      — pale lavender (RRGGBBAA, 8 digits)
         0xb8f1e3ff, // sink    — pale mint
     ],
+    ui_font: SYSTEM_UI_FONT,
+    machine_font: SYSTEM_UI_FONT,
+    mono_font: MONO_FONT,
     dot: 0xffffff4d,         // white grid dots
     dot_bright: 0xffffffff,
     ramp_cool: [0xffffff2e; 16], // unused (not pixel-styled)
@@ -420,6 +489,34 @@ mod tests {
                 assert_eq!(th.kind_color(&k) & 0xff, 0xff, "kind color must be opaque");
             }
         }
+    }
+
+    #[test]
+    fn font_slots_exist_per_theme_and_resolve_theme_vs_user() {
+        for t in ALL_THEMES {
+            let th = theme(t);
+            assert!(!th.font(FontSlot::Ui).is_empty());
+            assert!(!th.font(FontSlot::Machine).is_empty());
+            assert!(!th.font(FontSlot::Mono).is_empty());
+        }
+        assert_eq!(FontSlot::Ui.name(), "UI / chrome");
+        assert_eq!(FontSlot::Machine.name(), "Machines");
+        assert_eq!(FontSlot::Mono.name(), "Output / text");
+        let th = theme(ThemeId::Pixel);
+        // pixel theme declares the mono stack for chrome
+        assert_eq!(th.font(FontSlot::Ui), MONO_FONT);
+        // ON: theme fonts win, user font ignored
+        assert_eq!(
+            resolve_font(th, FontSlot::Ui, true, Some("Comic Sans MS")),
+            th.font(FontSlot::Ui)
+        );
+        // OFF: user font takes precedence; blank/None falls back to theme font
+        assert_eq!(
+            resolve_font(th, FontSlot::Ui, false, Some("Comic Sans MS")),
+            "Comic Sans MS"
+        );
+        assert_eq!(resolve_font(th, FontSlot::Ui, false, Some("   ")), th.font(FontSlot::Ui));
+        assert_eq!(resolve_font(th, FontSlot::Mono, false, None), th.font(FontSlot::Mono));
     }
 
     #[test]

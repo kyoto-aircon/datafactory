@@ -5,7 +5,7 @@
 //! and persisted in a sidecar `<file>.view.json`, which is interface-local and
 //! disposable — the format invariant "no rendering state in the format" holds.
 
-use crate::theme::{ThemeId, default_theme};
+use crate::theme::{FontSlot, ThemeId, default_theme};
 use datafactory_format::{Graph, Node, NodeId, NodeKind, PortRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -80,6 +80,20 @@ pub struct ViewState {
     /// sidecars written before this field existed get `false`.
     #[serde(default)]
     pub snap_to_grid: bool,
+    /// "Theme fonts" switch: when ON the theme-declared fonts (theme.rs) are
+    /// used; when OFF the user-picked fonts below take precedence. Default ON;
+    /// sidecars written before this field existed get `true`.
+    #[serde(default = "default_true")]
+    pub theme_fonts: bool,
+    /// User-picked font families per slot (Settings font pickers). `None` =
+    /// not customized; blank strings are treated as unset by resolve_font.
+    /// Sidecars written before these fields existed get `None`.
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    #[serde(default)]
+    pub machine_font: Option<String>,
+    #[serde(default)]
+    pub mono_font: Option<String>,
 }
 
 impl Default for ViewState {
@@ -93,6 +107,10 @@ impl Default for ViewState {
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
+            theme_fonts: true,
+            ui_font: None,
+            machine_font: None,
+            mono_font: None,
         }
     }
 }
@@ -153,6 +171,10 @@ pub struct EditorModel {
     pub theme: ThemeId,
     pub natural_scroll: Option<bool>,
     pub snap_to_grid: bool,
+    pub theme_fonts: bool,
+    pub ui_font: Option<String>,
+    pub machine_font: Option<String>,
+    pub mono_font: Option<String>,
     /// Unsaved-changes marker (drives the tab `*` and the close confirm strip).
     pub dirty: bool,
 }
@@ -177,6 +199,10 @@ impl EditorModel {
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
+            theme_fonts: true,
+            ui_font: None,
+            machine_font: None,
+            mono_font: None,
             dirty: false,
         }
     }
@@ -187,39 +213,24 @@ impl EditorModel {
         let sidecar = std::fs::read_to_string(view_path(path))
             .ok()
             .and_then(|t| serde_json::from_str::<ViewState>(&t).ok());
-        let (positions, ui_scale, font_scale, show_output, show_inspector, theme, natural_scroll, snap) =
-            match sidecar {
-                Some(v) => (
-                    v.positions,
-                    v.ui_scale,
-                    v.font_scale,
-                    v.show_output,
-                    v.show_inspector,
-                    v.theme,
-                    v.natural_scroll,
-                    v.snap_to_grid,
-                ),
-                None => (
-                    auto_layout(&graph),
-                    default_ui_scale(),
-                    default_font_scale(),
-                    true,
-                    true,
-                    default_theme(),
-                    None,
-                    false,
-                ),
-            };
+        let (positions, v) = match sidecar {
+            Some(v) => (v.positions.clone(), v),
+            None => (auto_layout(&graph), ViewState::default()),
+        };
         let mut m = Self::new_empty();
         m.graph = graph;
         m.positions = positions;
-        m.ui_scale = ui_scale;
-        m.font_scale = font_scale;
-        m.show_output = show_output;
-        m.show_inspector = show_inspector;
-        m.theme = theme;
-        m.natural_scroll = natural_scroll;
-        m.snap_to_grid = snap;
+        m.ui_scale = v.ui_scale;
+        m.font_scale = v.font_scale;
+        m.show_output = v.show_output;
+        m.show_inspector = v.show_inspector;
+        m.theme = v.theme;
+        m.natural_scroll = v.natural_scroll;
+        m.snap_to_grid = v.snap_to_grid;
+        m.theme_fonts = v.theme_fonts;
+        m.ui_font = v.ui_font;
+        m.machine_font = v.machine_font;
+        m.mono_font = v.mono_font;
         m.path = Some(path.to_path_buf());
         m.status = format!("opened {}", path.display());
         m.dirty = false;
@@ -244,6 +255,10 @@ impl EditorModel {
             theme: self.theme,
             natural_scroll: self.natural_scroll,
             snap_to_grid: self.snap_to_grid,
+            theme_fonts: self.theme_fonts,
+            ui_font: self.ui_font.clone(),
+            machine_font: self.machine_font.clone(),
+            mono_font: self.mono_font.clone(),
         };
         if let Ok(v) = serde_json::to_string_pretty(&vs) {
             let _ = std::fs::write(view_path(&path), v);
@@ -260,6 +275,24 @@ impl EditorModel {
             self.dirty = false;
         }
         r
+    }
+
+    /// User-picked font family for a slot (`None` = not customized).
+    pub fn user_font(&self, slot: FontSlot) -> Option<&String> {
+        match slot {
+            FontSlot::Ui => self.ui_font.as_ref(),
+            FontSlot::Machine => self.machine_font.as_ref(),
+            FontSlot::Mono => self.mono_font.as_ref(),
+        }
+    }
+
+    /// Set (Some) or clear (None) the user-picked font family for a slot.
+    pub fn set_user_font(&mut self, slot: FontSlot, value: Option<String>) {
+        match slot {
+            FontSlot::Ui => self.ui_font = value,
+            FontSlot::Machine => self.machine_font = value,
+            FontSlot::Mono => self.mono_font = value,
+        }
     }
 
     pub fn unique_id(&self, kind: &NodeKind) -> NodeId {
@@ -1253,6 +1286,9 @@ mod tests {
         m.theme = ThemeId::Base;
         m.natural_scroll = Some(true);
         m.snap_to_grid = true;
+        m.theme_fonts = false;
+        m.ui_font = Some("Comic Sans MS".to_string());
+        m.mono_font = Some("Fira Code".to_string());
         m.save().unwrap();
         // canonical file holds no view state
         let raw = std::fs::read_to_string(&f).unwrap();
@@ -1263,10 +1299,13 @@ mod tests {
         assert!(!raw.contains("\"theme\""));
         assert!(!raw.contains("natural_scroll"));
         assert!(!raw.contains("snap_to_grid"));
+        assert!(!raw.contains("theme_fonts"));
+        assert!(!raw.contains("ui_font"));
+        assert!(!raw.contains("Comic Sans"));
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
-        let m2 = EditorModel::open(&f).unwrap();
+        let mut m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
         assert!((m2.font_scale - 1.25).abs() < 1e-6);
@@ -1274,6 +1313,16 @@ mod tests {
         assert_eq!(m2.theme, ThemeId::Base);
         assert_eq!(m2.natural_scroll, Some(true));
         assert!(m2.snap_to_grid);
+        assert!(!m2.theme_fonts, "theme_fonts round-trips through the sidecar");
+        assert_eq!(m2.ui_font.as_deref(), Some("Comic Sans MS"));
+        assert_eq!(m2.machine_font, None);
+        assert_eq!(m2.mono_font.as_deref(), Some("Fira Code"));
+        assert_eq!(m2.user_font(FontSlot::Ui).map(|s| s.as_str()), Some("Comic Sans MS"));
+        assert_eq!(m2.user_font(FontSlot::Machine), None);
+        m2.set_user_font(FontSlot::Machine, Some("Inter".to_string()));
+        assert_eq!(m2.user_font(FontSlot::Machine).map(|s| s.as_str()), Some("Inter"));
+        m2.set_user_font(FontSlot::Machine, None);
+        assert_eq!(m2.user_font(FontSlot::Machine), None);
         assert_eq!(m2.graph.nodes.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1298,6 +1347,10 @@ mod tests {
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
         assert_eq!(old.natural_scroll, None, "old sidecars default to system");
         assert!(!old.snap_to_grid, "old sidecars default to free placement");
+        assert!(old.theme_fonts, "old sidecars default theme_fonts to ON");
+        assert_eq!(old.ui_font, None, "old sidecars default fonts to unset");
+        assert_eq!(old.machine_font, None);
+        assert_eq!(old.mono_font, None);
         assert_eq!(ViewState::default().ui_scale, 1.0);
         assert_eq!(ViewState::default().font_scale, 1.0);
         assert_eq!(EditorModel::new_empty().font_scale, 1.0);
@@ -1307,6 +1360,10 @@ mod tests {
         assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
         assert_eq!(EditorModel::new_empty().natural_scroll, None);
         assert!(!EditorModel::new_empty().snap_to_grid);
+        assert!(ViewState::default().theme_fonts);
+        assert_eq!(ViewState::default().ui_font, None);
+        assert!(EditorModel::new_empty().theme_fonts);
+        assert_eq!(EditorModel::new_empty().mono_font, None);
     }
 
     #[test]

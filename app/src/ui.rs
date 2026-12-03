@@ -5,7 +5,7 @@
 use crate::actions::*;
 use crate::icons;
 use crate::model::*;
-use crate::theme::{self as themes, Theme, ThemeId};
+use crate::theme::{self as themes, FontSlot, Theme, ThemeId};
 use datafactory_format::{Graph, NodeId, NodeKind};
 use gpui::prelude::*;
 use gpui::*;
@@ -67,6 +67,8 @@ pub struct FactoryView {
     loaded: usize,
     /// Tab awaiting a close confirmation (dirty) — inline strip, never a modal.
     confirm_close: Option<usize>,
+    /// Settings font picker being edited: (slot, keystroke buffer).
+    edit_font: Option<(FontSlot, String)>,
 }
 
 enum Drag {
@@ -96,6 +98,7 @@ impl FactoryView {
             ws,
             loaded: usize::MAX,
             confirm_close: None,
+            edit_font: None,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -143,6 +146,7 @@ impl FactoryView {
         self.zoom = 1.0;
         self.drag = None;
         self.confirm_close = None;
+        self.edit_font = None;
     }
 
     fn active_is_factory(&self) -> bool {
@@ -488,6 +492,10 @@ impl FactoryView {
     }
 
     fn do_cancel(&mut self) {
+        if self.edit_font.take().is_some() {
+            self.model.status = "font edit cancelled".to_string();
+            return;
+        }
         self.confirm_close = None;
         if self.settings_open {
             self.settings_open = false;
@@ -502,6 +510,10 @@ impl FactoryView {
     }
 
     fn do_backspace(&mut self) {
+        if let Some((_, buf)) = self.edit_font.as_mut() {
+            buf.pop();
+            return;
+        }
         if self.active_is_text() {
             self.text.backspace();
             return;
@@ -541,6 +553,57 @@ impl FactoryView {
 
     fn do_font_scale_reset(&mut self) {
         self.model.font_scale = 1.0;
+    }
+
+    fn do_toggle_theme_fonts(&mut self) {
+        self.model.theme_fonts = !self.model.theme_fonts;
+        self.model.status = format!(
+            "theme fonts: {} ({})",
+            if self.model.theme_fonts { "on" } else { "off" },
+            if self.model.theme_fonts {
+                "theme-declared fonts used"
+            } else {
+                "user-picked fonts take precedence"
+            }
+        );
+    }
+
+    /// Effective font family for a slot (docs/UI.md decision log 2026-12-03,
+    /// item 6): theme fonts ON -> the theme-declared font; OFF -> the
+    /// user-picked font when set, else the theme font.
+    fn font_of(&self, slot: FontSlot) -> String {
+        themes::resolve_font(
+            themes::theme(self.model.theme),
+            slot,
+            self.model.theme_fonts,
+            self.model.user_font(slot).map(|s| s.as_str()),
+        )
+    }
+
+    /// Settings font field clicked: seed the buffer with the current user
+    /// font (or empty); keystrokes edit it until Enter/Esc (see on_key).
+    fn start_edit_font(&mut self, slot: FontSlot) {
+        let buf = self.model.user_font(slot).cloned().unwrap_or_default();
+        self.edit_font = Some((slot, buf));
+        self.model.status = format!(
+            "{} font: type a font family name — Enter applies, Esc cancels",
+            slot.name()
+        );
+    }
+
+    /// Enter on a font field: blank clears the user font (back to theme),
+    /// otherwise the trimmed name becomes the user font for the slot.
+    fn apply_font_edit(&mut self, slot: FontSlot, buf: &str) {
+        let trimmed = buf.trim();
+        let v = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.model.set_user_font(slot, v.clone());
+        self.edit_font = None;
+        let shown = v.unwrap_or_else(|| themes::theme(self.model.theme).font(slot).to_string());
+        self.model.status = format!("{} font: {}", slot.name(), shown);
     }
 
     fn do_toggle_output(&mut self) {
@@ -734,6 +797,29 @@ impl FactoryView {
     /// see `actions.rs` and the `bind!` block in `render`.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        // While a Settings font field is being edited, keystrokes go into its
+        // buffer; Enter applies (apply_font_edit), Esc/Backspace via do_cancel /
+        // do_backspace.
+        if self.edit_font.is_some() {
+            let (slot, buf) = self.edit_font.clone().unwrap();
+            if ks.key == "enter" {
+                self.apply_font_edit(slot, &buf);
+                cx.notify();
+                return;
+            }
+            if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
+                return;
+            }
+            if let Some(ch) = &ks.key_char {
+                if ch.chars().count() == 1 {
+                    if let Some((_, b)) = self.edit_font.as_mut() {
+                        b.push(ch.chars().next().unwrap());
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
         }
@@ -879,6 +965,7 @@ impl FactoryView {
             .items_center()
             .justify_center()
             .overflow_hidden()
+            .font_family(self.font_of(FontSlot::Machine))
             .child(
                 div()
                     .text_size(px(label_px))
@@ -1508,6 +1595,7 @@ impl Render for FactoryView {
                 .bg(rgba(th.panel_deep))
                 .p_2()
                 .t_xs(fs)
+                .font_family(self.font_of(FontSlot::Mono))
                 .text_color(rgba(th.output_text))
                 .child(self.model.output.clone())
                 .into_any_element()
@@ -1550,6 +1638,7 @@ impl Render for FactoryView {
             .flex_col()
             .bg(rgba(th.bg))
             .text_color(rgba(th.text))
+            .font_family(self.font_of(FontSlot::Ui))
             .track_focus(&self.focus)
             .on_key_down(move |ev, _window, cx| {
                 this_key.update(cx, |v, cx| v.on_key(ev, cx));
@@ -2071,6 +2160,7 @@ impl FactoryView {
                     .overflow_y_scroll()
                     .p_2()
                     .t_xs(fs)
+                    .font_family(self.font_of(FontSlot::Mono))
                     .text_color(rgba(th.output_text))
                     .bg(rgba(th.panel_deep))
                     .child(self.text.content.clone()),
@@ -2187,6 +2277,76 @@ impl FactoryView {
                 .into_any_element(),
                 Self::chip(this, th, fs, "set-font-in", "+", false, |v, _| v.do_font_scale_in()).into_any_element(),
             ]));
+
+        // fonts: "Theme fonts" ON/OFF switch + one picker row per slot.
+        // ON = theme-declared fonts (theme.rs) are used; OFF = the user-picked
+        // font below takes precedence for that slot (sidecar-persisted).
+        let tf_label = if self.model.theme_fonts {
+            "Theme fonts: On"
+        } else {
+            "Theme fonts: Off"
+        };
+        p = p
+            .child(Self::section_label(th, fs, "Fonts"))
+            .child(Self::row(vec![Self::chip(
+                this,
+                th,
+                fs,
+                "set-theme-fonts",
+                tf_label,
+                self.model.theme_fonts,
+                |v, _| v.do_toggle_theme_fonts(),
+            )
+            .into_any_element()]));
+        for slot in [FontSlot::Ui, FontSlot::Machine, FontSlot::Mono] {
+            let editing = matches!(self.edit_font, Some((s, _)) if s == slot);
+            let shown_raw = if editing {
+                self.edit_font
+                    .as_ref()
+                    .map(|(_, b)| b.clone())
+                    .unwrap_or_default()
+            } else {
+                self.font_of(slot)
+            };
+            let shown = if editing {
+                format!("{shown_raw}_")
+            } else {
+                shown_raw
+            };
+            let this_f = this.clone();
+            let fid = format!("font-field-{:?}", slot).to_lowercase();
+            p = p.child(Self::row(vec![
+                div()
+                    .t_xs(fs)
+                    .w(rems(6.5))
+                    .text_color(rgba(th.text_dim))
+                    .overflow_hidden()
+                    .child(slot.name())
+                    .into_any_element(),
+                div()
+                    .id(ElementId::Name(fid.into()))
+                    .flex_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(rad(th, 0.375))
+                    .bg(rgba(th.chip_bg))
+                    .border_1()
+                    .border_color(if editing { rgba(th.accent) } else { rgba(th.border_strong) })
+                    .t_xs(fs)
+                    .text_color(if editing { rgba(th.accent_bright) } else { rgba(th.text_body) })
+                    .cursor_pointer()
+                    .hover(|st| st.bg(rgba(th.hover)))
+                    .overflow_hidden()
+                    .on_click(move |_, _, cx| {
+                        this_f.update(cx, |v, cx| {
+                            v.start_edit_font(slot);
+                            cx.notify();
+                        });
+                    })
+                    .child(shown)
+                    .into_any_element(),
+            ]));
+        }
 
         // compile target
         let targets: Vec<AnyElement> = ["javascript", "python", "rust"]
