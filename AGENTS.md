@@ -1,6 +1,6 @@
 # AGENTS.md — DataFactory
 
-Start here in any fresh session. Full design: `docs/PLAN.md`. Format spec: `docs/FORMAT.md`. UI design doc (doctrine for the desktop app): `docs/UI.md`. Prototype (frozen behavioral reference): `prototype/index.html`.
+Start here in any fresh session. Full design: `docs/PLAN.md`. Format spec: `docs/FORMAT.md`. UI design doc (doctrine for the desktop app): `docs/UI.md`. Versioning doctrine (what version to set, how releases/nightlies automate): `docs/VERSIONING.md`. Prototype (frozen behavioral reference): `prototype/index.html`.
 
 ## What this is
 
