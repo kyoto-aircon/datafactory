@@ -52,10 +52,15 @@ release) with nightlies on top as `nightly (<sha>)`.
    `datafactory-<os>-<arch>.zip` containing `dist/{datafactory,df,df-mcp}` — the
    layout the bucket manifest's `extract_dir: "dist"` expects. The bucket
    manifests live in the GitLab bucket repo
-   (`gitlab.com/npid-ultimate/scoop-bucket`, `bucket/*.json`), not here —
-   after each release, bump `bucket/datafactory.json` (version, url, sha256 of
-   the zip) and `bucket/datafactory-nightly.json` (version = short SHA, hash of
-   the nightly zip).
+   (`gitlab.com/npid-ultimate/scoop-bucket`, `bucket/*.json`), not here — and
+   they are updated AUTOMATICALLY: `release.yml` commits a bump of
+   `bucket/datafactory.json` (version, url, sha256 of the zip) after each
+   release, and `nightly.yml` commits `bucket/datafactory-nightly.json`
+   (version = short SHA, url, sha256) after every push to main. Both steps use
+   the GitLab API with the `GITLAB_BUCKET_TOKEN` repo secret — a GitLab
+   personal access token with `write_repository` on `npid-ultimate/scoop-bucket`,
+   added under Settings → Secrets and variables → Actions. Without the secret
+   the steps skip; bump the manifests by hand in that case.
 
 ## Update channels (app side)
 

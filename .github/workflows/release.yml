@@ -104,3 +104,30 @@ jobs:
             gh release create "$tag" --title "$tag" --latest --notes "$notes"
           fi
           gh release upload "$tag" dist/* --clobber
+      # Keep the scoop bucket manifest (GitLab repo npid-ultimate/scoop-bucket)
+      # in sync automatically — needs the GITLAB_BUCKET_TOKEN repo secret (a
+      # GitLab PAT with write_repository on that project). See docs/VERSIONING.md.
+      - name: Update scoop bucket manifest (GitLab)
+        if: ${{ secrets.GITLAB_BUCKET_TOKEN != '' }}
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_BUCKET_TOKEN }}
+          GL_PROJECT: npid-ultimate%2Fscoop-bucket
+        shell: bash
+        run: |
+          set -e
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          zipf="dist/datafactory-windows-x86_64.zip"
+          hash="sha256:$(sha256sum "$zipf" | cut -d' ' -f1)"
+          url="https://github.com/kyoto-aircon/datafactory/releases/download/$tag/datafactory-windows-x86_64.zip"
+          file="bucket/datafactory.json"
+          enc=$(printf '%s' "$file" | jq -sRr @uri)
+          base="https://gitlab.com/api/v4/projects/$GL_PROJECT"
+          current=$(curl -fsSL -H "PRIVATE-TOKEN: $GITLAB_TOKEN" "$base/repository/files/$enc?ref=main" | jq -r .content | base64 -d)
+          updated=$(printf '%s' "$current" | jq --arg v "$ver" --arg u "$url" --arg h "$hash" \
+            '.version=$v | .architecture["64bit"].url=$u | .architecture["64bit"].hash=$h | .autoupdate.architecture["64bit"].url="https://github.com/kyoto-aircon/datafactory/releases/download/v$version/datafactory-windows-x86_64.zip"')
+          payload=$(jq -n --arg c "$updated" --arg m "datafactory: bump to $ver (release $tag)" \
+            '{branch:"main", commit_message:$m, actions:[{action:"update", file_path:"bucket/datafactory.json", content:$c}]}')
+          curl -fsSL -X POST -H "PRIVATE-TOKEN: $GITLAB_TOKEN" -H "Content-Type: application/json" \
+            -d "$payload" "$base/repository/commits" >/dev/null
+          echo "scoop bucket manifest bumped to $ver"
