@@ -22,3 +22,9 @@ path = "src/main.rs"
 # gpui 0.2.2 has no runtime window-icon API and loads the window icon from that resource.
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
+
+# Windows-only: `gpui::Window` implements `raw_window_handle::HasWindowHandle`, which the
+# custom titlebar uses to reach the native HWND for client-side drag and maximize/restore
+# (app/src/titlebar.rs). Same 0.6 release gpui 0.2.2 already depends on.
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"

@@ -23,12 +23,14 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
-| `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
+| `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / main row (tree \| stage \| right panel, with drag splitters) / output panel / status bar. Every pane has a header with an `x` close control and is resizable by its splitter (see "Panels"). Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 | `app/src/titlebar.rs` | Custom titlebar (see "Titlebar"): app name + active doc left, minimize/maximize/close right, per-OS drag. Colors from `theme.rs` only; glyphs drawn in code on a canvas (no emoji, no new assets) |
 
 Screen layout (top to bottom): **custom titlebar** (window chrome, see "Titlebar") →
 **one top bar** (menus + action chips, see below) →
-main row (stage flex-1 + right panel) → output panel (toggle) → status bar.
+main row (project tree | drag splitter | stage flex-1 | drag splitter | right panel) →
+drag splitter → output panel (toggle) → status bar. Pane sizes, clamps and the
+close/reopen rules live in "Panels".
 No hint bar — keybinds live in the menus, mouse hints live in the status bar.
 
 ## Titlebar (custom window chrome)
@@ -55,24 +57,34 @@ in Windows/Linux order**, each ~2.75rem wide, flush to the top-right corner. Gly
 all colors come from `theme.rs` (`panel` bg, `border` hairline under the bar,
 `text_muted` glyphs, `hover` button hover, `danger` bg on close hover).
 
-Behavior per OS (gpui 0.2.2 surface, verified against the crate source):
+Behavior per OS (gpui 0.2.2 surface, verified against the crate source; on Windows
+the native hit-test path below is **not** applied, so the client handlers are what
+run, and they drive the window through Win32 themselves):
 
 - **Drag**: the left/middle strip carries a `WindowControlArea::Drag` hitbox
-  (`window_control_area`) — on Windows that maps to `HTCAPTION`, so dragging and
-  double-click-maximize are native there. On Linux, mouse-down on the strip calls
-  `Window::start_window_move()` (implemented for Wayland and X11). On macOS gpui
-  0.2.2 exposes **no programmatic window-move API** (`start_window_move` is a no-op
-  outside Linux), so the documented fallback is **double-click the titlebar to
-  toggle maximize** (`click_count >= 2` → `Window::zoom_window()`), which works on
-  all three OSes. Right-click on the strip calls `Window::show_window_menu`
-  (Wayland system menu; no-op elsewhere).
+  (`window_control_area`; on Windows that is `HTCAPTION` in gpui's `WM_NCHITTEST`
+  handler) **and** its own mouse-down handler. On Windows that handler starts a
+  native caption drag itself — `ReleaseCapture()` then
+  `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)`, with the `HWND` taken from
+  `raw_window_handle::HasWindowHandle` — because gpui's
+  `Window::start_window_move()` is a **no-op** there (default trait impl outside
+  Linux). On Linux, mouse-down on the strip calls `Window::start_window_move()`
+  (implemented for Wayland and X11). On macOS gpui 0.2.2 exposes **no
+  programmatic window-move API** (`start_window_move` is a no-op outside Linux),
+  so the documented fallback is **double-click the titlebar to toggle maximize**
+  (`click_count >= 2`), which works on all three OSes. Right-click on the strip
+  calls `Window::show_window_menu` (Wayland system menu; no-op elsewhere).
 - **Buttons** (work on all three OSes): each button carries its own
-  `WindowControlArea` hitbox (`Min` / `Max` / `Close`). On Windows those map to
-  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`, so the OS handles minimize,
-  maximize-**toggle** and close natively — necessary because gpui 0.2.2's
-  `zoom()` on Windows is `SW_MAXIMIZE`-only and never restores. On macOS and
-  Linux the hit-test callback is a no-op, the buttons stay client area, and the
-  `on_click` handlers run instead: `Window::minimize_window()` /
+  `WindowControlArea` hitbox (`Min` / `Max` / `Close`; on Windows
+  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE` in gpui's hit test) **and** an
+  `on_click` handler, which is what runs because that hit-test path is not
+  applied here. Windows handlers: `Window::minimize_window()`; a Win32
+  maximize-**toggle** — `IsZoomed(hwnd)` → `ShowWindowAsync(hwnd, SW_RESTORE)`
+  else `ShowWindowAsync(hwnd, SW_MAXIMIZE)`, then `Window::refresh()` to repaint
+  (gpui 0.2.2's `zoom()` on Windows is `SW_MAXIMIZE`-only and **never restores**,
+  which is why a second click did nothing before); and `Window::remove_window()`.
+  On macOS and Linux the hit-test callback is a no-op, the buttons stay client
+  area, and the `on_click` handlers run instead: `Window::minimize_window()` /
   `Window::zoom_window()` (both toggle on macOS/Linux) / `Window::remove_window()`.
   The glyph switches between maximize and restore on `Window::is_maximized()`.
 
@@ -174,11 +186,25 @@ What we ship:
 - **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
   Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
   (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
-  Project Tree, Tab Bar, Theme ▸, Natural Scrolling ▸, Snap to Grid ▸),
+  Project Tree, Tab Bar, Theme ▸, Snap to Grid ▸),
   Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
   Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
-  without measuring; dropdowns are painted last (gpui 0.2.2 has no z-index — paint
-  order is tree order).
+  without measuring. A dropdown is an absolute child of the root, so its **Y**
+  (top-level panel and its submenu alike) is
+  `(titlebar BAR_H + 2.25) * rem + 1px` — custom titlebar + top-bar `py_1`
+  padding + 1.75rem button + 1px border — which makes it hang below the menu
+  row; leaving the titlebar out lands it on top of its own button. **X** stays
+  `px_2 (0.5rem) + i * (5rem button + 0.25rem gap)`, the submenu one panel
+  width (14rem) further right. When the bar wraps at high UI scale, the menu row
+  is still the first row and the panel overlays the wrapped chip rows (normal
+  menu behavior). Dropdowns are painted last (gpui 0.2.2 has no z-index — paint
+  order is tree order). **Dismissal:** clicking away closes the dropdown — while a
+  menu is open an absolute `.inset_0()` backdrop sits over everything BELOW the top
+  bar (tab strip, confirm strip, stage/panels, output, status bar) and its mouse-down
+  clears `menu_open`/`sub_open`. Menu buttons stay clickable (they are outside that
+  column): another menu switches, the open one closes. The backdrop swallows the
+  click, so dismissing never also stamps/selects/activates; Esc and any menu
+  item/action/chip close it as before.
 - **Keymap:** `cx.bind_keys` with `secondary-…` (Cmd on macOS, Ctrl elsewhere).
   Never bind plain letters — those keys type into the selected node's word
   (enforced by a unit test).
@@ -186,12 +212,20 @@ What we ship:
   opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
   About. Holds: theme, UI scale stepper, font-size stepper, font pickers +
   "Theme fonts" switch, natural scrolling, compile target,
-  panel toggles, stage reset, snap-to-grid, tab bar / project tree toggles,
-  agent-config path (session-only), About block. Persisted per factory in
+  snap-to-grid, tab bar / project tree toggles,
+  agent-config path (session-only), About block. **No panel section** — pane
+  visibility and Reset Stage View are View-menu commands, not preferences (see
+  "Panels"). Persisted per factory in
   the sidecar (`theme`, `ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
   `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
-  `show_inspector`); whether the panel is open, the tab bar/tree toggles, the
-  font-editing buffer, and the agent-config path are session state.
+  `show_inspector`, `right_panel_w`, `output_h`); whether the panel is open, the
+  tab bar/tree toggles, the tree width, the font-editing buffer, and the
+  agent-config path are session state. The `Settings` + Close header is pinned;
+  every section below it lives in one scrolling column (`flex_1` + `min_h_0` +
+  `overflow_y_scroll`) so the panel stays usable at UI scales above 100% instead
+  of clipping the last rows. Wheel-scrolled like the project tree and the text
+  pane (gpui 0.2.2 paints no scrollbar of its own, and a scroll div needs an
+  `ElementId` to keep its offset).
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
@@ -218,8 +252,44 @@ What we ship:
   (`defaults read -g com.apple.swipescrolldirection`, absent key = macOS default =
   natural on); on Windows/Linux there is no user-facing wheel-direction preference,
   so system = off (traditional). Persisted in the sidecar as `natural_scroll`
-  (`null` = system); menu-only entry (View → Natural Scrolling ▸), no keybind —
-  plain keys type into words.
+  (`null` = system); Settings panel only (the "Natural scrolling (stage wheel)"
+  chips) — the preference has no View-menu entry and no keybind, since it is a
+  preference, not a view command (plain keys type into words).
+
+## Panels (resize, close, reopen)
+
+Workspace panes are user-sized and individually closable. Layout is a **view**
+concern, so pane visibility lives in the View menu, never in Settings (Settings
+holds preferences only).
+
+| Pane | Splitter (drag) | Size field | Default | Clamp | Persisted |
+|---|---|---|---|---|---|
+| Project tree (left) | its right edge, left/right | `Workspace.tree_w` | 13.0 rem | 8–30 rem | session only |
+| Right panel (settings / inspector) | its left edge, left/right | `EditorModel.right_panel_w` | 18.75 rem | 12–40 rem | sidecar |
+| Output panel (bottom) | its top edge, up/down | `EditorModel.output_h` | 11.25 rem | 4–30 rem | sidecar |
+
+- **Splitters** are 5px `rems(0.3125)` bands on the pane edge — invisible at
+  rest, accent on hover, `CursorStyle::ResizeLeftRight` /
+  `ResizeUpDown`. Only the mouse-DOWN runs on the splitter; the resize itself
+  runs in the ROOT-level mouse-move / mouse-up handlers (`on_pane_resize_move` /
+  `end_resize` in `ui.rs`), so the stage's own pan / move / zoom handlers are
+  untouched. Sizes are stored in rem and the drag delta is converted px → rem
+  per move, so `ui_scale` keeps working. Every move is clamped by the pure
+  `clamp_panel_w` / `clamp_output_h` / `clamp_tree_w` in `model.rs`, and the same
+  clamps run when a sidecar loads — a stale or hand-edited sidecar can never
+  leave a pane unusable.
+- **Pane headers**: one small header row per pane — title left, `x` right. The
+  `x` calls the same `do_settings` / `do_toggle_inspector` / `do_toggle_output` /
+  `do_toggle_tree` handler the View menu and the top-bar chips use, so every
+  entry point stays in sync (menu, chip, and pane `x` cannot drift). Panes come back from the View menu (Toggle Output
+  Panel / Toggle Inspector / Project Tree / Tab Bar); the settings pane comes
+  back from Edit → Settings… or the Settings chip.
+- **Content autosizes to the pane** instead of clipping: settings rows
+  `flex_wrap`, inspector and output text wrap inside the pane width and scroll
+  vertically, tree rows ellipsize (`.truncate()`). No fixed inner `rem` widths
+  that would clip; every size stays rem-based.
+- Sidecar keys are additive: sidecars written before these fields existed load
+  the defaults (18.75 / 11.25 rem).
 
 ## Themes
 
@@ -300,6 +370,8 @@ Component inventory (all in `app/src/ui.rs`):
 | belt | painted in belts canvas as **constant-width segment quads + joint caps** (round caps in base, square caps in pixel) over a bezier (base) / 8-unit-stepped (pixel) centerline — never a miter offset polygon, which pinches at joints | one per graph belt |
 | grid | painted lines at cell corners with adaptive step + one uniform dot per corner in EVERY theme (`grid`/`dot` tokens — clearly visible, subtle); pixel theme additionally paints the faint dithered beam backdrop at 4× cells underneath | stage background |
 | cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
+| pane header | one row: pane title left (muted bold, truncates), `x` `chip` right; hairline `border_soft` under it | tree, settings, inspector, output panes |
+| splitter | 5px `rems(0.3125)` pane-edge band, `th.bg` at rest / `th.accent` on hover, resize cursor; mouse-down starts the root-level resize drag | tree \| stage, stage \| right panel, main row \| output |
 
 ## Conventions
 
@@ -369,7 +441,7 @@ Rules:
 ## Workspace (files, folders, tabs)
 
 Model (all pure, in `model.rs`): `Workspace { root, docs, kinds, active,
-show_tree, show_tabs, expanded, agent_config }`; `Doc::Factory(EditorModel) |
+show_tree, show_tabs, tree_w, expanded, agent_config }`; `Doc::Factory(EditorModel) |
 Doc::Text(TextDoc) | Doc::Active` — the active tab's live state is checked out
 into the view (`FactoryView.model` / `.text`) so all existing editor code keeps
 working; parked tabs hold their full state in `docs`. `scan_tree` builds the
@@ -398,7 +470,8 @@ sidebar.
   guide per ancestor depth (left-border segment divs in `border_soft`), so
   parent→child connections read as a tree. The expand/collapse chevron stays the
   ASCII `v` / `>`. Toggle: View → Project Tree or Settings; only shown when a
-  project is open.
+  project is open. Width is session-only (`Workspace.tree_w`, drag the splitter
+  on its right edge — see "Panels").
 
 - **Unsaved changes (copied from Zed):** switching tabs NEVER prompts — a dirty
   document stays open with its `*`. Closing a dirty tab asks via a **non-modal
@@ -494,7 +567,8 @@ sidebar.
 - 2026-12-03 — natural scrolling: tri-state `natural_scroll` in the sidecar
   (`null` = system, the default; macOS reads `com.apple.swipescrolldirection`, other
   OSes fall back to traditional/off). It flips the sign of the wheel delta in the
-  stage zoom handler. Settings chips + View → Natural Scrolling ▸, menu-only.
+  stage zoom handler. Settings chips only — a View → Natural Scrolling ▸ submenu
+  shipped at first but was dropped (see the last entry in this log).
 - 2026-12-03 — themes (see "Themes"): all UI colors moved from hardcoded `rgb(0x…)` in `ui.rs`
   into `app/src/theme.rs` as pure data (`ThemeId` + `Theme`). **Base** = the prototype-anchored
   palette, zero decoration; **Pixel** = rebased.gitlab.com-inspired and is the **default** —
@@ -645,3 +719,66 @@ sidebar.
   `datafactory_compilers::SUPPORTED_TARGETS`, so a fourth target degrades to a text chip rather
   than a blank one; tests pin every icon const to a served asset (a missing match arm renders
   blank at runtime, never fails to compile) and assert each mark is a single-path 24-grid SVG.
+- 2026-12-03 — natural scrolling left the View menu: the `Natural Scrolling ▸`
+  submenu is gone from `menu_specs()`, so the Settings panel chips are the only
+  place to change it. The preference is stage input behaviour, not a view command,
+  and the View menu only grew a second settings submenu for Theme; the
+  `NaturalScrollSystem/On/Off` actions and their Settings chips are unchanged
+  (still no keybind).
+- 2026-12-03 — titlebar drag and maximize-restore fixed on Windows (see
+  "Titlebar"): both reported symptoms ("press-drag on the strip does nothing",
+  "maximize works once then a second click does nothing") had **one root cause** —
+  the `WM_NCHITTEST` mapping of `WindowControlArea` to
+  HTCAPTION/HTMAXBUTTON is not applied in this app, so the client handlers run,
+  and both gpui fallbacks are useless on Windows (`start_window_move()` is the
+  default no-op outside Linux; `zoom()` is `ShowWindowAsync(SW_MAXIMIZE)`-only
+  and never restores). The titlebar now drives the window itself, **Windows
+  only**, through four hand-declared user32 calls (`#[link(name = "user32")]`, no
+  `windows-sys` dependency): drag = `ReleaseCapture()` +
+  `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)`; maximize/restore = `IsZoomed` →
+  `ShowWindowAsync(SW_RESTORE | SW_MAXIMIZE)` plus `Window::refresh()` so the
+  glyph follows `Window::is_maximized()` (`&mut App` has no `notify()`). The
+  `HWND` comes from `raw_window_handle::HasWindowHandle` — new Windows-only
+  `raw-window-handle = "0.6"` dependency in `app/Cargo.toml` (the same release
+  gpui 0.2.2 already uses, so `Cargo.lock` gains one line). The
+  `window_control_area` hitboxes stay (harmless if the native path ever starts
+  working, and required on Linux/macOS), and macOS/Linux behavior is unchanged.
+- 2026-12-03 — **Settings panel scrolls.** Above 100% UI scale the theme /
+  fonts / agent / about rows were taller than the window and were clipped with
+  no way to reach them. The panel now pins its `Settings` + Close header and puts
+  the sections in one inner column: `.id(ElementId::Name("settings-scroll"))`,
+  `flex_1`, `min_h_0`, `overflow_y_scroll`; the outer panel keeps
+  `h_full`/`overflow_hidden`/border. Verified in the gpui 0.2.2 source:
+  `overflow_y_scroll` only produces an offset when the div has an `ElementId`
+  (the offset is stored in `InteractiveElementState.scroll_offset`, keyed by the
+  global element id — without an id the state is `None` and the scroll listener
+  is never painted), and a flex child needs `min_h_0` to shrink below its content
+  height (taffy's automatic minimum size). Same pattern as `tree_panel` and the
+  text pane; wheel-scrolled, since gpui 0.2.2 paints no scrollbar itself. Content
+  list unchanged.
+- 2026-12-03 — click-away menu dismissal: everything below the top bar (tab strip,
+  confirm strip, main row, output, status bar) is now ONE `.relative()` column, and
+  while `menu_open` is set that column gets a last-child `absolute .inset_0()`
+  backdrop whose mouse-down clears `menu_open`/`sub_open`. The top bar stays outside
+  the column, so its buttons keep toggling (switch / close); the dropdown panels stay
+  root children appended after it, so they paint above the backdrop. Both the backdrop
+  and each dropdown panel are `occlude()`d: gpui hit-tests *all* overlapping hitboxes
+  (not just the topmost), so without the panel's occlusion the backdrop would also see
+  an item click and drop that item's pending click, and without the backdrop's
+  occlusion the click would leak to the stage/tab/panel under it. No root-level
+  `on_mouse_down` — it would race the menu-button toggle.
+- 2026-12-03 — resizable, closable panes (see "Panels"): every workspace pane got a
+  drag **splitter** (tree | stage, stage | right panel, main row | output) and a
+  **pane header** with an `x` close control. The Settings "Panels" section (Output /
+  Inspector chips + Reset stage view) was **deleted**: pane visibility is a view
+  command, not a preference, so the View menu (Toggle Output Panel / Toggle
+  Inspector / Project Tree / Tab Bar) is the single place panes come back, and the
+  `x` dispatches the same `do_*` toggle. Sizes stay rem-based so `ui_scale` keeps
+  working: right panel width and output height are new sidecar fields
+  (`right_panel_w` default 18.75 clamped 12–40, `output_h` default 11.25 clamped
+  4–30, both clamped on load too), the tree width is session-only
+  (`Workspace.tree_w`, 13.0, clamped 8–30). Only the mouse-down runs on the
+  splitter — the resize runs in ROOT-level move/up handlers, so the stage's own
+  pan / move / zoom handlers are untouched. Pane content now autosizes instead of
+  clipping: settings rows `flex_wrap`, inspector/output text wraps + scrolls, tree
+  rows ellipsize, inner fixed `rem` widths removed.
