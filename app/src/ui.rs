@@ -1376,9 +1376,9 @@ impl Render for FactoryView {
 
         let main_area: AnyElement = if self.ws.is_empty() {
             let msg = if self.ws.root.is_some() {
-                "project open — pick a file in the tree, or File → Open…".to_string()
+                "project open — pick a file in the tree (`.dfactory` opens as a factory), or File → Open…".to_string()
             } else {
-                "no document — File → Open… / Open Folder…, or launch with a file or folder path".to_string()
+                "no document — File → Open… (`.dfactory` = factory, `.json` sniffed, else text) / Open Folder…, or launch with a file or folder path".to_string()
             };
             div()
                 .id(ElementId::Name("welcome".into()))
@@ -2282,7 +2282,7 @@ impl FactoryView {
                     div()
                         .text_xs()
                         .text_color(rgba(th.text_muted))
-                        .child("No machine selected. Stamp machines from the top bar, wire them with belts, Save writes the canonical graph (positions live in a sidecar)."),
+                        .child("No machine selected. Stamp machines from the top bar, wire them with belts, Save writes the canonical graph to a `.dfactory` file (positions live in a sidecar)."),
                 );
             }
         }

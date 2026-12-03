@@ -1,6 +1,6 @@
 use datafactory_backend::{fulfill_and_gate, MockAgent};
 use datafactory_format::{Graph, Node, NodeKind, PortRef};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
 pub enum CliError {
@@ -23,14 +23,31 @@ impl std::fmt::Display for CliError {
     }
 }
 
+/// Resolve a factory file path: with no extension the factory file is
+/// `<path>.dfactory` (`datafactory_format::FILE_EXTENSION`); an explicit
+/// extension is kept as-is. Idempotent.
+pub fn factory_path(path: &Path) -> PathBuf {
+    match path.extension() {
+        Some(ext) if !ext.is_empty() => path.to_path_buf(),
+        _ => {
+            let mut s = path.as_os_str().to_os_string();
+            s.push(".");
+            s.push(datafactory_format::FILE_EXTENSION);
+            PathBuf::from(s)
+        }
+    }
+}
+
 pub fn load(path: &Path) -> Result<Graph, CliError> {
-    let text = std::fs::read_to_string(path).map_err(|e| CliError::Io(e.to_string()))?;
+    let path = factory_path(path);
+    let text = std::fs::read_to_string(&path).map_err(|e| CliError::Io(e.to_string()))?;
     Graph::from_json(&text).map_err(|e| CliError::Format(e.to_string()))
 }
 
 pub fn save(path: &Path, graph: &Graph) -> Result<(), CliError> {
+    let path = factory_path(path);
     let text = graph.to_json().map_err(|e| CliError::Format(e.to_string()))?;
-    std::fs::write(path, text).map_err(|e| CliError::Io(e.to_string()))
+    std::fs::write(&path, text).map_err(|e| CliError::Io(e.to_string()))
 }
 
 pub fn kind_from_str(s: &str) -> Result<NodeKind, CliError> {
@@ -48,9 +65,9 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
     let cmd = args.first().ok_or_else(|| CliError::Usage(usage()))?;
     match cmd.as_str() {
         "new" => {
-            let path = arg(args, 1)?;
-            save(Path::new(&path), &Graph::new())?;
-            Ok(format!("created {}", path))
+            let path = factory_path(Path::new(&arg(args, 1)?));
+            save(&path, &Graph::new())?;
+            Ok(format!("created {}", path.display()))
         }
         "add" => {
             let path = arg(args, 1)?;
@@ -247,7 +264,7 @@ fn arg(args: &[String], i: usize) -> Result<String, CliError> {
 fn usage() -> String {
     "df <command> [args]\n\
      commands:\n\
-     \x20 new <file>\n\
+     \x20 new <file[.dfactory]>\n\
      \x20 add <file> <id> <source|filter|transform|ai|sink> <word...>\n\
      \x20 connect <file> <from-id> <to-id>\n\
      \x20 validate <file>\n\

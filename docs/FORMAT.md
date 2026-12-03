@@ -8,6 +8,26 @@ here.
 Reference implementation: `format/` (`datafactory-format` crate). The JSON below is
 what `Graph::to_json` produces.
 
+## Files on disk
+
+The canonical graph is plain JSON — that is the whole point of the format. The
+program's file extension for factory files is **`.dfactory`** (still plain JSON
+inside), exposed as `datafactory_format::FILE_EXTENSION = "dfactory"`. Interfaces
+use it by default:
+
+- `df new <path>` writes `<path>.dfactory` when `<path>` has no extension; an
+  explicit extension is kept as-is. Every other `df` command resolves its factory
+  path the same way, so `df new f && df add f …` works without repeating the
+  extension.
+- The desktop app opens a `.dfactory` file as a factory (parsed as canonical graph
+  JSON), keeps the content sniff for `.json` (parses as a graph => factory tab, else
+  text doc) for backward compatibility, and treats any other extension as a text
+  document. New factories and Save As write `<name>.dfactory` when the chosen path
+  has no extension.
+
+The view sidecar is interface-local, not part of the format: `<file>.view.json`
+(so `foo.dfactory.view.json`). It never enters the canonical graph.
+
 ## Top level
 
 ```json
@@ -106,3 +126,16 @@ derived from this format and are disposable; edits to them do not count.
   were only rejected by the builder API, not by `validate()`.
 - v2 — identity is language-neutral (prompt + tests + examples); implementations are
   a per-target list; duplicate belts are rejected by `validate()` itself.
+
+## Decision log
+
+- 2026-12-03 — `.dfactory` is the program's factory file extension (plain JSON
+  inside), `datafactory_format::FILE_EXTENSION = "dfactory"`. `df new` defaults to
+  it when no extension is given (explicit extensions kept, and all `df` commands
+  resolve extensionless factory paths the same way); the desktop app opens
+  `.dfactory` as a factory by extension, `.json` by content sniff (backward
+  compat), any other extension as a text doc, and writes New/Save As factories to
+  `<name>.dfactory` when the chosen path has no extension. The sidecar stays
+  `<file>.view.json` (`foo.dfactory.view.json`). The format itself is unchanged:
+  still plain JSON, still `format_version: 2` — the extension is a file-naming
+  convention of the interfaces, not a format change.

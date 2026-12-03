@@ -96,13 +96,16 @@ Adding a screen later: new `Entity` + `Render` impl in `app/src/`, opened via
   Unverified AI nodes render BLOCKED and block compile; the inspector says so.
 - Validation: `datafactory_format::validate(&graph)` on demand (Validate button,
   status bar).
-- Files: CLI arg or File → Open… accepts any **file** (a factory iff it parses
-  as a canonical graph JSON, otherwise a text document); File → Open Folder…
+- Files: CLI arg or File → Open… accepts any **file** (see "What opens as what"
+  below for the classification: `.dfactory` by extension, `.json` by content
+  sniff, anything else as text); File → Open Folder…
   (gpui `prompt_for_paths`, directories) opens a **project**. Save = factory:
   `graph.to_json()` to the file + view state to sidecar `<file>.view.json`;
   text doc: write the buffer back. Untitled docs (New, converted) get Save As
-  via the same native path dialog. The sidecar is interface-local and
-  disposable — positions/prefs NEVER enter the canonical graph (invariant 1).
+  via the same native path dialog; a factory saved to a path with no extension
+  is written as `<name>.dfactory` (an explicit extension is kept). The sidecar
+  is interface-local and disposable — positions/prefs NEVER enter the canonical
+  graph (invariant 1).
 - Convert to Factory (text docs): runs the ACP agent (config path set in
   Settings, session-only — agent identity never enters graph or sidecar) and
   opens the resulting graph as an **unsaved** factory tab; nothing is written
@@ -323,10 +326,17 @@ into the view (`FactoryView.model` / `.text`) so all existing editor code keeps
 working; parked tabs hold their full state in `docs`. `scan_tree` builds the
 sidebar.
 
-- **What opens as what:** a file is a **factory iff it parses as a canonical
-  graph JSON** (`Graph::from_json`), otherwise a **text document** — no
-  extension rules; the graph is the source of truth. CLI arg, File → Open…
-  (any file), and tree clicks all go through `Workspace::open_file`. File →
+- **What opens as what:** a `.dfactory` file is a **factory** (parsed as a
+  canonical graph JSON — `datafactory_format::FILE_EXTENSION`); a `.json` file
+  keeps the content sniff for backward compatibility (parses via
+  `Graph::from_json` => factory tab, else text doc); **any other extension (or
+  none) is a text document**. CLI arg, File → Open… (any file), and tree clicks
+  all go through `Workspace::open_file`, which classifies via the pure
+  `classify_file(path, text)` in `model.rs`. Factory files save back to their own
+  path; New / Save As write `<name>.dfactory` when the chosen path has no
+  extension (explicit extensions kept — same rule as `df new`), via the pure
+  `factory_save_path` in `model.rs`. The view sidecar stays `<file>.view.json`
+  (`foo.dfactory.view.json`). File →
   Open Folder… (or a directory CLI arg) opens a **project**: `root` is set and
   the tree sidebar appears.
 - **Project tree** (left sidebar, Zed-style): recursive listing of the folder,
@@ -453,8 +463,8 @@ sidebar.
   curve joints, so belt thickness varied along the cable. Now every segment is
   exactly BELT_W wide and caps fill the joints; caps are round discs in base,
   squares in pixel theme.
-- 2026-12-03 — workspace (see "Workspace"): the app opens any file (factory iff it parses as a
-  canonical graph, else a text document) or a folder as a project (Zed-style tree sidebar +
+- 2026-12-03 — workspace (see "Workspace"): the app opens any file (`.dfactory` = factory;
+  `.json` content-sniffed; anything else text — see the extension entry below) or a folder as a project (Zed-style tree sidebar +
   closable tab bar, tab bar on by default, both toggleable in View/Settings). Dirty-change rules
   copied from Zed: switching tabs never prompts; closing a dirty tab asks via a non-modal inline
   strip. Text docs are editable-lite; "Convert to Factory" runs the ACP agent (config path from
@@ -467,3 +477,10 @@ sidebar.
   processed — the native dialog opened but the file never loaded. Fix: `.detach()` every spawned
   dialog-result task. The CLI-arg path never went through a spawned task, which is why it kept
   working. Same rule for any future async action handler: spawn + `detach()`, never drop.
+- 2026-12-03 — `.dfactory` factory extension (decision logged in docs/FORMAT.md): open
+  classification is by extension first — `.dfactory` => factory (parsed as graph JSON), `.json`
+  => content sniff (backward compat), any other extension (or none) => text — in the pure
+  `classify_file(path, text)`; New / Save As factories are written to `<name>.dfactory` when the
+  chosen path has no extension (`factory_save_path`; explicit extensions kept, same rule as
+  `df new`). Sidecar unchanged: `<file>.view.json` (`foo.dfactory.view.json`). Both functions
+  live in `model.rs` and are unit-tested headless.
