@@ -88,6 +88,8 @@ impl Default for ViewState {
     }
 }
 
+/// Sidecar view-state path: `<file>.view.json` (so `foo.dfactory.view.json`).
+/// Interface-local and disposable — never part of the canonical graph.
 pub fn view_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_string_lossy().into_owned();
     s.push_str(".view.json");
@@ -215,7 +217,7 @@ impl EditorModel {
         let path = self
             .path
             .clone()
-            .ok_or_else(|| "no file path — start the app with a file argument or use Open".to_string())?;
+            .ok_or_else(|| "no file path — open a .dfactory file or use Save As".to_string())?;
         let text = self.graph.to_json().map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
         self.dirty = false;
@@ -235,8 +237,9 @@ impl EditorModel {
     }
 
     /// Save to a specific path (Save As for untitled docs), then behave as saved.
+    /// A path with no extension is written as `<path>.dfactory` (`factory_save_path`).
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
-        self.path = Some(path);
+        self.path = Some(factory_save_path(&path));
         let r = self.save();
         if r.is_ok() {
             self.dirty = false;
@@ -585,14 +588,42 @@ pub fn auto_layout(graph: &Graph) -> BTreeMap<NodeId, Pos> {
 
 /* ---------- workspace: files, folders, tabs (pure, unit-tested) ---------- */
 
-/// What a file opens as: a factory iff it parses as a canonical graph JSON,
-/// otherwise a plain text document. No extension rules — the graph is the
-/// source of truth.
+/// Content sniff, kept for `.json` backward compatibility: a text is a factory
+/// iff it parses as a canonical graph JSON.
 pub fn classify_text(text: &str) -> DocKind {
     if Graph::from_json(text).is_ok() {
         DocKind::Factory
     } else {
         DocKind::Text
+    }
+}
+
+/// What a file opens as, by extension first (docs/FORMAT.md, "Files on disk"):
+/// - `.dfactory` (`datafactory_format::FILE_EXTENSION`) => factory — parsed as
+///   canonical graph JSON by `EditorModel::open`;
+/// - `.json` => content sniff (`classify_text`), for backward compatibility;
+/// - any other extension, or none => text document.
+pub fn classify_file(path: &Path, text: &str) -> DocKind {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case(datafactory_format::FILE_EXTENSION) => {
+            DocKind::Factory
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("json") => classify_text(text),
+        _ => DocKind::Text,
+    }
+}
+
+/// The path a factory is saved to: with no extension, `<path>.dfactory`; an
+/// explicit extension is kept as-is (same rule as `df new`). Idempotent.
+pub fn factory_save_path(path: &Path) -> PathBuf {
+    match path.extension() {
+        Some(ext) if !ext.is_empty() => path.to_path_buf(),
+        _ => {
+            let mut s = path.as_os_str().to_os_string();
+            s.push(".");
+            s.push(datafactory_format::FILE_EXTENSION);
+            PathBuf::from(s)
+        }
     }
 }
 
@@ -723,7 +754,8 @@ impl Workspace {
         self.kinds[i]
     }
 
-    /// Open a file as a document tab (factory iff it parses as a graph).
+    /// Open a file as a document tab (classified by `classify_file`: `.dfactory`
+    /// => factory, `.json` => content sniff, anything else => text).
     /// If the file is already open, just point `active` at it.
     pub fn open_file(&mut self, path: &Path) -> Result<(), String> {
         let text = std::fs::read_to_string(path)
@@ -732,7 +764,7 @@ impl Workspace {
             self.active = i;
             return Ok(());
         }
-        let (doc, kind) = match classify_text(&text) {
+        let (doc, kind) = match classify_file(path, &text) {
             DocKind::Factory => (
                 Doc::Factory(Box::new(EditorModel::open(path)?)),
                 DocKind::Factory,
@@ -1167,6 +1199,112 @@ mod tests {
         assert_eq!(classify_text("fn main() { println!(\"hi\"); }"), DocKind::Text);
         assert_eq!(classify_text(""), DocKind::Text);
         assert_eq!(classify_text("{\"not\": \"a graph\"}"), DocKind::Text);
+    }
+
+    #[test]
+    fn classify_file_extension_rules() {
+        let graph_json = r#"{"format_version":2,"nodes":{},"belts":[]}"#;
+        let p = |name: &str| PathBuf::from(name);
+        // .dfactory => factory by extension (parsed as graph JSON on open)
+        assert_eq!(classify_file(&p("a.dfactory"), graph_json), DocKind::Factory);
+        assert_eq!(classify_file(&p("a.DFACTORY"), graph_json), DocKind::Factory);
+        // .json => content sniff (backward compatibility)
+        assert_eq!(classify_file(&p("b.json"), graph_json), DocKind::Factory);
+        assert_eq!(classify_file(&p("c.json"), "not json"), DocKind::Text);
+        assert_eq!(classify_file(&p("d.JSON"), graph_json), DocKind::Factory);
+        // any other extension, or none => text, even with graph-looking content
+        assert_eq!(classify_file(&p("e.txt"), graph_json), DocKind::Text);
+        assert_eq!(classify_file(&p("f.rs"), graph_json), DocKind::Text);
+        assert_eq!(classify_file(&p("noext"), graph_json), DocKind::Text);
+    }
+
+    #[test]
+    fn factory_save_path_and_view_path_naming() {
+        assert_eq!(
+            factory_save_path(Path::new("/x/demo")),
+            PathBuf::from("/x/demo.dfactory")
+        );
+        // explicit extensions kept; idempotent
+        assert_eq!(
+            factory_save_path(Path::new("/x/demo.dfactory")),
+            PathBuf::from("/x/demo.dfactory")
+        );
+        assert_eq!(
+            factory_save_path(Path::new("/x/demo.json")),
+            PathBuf::from("/x/demo.json")
+        );
+        let once = factory_save_path(Path::new("/x/demo"));
+        assert_eq!(factory_save_path(&once), once);
+        // sidecar stays <file>.view.json, so foo.dfactory.view.json
+        assert_eq!(
+            view_path(Path::new("/x/demo.dfactory")),
+            PathBuf::from("/x/demo.dfactory.view.json")
+        );
+        assert_eq!(
+            view_path(Path::new("/x/demo.json")),
+            PathBuf::from("/x/demo.json.view.json")
+        );
+    }
+
+    #[test]
+    fn save_as_extensionless_writes_dfactory_plus_sidecar() {
+        let d = test_dir("saveas");
+        let target = d.join("demo"); // no extension
+        let mut m = EditorModel::new_empty();
+        m.stamp(NodeKind::Source, 10.0, 10.0);
+        m.save_as(target.clone()).unwrap();
+        let written = d.join("demo.dfactory");
+        assert!(written.exists(), "factory must be written as demo.dfactory");
+        assert!(!target.exists(), "extensionless path must not be written");
+        assert_eq!(m.path.as_deref(), Some(written.as_path()));
+        assert!(view_path(&written).exists(), "sidecar demo.dfactory.view.json");
+        let raw = std::fs::read_to_string(&written).unwrap();
+        assert!(raw.contains("format_version"));
+        // reopening the .dfactory classifies as a factory
+        let mut ws = Workspace::new();
+        ws.open_file(&written).unwrap();
+        assert_eq!(ws.kind(0), DocKind::Factory);
+        // an explicit extension is kept as-is
+        let t2 = d.join("named.json");
+        let mut m2 = EditorModel::new_empty();
+        m2.save_as(t2.clone()).unwrap();
+        assert!(t2.exists());
+        assert!(!d.join("named.json.dfactory").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn workspace_open_file_classifies_by_extension() {
+        let d = test_dir("classify");
+        let graph_json = r#"{"format_version":2,"nodes":{},"belts":[]}"#;
+        let f_df = d.join("a.dfactory");
+        let f_json_graph = d.join("b.json");
+        let f_json_text = d.join("c.json");
+        let f_txt_graph = d.join("d.txt");
+        let f_noext = d.join("e");
+        std::fs::write(&f_df, graph_json).unwrap();
+        std::fs::write(&f_json_graph, graph_json).unwrap();
+        std::fs::write(&f_json_text, "just text").unwrap();
+        std::fs::write(&f_txt_graph, graph_json).unwrap(); // graph content, wrong extension
+        std::fs::write(&f_noext, graph_json).unwrap(); // graph content, no extension
+        let mut ws = Workspace::new();
+        ws.open_file(&f_df).unwrap();
+        ws.open_file(&f_json_graph).unwrap();
+        ws.open_file(&f_json_text).unwrap();
+        ws.open_file(&f_txt_graph).unwrap();
+        ws.open_file(&f_noext).unwrap();
+        let kinds: Vec<DocKind> = (0..ws.docs.len()).map(|i| ws.kind(i)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                DocKind::Factory, // .dfactory
+                DocKind::Factory, // .json sniffed as graph
+                DocKind::Text,    // .json sniffed as text
+                DocKind::Text,    // .txt
+                DocKind::Text,    // no extension
+            ]
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

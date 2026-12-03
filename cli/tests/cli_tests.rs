@@ -105,3 +105,53 @@ fn unknown_command_shows_usage() {
     let out = run_command(&["frobnicate".to_string()]);
     assert!(matches!(out, Err(datafactory_cli::CliError::Usage(_))));
 }
+
+#[test]
+fn factory_path_appends_dfactory_only_when_extension_missing() {
+    use std::path::Path;
+    assert_eq!(
+        datafactory_cli::factory_path(Path::new("/tmp/x/f")),
+        Path::new("/tmp/x/f.dfactory")
+    );
+    // explicit extensions are kept as-is
+    assert_eq!(
+        datafactory_cli::factory_path(Path::new("/tmp/x/f.json")),
+        Path::new("/tmp/x/f.json")
+    );
+    assert_eq!(
+        datafactory_cli::factory_path(Path::new("/tmp/x/f.dfactory")),
+        Path::new("/tmp/x/f.dfactory")
+    );
+    // idempotent
+    let once = datafactory_cli::factory_path(Path::new("/tmp/x/f"));
+    assert_eq!(datafactory_cli::factory_path(&once), once);
+}
+
+#[test]
+fn new_without_extension_writes_dfactory_and_commands_resolve_it() {
+    let base = tmpfile("plain"); // no extension
+    let _ = std::fs::remove_file(&base);
+    let dfactory = format!("{base}.dfactory");
+    let _ = std::fs::remove_file(&dfactory);
+    let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let out = c(&["new", &base]).unwrap();
+    assert!(out.contains(".dfactory"), "output should name the created file: {out}");
+    assert!(std::path::Path::new(&dfactory).exists(), "expected {dfactory}");
+    assert!(!std::path::Path::new(&base).exists(), "extensionless file must not be created");
+    // follow-up commands resolve the same extensionless path to the .dfactory file
+    assert!(c(&["add", &base, "src", "source", "read rows"]).is_ok());
+    assert_eq!(c(&["validate", &base]).unwrap(), "valid");
+    let _ = std::fs::remove_file(&dfactory);
+}
+
+#[test]
+fn new_with_explicit_extension_keeps_it() {
+    let f = tmpfile("keep.json");
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(format!("{f}.dfactory"));
+    let out = run_command(&["new".to_string(), f.clone()]).unwrap();
+    assert_eq!(out, format!("created {f}"));
+    assert!(std::path::Path::new(&f).exists());
+    assert!(!std::path::Path::new(&format!("{f}.dfactory")).exists());
+    let _ = std::fs::remove_file(&f);
+}
