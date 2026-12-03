@@ -1751,15 +1751,19 @@ impl Render for FactoryView {
         let root = bind!(root, SnapToGridOff, do_set_snap, false);
         let root = bind!(root, About, do_about);
 
-        let mut root = root;
-        root = root
-            // custom titlebar (window chrome) above the menu/chip bar — docs/UI.md "Titlebar"
-            .child(crate::titlebar::render(
-                th,
-                &format!("{}{}", self.active_doc_name(), if self.active_dirty() { " *" } else { "" }),
-                window.is_maximized(),
-            ))
-            .child(topbar)
+        /* ----- everything below the top bar -----
+           One relative column (same layout as before) so an open menu can lay a
+           click-away backdrop over the tab strip / stage / panels / status bar.
+           The top bar stays OUTSIDE it, so the menu buttons keep taking clicks:
+           another menu switches to it, the open one closes it. The dropdown
+           panels are root children added after this container, so they paint
+           above the backdrop and their items keep working. */
+        let mut below_topbar = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .child(tab_strip)
             .child(confirm_strip)
             .child(
@@ -1774,6 +1778,38 @@ impl Render for FactoryView {
             )
             .child(output_panel)
             .child(status_bar);
+        if self.menu_open.is_some() {
+            // Menu dismissal (docs/UI.md "Menus & settings"): any click below the
+            // top bar closes the dropdown. `occlude` keeps that click from also
+            // reaching the stage/panels under the backdrop, and the dropdown
+            // panels occlude in turn so their items still get the click.
+            let this_backdrop = this.clone();
+            below_topbar = below_topbar.child(
+                div()
+                    .id(ElementId::Name("menu-backdrop".into()))
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        this_backdrop.update(cx, |v, cx| {
+                            v.menu_open = None;
+                            v.sub_open = None;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        let mut root = root;
+        root = root
+            // custom titlebar (window chrome) above the menu/chip bar — docs/UI.md "Titlebar"
+            .child(crate::titlebar::render(
+                th,
+                &format!("{}{}", self.active_doc_name(), if self.active_dirty() { " *" } else { "" }),
+                window.is_maximized(),
+            ))
+            .child(topbar)
+            .child(below_topbar);
         for d in dropdowns {
             root = root.child(d);
         }
@@ -1840,7 +1876,10 @@ impl FactoryView {
             .bg(rgba(th.panel))
             .border_1()
             .border_color(rgba(th.border_strong))
-            .rounded(rad(th, 0.375));
+            .rounded(rad(th, 0.375))
+            // In front of the click-away backdrop (render): block the mouse so a
+            // click on an item is not also seen by the backdrop as a dismissal.
+            .occlude();
         for (j, item) in items.iter().enumerate() {
             match item {
                 SpecItem::Sep => {
