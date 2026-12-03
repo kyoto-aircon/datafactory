@@ -1,0 +1,63 @@
+name: Release
+
+# On a version tag (v*) this builds the desktop app + CLI + MCP server in
+# release mode on all three OSes and attaches per-OS archives to the GitHub
+# release. workflow_dispatch runs the build/package only (no upload), so it
+# can be smoke-tested without creating a release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: datafactory-windows-x86_64.zip
+            exe: .exe
+          - os: macos-latest
+            artifact: datafactory-macos-aarch64.zip
+            exe: ""
+          - os: ubuntu-latest
+            artifact: datafactory-linux-x86_64.tar.gz
+            exe: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux system deps for gpui
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libxkbcommon-dev \
+            xorg-dev libxcb1-dev libxcb-composite0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcb-image0-dev libxcb-keysyms1-dev libasound2-dev libxkbcommon-x11-dev
+      - name: Build release binaries
+        run: cargo build --release -p datafactory-app -p datafactory-cli -p datafactory-mcp
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/release/datafactory${{ matrix.exe }}" dist/
+          cp "target/release/df${{ matrix.exe }}" dist/
+          cp "target/release/df-mcp${{ matrix.exe }}" dist/
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            # bsdtar on the windows runner: -a picks zip from the extension
+            tar -a -c -f "${{ matrix.artifact }}" -C dist .
+          else
+            tar -czf "${{ matrix.artifact }}" -C dist .
+          fi
+          ls -la "${{ matrix.artifact }}"
+      - name: Upload to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact }}
