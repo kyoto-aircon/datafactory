@@ -162,7 +162,7 @@ What we ship:
 - **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
   Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
   (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
-  Project Tree, Tab Bar, Theme ▸, Natural Scrolling ▸, Snap to Grid ▸),
+  Project Tree, Tab Bar, Theme ▸, Snap to Grid ▸),
   Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
   Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
   without measuring; dropdowns are painted last (gpui 0.2.2 has no z-index — paint
@@ -206,8 +206,9 @@ What we ship:
   (`defaults read -g com.apple.swipescrolldirection`, absent key = macOS default =
   natural on); on Windows/Linux there is no user-facing wheel-direction preference,
   so system = off (traditional). Persisted in the sidecar as `natural_scroll`
-  (`null` = system); menu-only entry (View → Natural Scrolling ▸), no keybind —
-  plain keys type into words.
+  (`null` = system); Settings panel only (the "Natural scrolling (stage wheel)"
+  chips) — the preference has no View-menu entry and no keybind, since it is a
+  preference, not a view command (plain keys type into words).
 
 ## Themes
 
@@ -482,7 +483,8 @@ sidebar.
 - 2026-12-03 — natural scrolling: tri-state `natural_scroll` in the sidecar
   (`null` = system, the default; macOS reads `com.apple.swipescrolldirection`, other
   OSes fall back to traditional/off). It flips the sign of the wheel delta in the
-  stage zoom handler. Settings chips + View → Natural Scrolling ▸, menu-only.
+  stage zoom handler. Settings chips only — a View → Natural Scrolling ▸ submenu
+  shipped at first but was dropped (see the last entry in this log).
 - 2026-12-03 — themes (see "Themes"): all UI colors moved from hardcoded `rgb(0x…)` in `ui.rs`
   into `app/src/theme.rs` as pure data (`ThemeId` + `Theme`). **Base** = the prototype-anchored
   palette, zero decoration; **Pixel** = rebased.gitlab.com-inspired and is the **default** —
@@ -611,3 +613,9 @@ sidebar.
      connections read as a tree. The expand/collapse chevron stays the ASCII
      `v` / `>`. All colors come from theme tokens, so it works in Base / Pixel /
      Blueprint unchanged.
+- 2026-12-03 — natural scrolling left the View menu: the `Natural Scrolling ▸`
+  submenu is gone from `menu_specs()`, so the Settings panel chips are the only
+  place to change it. The preference is stage input behaviour, not a view command,
+  and the View menu only grew a second settings submenu for Theme; the
+  `NaturalScrollSystem/On/Off` actions and their Settings chips are unchanged
+  (still no keybind).
