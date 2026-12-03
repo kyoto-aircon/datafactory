@@ -2,6 +2,7 @@
 name = "datafactory-compilers"
 version = "0.1.0-alpha"
 edition = "2021"
+license = "MIT"
 description = "Deterministic compilers from the canonical graph format to target languages. Pure functions of the graph; no AI in this path."
 
 [dependencies]
