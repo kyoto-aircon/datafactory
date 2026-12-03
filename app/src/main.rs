@@ -11,6 +11,7 @@ mod icons;
 mod logging;
 mod model;
 mod theme;
+mod titlebar;
 mod ui;
 
 use gpui::*;
@@ -29,9 +30,17 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Linux only (ignored on macOS/Windows): ask the compositor for
+                // client-side decorations so the system titlebar goes away.
+                window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("DataFactory".into()),
-                    ..Default::default()
+                    // macOS: transparent, title-hidden titlebar with full-size
+                    // content view; Windows: gpui's hide_title_bar (no caption,
+                    // client area over the frame, resize border kept).
+                    appears_transparent: true,
+                    // macOS only: keep the native traffic lights at 9px/9px.
+                    traffic_light_position: Some(point(px(9.0), px(9.0))),
                 }),
                 ..Default::default()
             },

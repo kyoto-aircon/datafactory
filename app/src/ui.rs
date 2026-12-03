@@ -1584,6 +1584,12 @@ impl Render for FactoryView {
 
         let mut root = root;
         root = root
+            // custom titlebar (window chrome) above the menu/chip bar — docs/UI.md "Titlebar"
+            .child(crate::titlebar::render(
+                th,
+                &format!("{}{}", self.active_doc_name(), if self.active_dirty() { " *" } else { "" }),
+                window.is_maximized(),
+            ))
             .child(topbar)
             .child(tab_strip)
             .child(confirm_strip)
