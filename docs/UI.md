@@ -185,14 +185,21 @@ What we ship:
   `show_inspector`); whether the panel is open, the tab bar/tree toggles, the
   font-editing buffer, and the agent-config path are session state.
 - **Updates:** in-app update checking lives in `app/src/updates.rs` (std-only: `curl`
-  fetches the GitHub `releases/latest` API, serde_json parses it — no new deps).
+  fetches the GitHub releases API, serde_json parses it — no new deps).
   Settings has an **Updates** section with a "Check on start-up" toggle, a
-  "Check now" chip, and the last check result. The toggle is APP-GLOBAL config
+  "Check now" chip, the update CHANNEL ("Releases only (default)" vs
+  "Per commit (nightly)"), and the last check result. The toggle and channel are
+  APP-GLOBAL config
   (`config.json` in the app data dir — `%LOCALAPPDATA%\DataFactory` on Windows,
   `~/Library/Application Support/DataFactory` on macOS, `$XDG_CONFIG_HOME/DataFactory`
-  on Linux), never in a sidecar or the graph. When the check (on start-up if the
-  toggle is on, or via "Check now") finds a newer release, the titlebar shows the
-  Update button. Clicking it: if any open document is dirty, an inline confirm strip
+  on Linux), never in a sidecar or the graph. The channel picks the upstream:
+  `release` queries `releases/latest` (numbered releases published by the
+  tag-triggered release workflow, compared semver-ish against `CARGO_PKG_VERSION`);
+  `nightly` queries the rolling `nightly` release built per commit on main and
+  compares its name (set by CI to the short commit SHA) against the build's
+  embedded commit (`DATAFACTORY_GIT_SHA` from app/build.rs). When the check (on
+  start-up if the toggle is on, or via "Check now") finds something newer, the
+  titlebar shows the Update button. Clicking it: if any open document is dirty, an inline confirm strip
   (same pattern as the tab close confirm — never a modal) asks "save N unsaved files
   first?" with **Save & Update** / **Cancel** — Cancel (or an unsaved untitled doc
   that can't be auto-saved) cancels the update. Applying an update depends on the

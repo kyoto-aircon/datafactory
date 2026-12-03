@@ -260,17 +260,18 @@ impl FactoryView {
 
     /// Startup hook (called from main.rs): honor the Settings toggle.
     pub fn check_on_startup(this: &Entity<Self>, cx: &mut App) {
-        if this.read(cx).app_config.check_for_updates_on_startup {
-            Self::spawn_update_check(this.clone(), cx);
+        let cfg = this.read(cx).app_config.clone();
+        if cfg.check_for_updates_on_startup {
+            Self::spawn_update_check(this.clone(), cfg.update_channel, cx);
         }
     }
 
-    /// Run the GitHub release check off the UI thread, then record the result.
-    fn spawn_update_check(this: Entity<Self>, cx: &mut App) {
+    /// Run the update check for the given channel off the UI thread.
+    fn spawn_update_check(this: Entity<Self>, channel: updates::UpdateChannel, cx: &mut App) {
         cx.spawn(async move |cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { updates::check_for_update() })
+                .spawn(async move { updates::check_for_update(channel) })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 match result {
@@ -294,8 +295,20 @@ impl FactoryView {
     /// Settings "Check now" chip.
     fn do_check_for_updates(&mut self, cx: &mut Context<Self>) {
         self.update_status = "checking for updates…".to_string();
+        let channel = self.app_config.update_channel;
         let this = cx.entity().clone();
-        Self::spawn_update_check(this, cx);
+        Self::spawn_update_check(this, channel, cx);
+    }
+
+    /// Settings update-channel chips (app-global config): numbered releases only
+    /// (default) vs the rolling per-commit `nightly` release.
+    fn do_set_update_channel(&mut self, ch: updates::UpdateChannel) {
+        self.app_config.update_channel = ch;
+        self.update_available = None;
+        self.model.status = match updates::save_config(&self.app_config) {
+            Ok(()) => format!("update channel: {}", ch.label()),
+            Err(e) => format!("could not save config: {e}"),
+        };
     }
 
     /// Settings "check for updates on start-up" toggle (app-global config).
@@ -2708,6 +2721,23 @@ impl FactoryView {
                 })
                 .into_any_element(),
             ]));
+        let channel_chips: Vec<AnyElement> = [updates::UpdateChannel::Release, updates::UpdateChannel::Nightly]
+            .iter()
+            .map(|ch| {
+                let ch = *ch;
+                Self::chip(
+                    this,
+                    th,
+                    fs,
+                    &format!("set-channel-{:?}", ch).to_lowercase(),
+                    ch.label(),
+                    self.app_config.update_channel == ch,
+                    move |v, _| v.do_set_update_channel(ch),
+                )
+                .into_any_element()
+            })
+            .collect();
+        p = p.child(Self::row(channel_chips));
         if !self.update_status.is_empty() {
             p = p.child(
                 div()

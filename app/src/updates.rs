@@ -26,6 +26,10 @@ pub const REPO: &str = "kyoto-aircon/datafactory";
 pub const SCOOP_PACKAGE: &str = "datafactory";
 /// The running build's version (app/Cargo.toml).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The running build's commit, embedded at compile time by app/build.rs
+/// (`git rev-parse --short HEAD`, "unknown" outside a git checkout). Used by
+/// the per-commit ("nightly") update channel.
+pub const GIT_SHA: &str = env!("DATAFACTORY_GIT_SHA");
 
 fn default_true() -> bool {
     true
@@ -35,16 +39,43 @@ fn default_true() -> bool {
 
 /// App-global config. NOT per-document — stored in the app data dir, never in
 /// a sidecar or the graph.
+/// Which upstream to track: numbered GitHub releases (default, vetted) or the
+/// rolling per-commit `nightly` release built by CI on every push to main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Release,
+    Nightly,
+}
+
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        UpdateChannel::Release
+    }
+}
+
+impl UpdateChannel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            UpdateChannel::Release => "Releases only (default)",
+            UpdateChannel::Nightly => "Per commit (nightly)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_true")]
     pub check_for_updates_on_startup: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
             check_for_updates_on_startup: true,
+            update_channel: UpdateChannel::default(),
         }
     }
 }
@@ -142,8 +173,14 @@ pub struct UpdateInfo {
     pub asset_name: Option<String>,
 }
 
-pub fn api_latest_release_url() -> String {
-    format!("https://api.github.com/repos/{REPO}/releases/latest")
+/// GitHub API URL for the channel's release: `releases/latest` for numbered
+/// releases (the release workflow marks them `make_latest`), or the rolling
+/// `nightly` release (built per commit by CI) for the per-commit channel.
+pub fn release_api_url(channel: UpdateChannel) -> String {
+    match channel {
+        UpdateChannel::Release => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        UpdateChannel::Nightly => format!("https://api.github.com/repos/{REPO}/releases/tags/nightly"),
+    }
 }
 
 /// Strip a leading `v`/`V` from a release tag.
@@ -256,8 +293,45 @@ pub fn parse_latest_release(json: &str, current: &str) -> Result<Option<UpdateIn
     }))
 }
 
-/// Fetch the latest release JSON via curl (Windows 10+/macOS/Linux all ship it).
-fn fetch_latest_release_json() -> Result<String, String> {
+/// Nightly channel: the rolling `nightly` release's NAME is set by CI to the
+/// short commit SHA it was built from. An update is available when that SHA
+/// differs from the running build's embedded `GIT_SHA`.
+pub fn parse_nightly_release(json: &str, current_sha: &str) -> Result<Option<UpdateInfo>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("parse GitHub response: {e}"))?;
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or_else(|| "release has no tag_name".to_string())?;
+    let name = v["name"].as_str().unwrap_or("").trim();
+    let sha = short_sha(name).unwrap_or_else(|| version_of_tag(tag));
+    let html_url = v["html_url"].as_str().unwrap_or("").to_string();
+    let (asset_name, asset_url) = pick_asset(&v["assets"], std::env::consts::OS, std::env::consts::ARCH)
+        .map(|(n, u)| (Some(n), Some(u)))
+        .unwrap_or((None, None));
+    if sha == current_sha {
+        return Ok(None);
+    }
+    Ok(Some(UpdateInfo {
+        tag: tag.to_string(),
+        version: format!("{tag} ({sha})"),
+        html_url,
+        asset_url,
+        asset_name,
+    }))
+}
+
+/// Extract a short commit SHA from a string like "nightly (abc1234)" or "abc1234".
+fn short_sha(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.len() >= 7 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(t[..7].to_string())
+    } else {
+        None
+    }
+}
+
+/// Fetch the channel's release JSON via curl (Windows 10+/macOS/Linux all ship it).
+fn fetch_release_json(channel: UpdateChannel) -> Result<String, String> {
     let out = Command::new("curl")
         .args([
             "-fsSL",
@@ -267,7 +341,7 @@ fn fetch_latest_release_json() -> Result<String, String> {
             "Accept: application/vnd.github+json",
             "-H",
             &format!("User-Agent: datafactory/{CURRENT_VERSION}"),
-            &api_latest_release_url(),
+            &release_api_url(channel),
         ])
         .output()
         .map_err(|e| format!("run curl (is it on PATH?): {e}"))?;
@@ -277,9 +351,13 @@ fn fetch_latest_release_json() -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("decode GitHub response: {e}"))
 }
 
-/// Check GitHub for a release newer than the running build.
-pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
-    parse_latest_release(&fetch_latest_release_json()?, CURRENT_VERSION)
+/// Check the configured channel for something newer than the running build.
+pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
+    let json = fetch_release_json(channel)?;
+    match channel {
+        UpdateChannel::Release => parse_latest_release(&json, CURRENT_VERSION),
+        UpdateChannel::Nightly => parse_nightly_release(&json, GIT_SHA),
+    }
 }
 
 /* ---------- applying an update ---------- */
@@ -506,7 +584,46 @@ mod tests {
         assert!(cfg.check_for_updates_on_startup);
         let text = serde_json::to_string(&cfg).unwrap();
         assert!(serde_json::from_str::<AppConfig>(&text).unwrap().check_for_updates_on_startup);
-        // old/empty configs load with the default (on)
-        assert!(serde_json::from_str::<AppConfig>("{}").unwrap().check_for_updates_on_startup);
+        // old/empty configs load with the defaults (on, release channel)
+        let old = serde_json::from_str::<AppConfig>("{}").unwrap();
+        assert!(old.check_for_updates_on_startup);
+        assert_eq!(old.update_channel, UpdateChannel::Release);
+    }
+
+    #[test]
+    fn update_channel_roundtrips_and_labels() {
+        assert_eq!(serde_json::from_str::<UpdateChannel>("\"release\"").unwrap(), UpdateChannel::Release);
+        assert_eq!(serde_json::from_str::<UpdateChannel>("\"nightly\"").unwrap(), UpdateChannel::Nightly);
+        assert_eq!(UpdateChannel::Nightly.label(), "Per commit (nightly)");
+        assert_eq!(UpdateChannel::Release.label(), "Releases only (default)");
+    }
+
+    #[test]
+    fn release_api_url_matches_channel() {
+        assert!(release_api_url(UpdateChannel::Release).ends_with("/releases/latest"));
+        assert!(release_api_url(UpdateChannel::Nightly).ends_with("/releases/tags/nightly"));
+    }
+
+    #[test]
+    fn parse_nightly_release_detects_new_commit_only() {
+        let json = serde_json::json!({
+            "tag_name": "nightly",
+            "name": "abc1234",
+            "html_url": "https://example.test/releases/nightly",
+            "assets": [
+                {"name": "datafactory-linux-x86_64", "browser_download_url": "u-linux"}
+            ]
+        })
+        .to_string();
+        // same commit as the running build -> no update
+        assert!(parse_nightly_release(&json, "abc1234").unwrap().is_none());
+        // newer commit -> update, version carries the SHA
+        let info = parse_nightly_release(&json, "def5678").unwrap().unwrap();
+        assert_eq!(info.tag, "nightly");
+        assert_eq!(info.version, "nightly (abc1234)");
+        // non-SHA release name falls back to the tag as the version marker
+        let json2 = json.replace("\"abc1234\"", "\"nightly build\"");
+        let info2 = parse_nightly_release(&json2, "abc1234").unwrap().unwrap();
+        assert_eq!(info2.version, "nightly (nightly)");
     }
 }
