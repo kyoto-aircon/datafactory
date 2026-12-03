@@ -1,6 +1,8 @@
 name: Nightly (per-commit)
 
-# Rolling per-commit builds of main, published as the `nightly` release. The
+# Rolling per-commit builds of main (the "0.1.y.x" nightly line in
+# docs/VERSIONING.md — no version bump; x is the commit count since the last
+# full release), published as the `nightly` release. The
 # app's "Per commit (nightly)" update channel polls releases/tags/nightly and
 # compares the release NAME (set here to the short commit SHA) against the
 # running build's embedded commit SHA — so the title MUST stay the short SHA.

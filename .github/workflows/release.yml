@@ -1,8 +1,9 @@
 name: Release
 
-# Automatic numbered releases: pushing a tag `vX.Y.Z` cross-builds the app and
-# publishes a GitHub release marked "latest" — the endpoint the app's "Releases
-# only" update channel polls (releases/latest). Asset names are a contract with
+# Automatic numbered releases (see docs/VERSIONING.md): pushing a tag `vX.Y.Z`
+# that matches the workspace version cross-builds the app and publishes a
+# GitHub release marked "latest" — the endpoint the app's "Releases only"
+# update channel polls (releases/latest). Asset names are a contract with
 # app/src/updates.rs `pick_asset`: they must contain the OS keyword
 # (windows/macos/linux), the arch keyword (x86_64/aarch64), and end in .exe on
 # Windows.
@@ -64,6 +65,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Guard — tag must equal the workspace version (docs/VERSIONING.md)
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(grep -m1 '^version' app/Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          if [ "$tag" != "$ver" ]; then
+            echo "tag $GITHUB_REF_NAME does not match app version $ver — see docs/VERSIONING.md"
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           pattern: datafactory-*
