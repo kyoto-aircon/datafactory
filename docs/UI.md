@@ -23,12 +23,14 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
-| `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / stage / right panel (settings or inspector) / output / status bar. Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
+| `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / main row (tree \| stage \| right panel, with drag splitters) / output panel / status bar. Every pane has a header with an `x` close control and is resizable by its splitter (see "Panels"). Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 | `app/src/titlebar.rs` | Custom titlebar (see "Titlebar"): app name + active doc left, minimize/maximize/close right, per-OS drag. Colors from `theme.rs` only; glyphs drawn in code on a canvas (no emoji, no new assets) |
 
 Screen layout (top to bottom): **custom titlebar** (window chrome, see "Titlebar") →
 **one top bar** (menus + action chips, see below) →
-main row (stage flex-1 + right panel) → output panel (toggle) → status bar.
+main row (project tree | drag splitter | stage flex-1 | drag splitter | right panel) →
+drag splitter → output panel (toggle) → status bar. Pane sizes, clamps and the
+close/reopen rules live in "Panels".
 No hint bar — keybinds live in the menus, mouse hints live in the status bar.
 
 ## Titlebar (custom window chrome)
@@ -174,12 +176,15 @@ What we ship:
   opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
   About. Holds: theme, UI scale stepper, font-size stepper, font pickers +
   "Theme fonts" switch, natural scrolling, compile target,
-  panel toggles, stage reset, snap-to-grid, tab bar / project tree toggles,
-  agent-config path (session-only), About block. Persisted per factory in
+  snap-to-grid, tab bar / project tree toggles,
+  agent-config path (session-only), About block. **No panel section** — pane
+  visibility and Reset Stage View are View-menu commands, not preferences (see
+  "Panels"). Persisted per factory in
   the sidecar (`theme`, `ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
   `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
-  `show_inspector`); whether the panel is open, the tab bar/tree toggles, the
-  font-editing buffer, and the agent-config path are session state.
+  `show_inspector`, `right_panel_w`, `output_h`); whether the panel is open, the
+  tab bar/tree toggles, the tree width, the font-editing buffer, and the
+  agent-config path are session state.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
@@ -208,6 +213,41 @@ What we ship:
   so system = off (traditional). Persisted in the sidecar as `natural_scroll`
   (`null` = system); menu-only entry (View → Natural Scrolling ▸), no keybind —
   plain keys type into words.
+
+## Panels (resize, close, reopen)
+
+Workspace panes are user-sized and individually closable. Layout is a **view**
+concern, so pane visibility lives in the View menu, never in Settings (Settings
+holds preferences only).
+
+| Pane | Splitter (drag) | Size field | Default | Clamp | Persisted |
+|---|---|---|---|---|---|
+| Project tree (left) | its right edge, left/right | `Workspace.tree_w` | 13.0 rem | 8–30 rem | session only |
+| Right panel (settings / inspector) | its left edge, left/right | `EditorModel.right_panel_w` | 18.75 rem | 12–40 rem | sidecar |
+| Output panel (bottom) | its top edge, up/down | `EditorModel.output_h` | 11.25 rem | 4–30 rem | sidecar |
+
+- **Splitters** are 5px `rems(0.3125)` bands on the pane edge — invisible at
+  rest, accent on hover, `CursorStyle::ResizeLeftRight` /
+  `ResizeUpDown`. Only the mouse-DOWN runs on the splitter; the resize itself
+  runs in the ROOT-level mouse-move / mouse-up handlers (`on_pane_resize_move` /
+  `end_resize` in `ui.rs`), so the stage's own pan / move / zoom handlers are
+  untouched. Sizes are stored in rem and the drag delta is converted px → rem
+  per move, so `ui_scale` keeps working. Every move is clamped by the pure
+  `clamp_panel_w` / `clamp_output_h` / `clamp_tree_w` in `model.rs`, and the same
+  clamps run when a sidecar loads — a stale or hand-edited sidecar can never
+  leave a pane unusable.
+- **Pane headers**: one small header row per pane — title left, `x` right. The
+  `x` calls the same `do_settings` / `do_toggle_inspector` / `do_toggle_output` /
+  `do_toggle_tree` handler the View menu and the top-bar chips use, so every
+  entry point stays in sync (menu, chip, and pane `x` cannot drift). Panes come back from the View menu (Toggle Output
+  Panel / Toggle Inspector / Project Tree / Tab Bar); the settings pane comes
+  back from Edit → Settings… or the Settings chip.
+- **Content autosizes to the pane** instead of clipping: settings rows
+  `flex_wrap`, inspector and output text wrap inside the pane width and scroll
+  vertically, tree rows ellipsize (`.truncate()`). No fixed inner `rem` widths
+  that would clip; every size stays rem-based.
+- Sidecar keys are additive: sidecars written before these fields existed load
+  the defaults (18.75 / 11.25 rem).
 
 ## Themes
 
@@ -288,6 +328,8 @@ Component inventory (all in `app/src/ui.rs`):
 | belt | painted in belts canvas as **constant-width segment quads + joint caps** (round caps in base, square caps in pixel) over a bezier (base) / 8-unit-stepped (pixel) centerline — never a miter offset polygon, which pinches at joints | one per graph belt |
 | grid | painted lines at cell corners with adaptive step + one uniform dot per corner in EVERY theme (`grid`/`dot` tokens — clearly visible, subtle); pixel theme additionally paints the faint dithered beam backdrop at 4× cells underneath | stage background |
 | cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
+| pane header | one row: pane title left (muted bold, truncates), `x` `chip` right; hairline `border_soft` under it | tree, settings, inspector, output panes |
+| splitter | 5px `rems(0.3125)` pane-edge band, `th.bg` at rest / `th.accent` on hover, resize cursor; mouse-down starts the root-level resize drag | tree \| stage, stage \| right panel, main row \| output |
 
 ## Conventions
 
@@ -357,7 +399,7 @@ Rules:
 ## Workspace (files, folders, tabs)
 
 Model (all pure, in `model.rs`): `Workspace { root, docs, kinds, active,
-show_tree, show_tabs, expanded, agent_config }`; `Doc::Factory(EditorModel) |
+show_tree, show_tabs, tree_w, expanded, agent_config }`; `Doc::Factory(EditorModel) |
 Doc::Text(TextDoc) | Doc::Active` — the active tab's live state is checked out
 into the view (`FactoryView.model` / `.text`) so all existing editor code keeps
 working; parked tabs hold their full state in `docs`. `scan_tree` builds the
@@ -386,7 +428,8 @@ sidebar.
   guide per ancestor depth (left-border segment divs in `border_soft`), so
   parent→child connections read as a tree. The expand/collapse chevron stays the
   ASCII `v` / `>`. Toggle: View → Project Tree or Settings; only shown when a
-  project is open.
+  project is open. Width is session-only (`Workspace.tree_w`, drag the splitter
+  on its right edge — see "Panels").
 
 - **Unsaved changes (copied from Zed):** switching tabs NEVER prompts — a dirty
   document stays open with its `*`. Closing a dirty tab asks via a **non-modal
@@ -611,3 +654,18 @@ sidebar.
      connections read as a tree. The expand/collapse chevron stays the ASCII
      `v` / `>`. All colors come from theme tokens, so it works in Base / Pixel /
      Blueprint unchanged.
+- 2026-12-03 — resizable, closable panes (see "Panels"): every workspace pane got a
+  drag **splitter** (tree | stage, stage | right panel, main row | output) and a
+  **pane header** with an `x` close control. The Settings "Panels" section (Output /
+  Inspector chips + Reset stage view) was **deleted**: pane visibility is a view
+  command, not a preference, so the View menu (Toggle Output Panel / Toggle
+  Inspector / Project Tree / Tab Bar) is the single place panes come back, and the
+  `x` dispatches the same `do_*` toggle. Sizes stay rem-based so `ui_scale` keeps
+  working: right panel width and output height are new sidecar fields
+  (`right_panel_w` default 18.75 clamped 12–40, `output_h` default 11.25 clamped
+  4–30, both clamped on load too), the tree width is session-only
+  (`Workspace.tree_w`, 13.0, clamped 8–30). Only the mouse-down runs on the
+  splitter — the resize runs in ROOT-level move/up handlers, so the stage's own
+  pan / move / zoom handlers are untouched. Pane content now autosizes instead of
+  clipping: settings rows `flex_wrap`, inspector/output text wraps + scrolls, tree
+  rows ellipsize, inner fixed `rem` widths removed.
