@@ -26,6 +26,18 @@ pub const MIN_UI_SCALE: f32 = 0.5;
 pub const MAX_UI_SCALE: f32 = 2.5;
 pub const UI_SCALE_STEP: f32 = 1.25;
 
+/// Pane size limits in **rem** for the drag-to-resize splitters: the right panel
+/// (settings/inspector), the output panel, and the project tree. Everything is
+/// rem-based, so the panes keep following the UI scale. Values are clamped on
+/// load and while dragging, so a stale or hand-edited sidecar can never leave a
+/// pane unusable. (docs/UI.md "Panels")
+pub const MIN_PANEL_W: f32 = 12.0;
+pub const MAX_PANEL_W: f32 = 40.0;
+pub const MIN_OUTPUT_H: f32 = 4.0;
+pub const MAX_OUTPUT_H: f32 = 30.0;
+pub const MIN_TREE_W: f32 = 8.0;
+pub const MAX_TREE_W: f32 = 30.0;
+
 /// World-space position of a machine's top-left corner (pre-zoom, pre-pan).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pos {
@@ -53,6 +65,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_right_panel_w() -> f32 {
+    18.75
+}
+
+fn default_output_h() -> f32 {
+    11.25
+}
+
+fn default_tree_w() -> f32 {
+    13.0
+}
+
 /// Sidecar view state. Never written into the canonical graph file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewState {
@@ -68,6 +92,16 @@ pub struct ViewState {
     pub show_output: bool,
     #[serde(default = "default_true")]
     pub show_inspector: bool,
+    /// Right panel (settings / inspector) width in rem — drag the splitter on
+    /// its left edge. Default 18.75, clamped to `MIN_PANEL_W..MAX_PANEL_W` on
+    /// load (old sidecars get the default).
+    #[serde(default = "default_right_panel_w")]
+    pub right_panel_w: f32,
+    /// Output panel height in rem — drag the splitter above it. Default 11.25,
+    /// clamped to `MIN_OUTPUT_H..MAX_OUTPUT_H` on load (old sidecars get the
+    /// default).
+    #[serde(default = "default_output_h")]
+    pub output_h: f32,
     /// UI theme (see `theme.rs`). Sidecars written before themes existed
     /// default to the default theme (pixel).
     #[serde(default = "default_theme")]
@@ -104,6 +138,8 @@ impl Default for ViewState {
             font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
+            right_panel_w: default_right_panel_w(),
+            output_h: default_output_h(),
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
@@ -168,6 +204,9 @@ pub struct EditorModel {
     pub font_scale: f32,
     pub show_output: bool,
     pub show_inspector: bool,
+    /// Pane sizes in rem (drag-to-resize splitters; sidecar-persisted).
+    pub right_panel_w: f32,
+    pub output_h: f32,
     pub theme: ThemeId,
     pub natural_scroll: Option<bool>,
     pub snap_to_grid: bool,
@@ -196,6 +235,8 @@ impl EditorModel {
             font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
+            right_panel_w: default_right_panel_w(),
+            output_h: default_output_h(),
             theme: default_theme(),
             natural_scroll: None,
             snap_to_grid: false,
@@ -224,6 +265,10 @@ impl EditorModel {
         m.font_scale = v.font_scale;
         m.show_output = v.show_output;
         m.show_inspector = v.show_inspector;
+        // pane sizes are clamped on load so a stale/hand-edited sidecar can
+        // never leave a pane unusable (docs/UI.md "Panels")
+        m.right_panel_w = clamp_panel_w(v.right_panel_w);
+        m.output_h = clamp_output_h(v.output_h);
         m.theme = v.theme;
         m.natural_scroll = v.natural_scroll;
         m.snap_to_grid = v.snap_to_grid;
@@ -252,6 +297,8 @@ impl EditorModel {
             font_scale: self.font_scale,
             show_output: self.show_output,
             show_inspector: self.show_inspector,
+            right_panel_w: self.right_panel_w,
+            output_h: self.output_h,
             theme: self.theme,
             natural_scroll: self.natural_scroll,
             snap_to_grid: self.snap_to_grid,
@@ -423,6 +470,21 @@ pub fn step_ui_scale(s: f32, up: bool) -> f32 {
 /// The gpui window rem size for a given UI scale.
 pub fn rem_px(ui_scale: f32) -> f32 {
     REM_BASE * clamp_ui_scale(ui_scale)
+}
+
+/// Right panel (settings/inspector) width in rem, clamped to `[MIN, MAX]`.
+pub fn clamp_panel_w(w: f32) -> f32 {
+    w.clamp(MIN_PANEL_W, MAX_PANEL_W)
+}
+
+/// Output panel height in rem, clamped to `[MIN, MAX]`.
+pub fn clamp_output_h(h: f32) -> f32 {
+    h.clamp(MIN_OUTPUT_H, MAX_OUTPUT_H)
+}
+
+/// Project tree width in rem, clamped to `[MIN, MAX]`.
+pub fn clamp_tree_w(w: f32) -> f32 {
+    w.clamp(MIN_TREE_W, MAX_TREE_W)
 }
 
 /// One font-scale step up (x1.25) or down (/1.25), clamped to [MIN, MAX] —
@@ -884,6 +946,9 @@ pub struct Workspace {
     pub active: usize,
     pub show_tree: bool,
     pub show_tabs: bool,
+    /// Project tree width in rem (session-only: the tree has no sidecar of its
+    /// own). Drag the splitter between the tree and the stage.
+    pub tree_w: f32,
     /// Expanded directories in the project tree (session-only).
     pub expanded: std::collections::BTreeSet<PathBuf>,
     /// Path to an ACP agent config JSON (session-only; never in graph/sidecar).
@@ -899,6 +964,7 @@ impl Workspace {
             active: 0,
             show_tree: true,
             show_tabs: true,
+            tree_w: default_tree_w(),
             expanded: std::collections::BTreeSet::new(),
             agent_config: None,
         }
@@ -1283,6 +1349,8 @@ mod tests {
         m.font_scale = 1.25;
         m.show_output = false;
         m.show_inspector = false;
+        m.right_panel_w = 22.5;
+        m.output_h = 16.0;
         m.theme = ThemeId::Base;
         m.natural_scroll = Some(true);
         m.snap_to_grid = true;
@@ -1296,6 +1364,8 @@ mod tests {
         assert!(!raw.contains("ui_scale"));
         assert!(!raw.contains("font_scale"));
         assert!(!raw.contains("show_output"));
+        assert!(!raw.contains("right_panel_w"));
+        assert!(!raw.contains("output_h"));
         assert!(!raw.contains("\"theme\""));
         assert!(!raw.contains("natural_scroll"));
         assert!(!raw.contains("snap_to_grid"));
@@ -1310,6 +1380,8 @@ mod tests {
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
         assert!((m2.font_scale - 1.25).abs() < 1e-6);
         assert!(!m2.show_output && !m2.show_inspector);
+        assert!((m2.right_panel_w - 22.5).abs() < 1e-6, "pane width round-trips");
+        assert!((m2.output_h - 16.0).abs() < 1e-6, "output height round-trips");
         assert_eq!(m2.theme, ThemeId::Base);
         assert_eq!(m2.natural_scroll, Some(true));
         assert!(m2.snap_to_grid);
@@ -1344,6 +1416,8 @@ mod tests {
         assert_eq!(step_font_scale(MAX_UI_SCALE, true), MAX_UI_SCALE);
         assert_eq!(step_font_scale(MIN_UI_SCALE, false), MIN_UI_SCALE);
         assert!(old.show_output && old.show_inspector);
+        assert_eq!(old.right_panel_w, 18.75, "old sidecars default the right panel");
+        assert_eq!(old.output_h, 11.25, "old sidecars default the output panel");
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
         assert_eq!(old.natural_scroll, None, "old sidecars default to system");
         assert!(!old.snap_to_grid, "old sidecars default to free placement");
@@ -1364,6 +1438,40 @@ mod tests {
         assert_eq!(ViewState::default().ui_font, None);
         assert!(EditorModel::new_empty().theme_fonts);
         assert_eq!(EditorModel::new_empty().mono_font, None);
+        assert_eq!(ViewState::default().right_panel_w, 18.75);
+        assert_eq!(ViewState::default().output_h, 11.25);
+        assert_eq!(EditorModel::new_empty().right_panel_w, 18.75);
+        assert_eq!(EditorModel::new_empty().output_h, 11.25);
+        assert_eq!(Workspace::new().tree_w, 13.0);
+    }
+
+    #[test]
+    fn pane_sizes_clamp_on_load() {
+        // pure clamps (drag + load share them)
+        assert_eq!(clamp_panel_w(1.0), MIN_PANEL_W);
+        assert_eq!(clamp_panel_w(999.0), MAX_PANEL_W);
+        assert_eq!(clamp_panel_w(20.0), 20.0);
+        assert_eq!(clamp_output_h(0.5), MIN_OUTPUT_H);
+        assert_eq!(clamp_output_h(99.0), MAX_OUTPUT_H);
+        assert_eq!(clamp_output_h(11.25), 11.25);
+        assert_eq!(clamp_tree_w(1.0), MIN_TREE_W);
+        assert_eq!(clamp_tree_w(99.0), MAX_TREE_W);
+        assert_eq!(clamp_tree_w(13.0), 13.0);
+        // a sidecar with wild pane sizes loads clamped (docs/UI.md "Panels")
+        let dir = test_dir("panes");
+        let f = dir.join("factory.dfactory");
+        let mut m = EditorModel::new_empty();
+        m.path = Some(f.clone());
+        m.save().unwrap();
+        let mut vs: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(view_path(&f)).unwrap()).unwrap();
+        vs["right_panel_w"] = serde_json::json!(99.0);
+        vs["output_h"] = serde_json::json!(0.0);
+        std::fs::write(view_path(&f), serde_json::to_string(&vs).unwrap()).unwrap();
+        let m2 = EditorModel::open(&f).unwrap();
+        assert_eq!(m2.right_panel_w, MAX_PANEL_W, "pane width clamps on load");
+        assert_eq!(m2.output_h, MIN_OUTPUT_H, "output height clamps on load");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

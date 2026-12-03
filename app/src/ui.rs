@@ -69,6 +69,27 @@ pub struct FactoryView {
     confirm_close: Option<usize>,
     /// Settings font picker being edited: (slot, keystroke buffer).
     edit_font: Option<(FontSlot, String)>,
+    /// Splitter drag in progress (pane edge being resized by the mouse).
+    resize: Option<PaneResize>,
+}
+
+/// Which pane edge a splitter drag resizes (docs/UI.md "Panels").
+#[derive(Clone, Copy)]
+enum Pane {
+    Tree,
+    Right,
+    Output,
+}
+
+/// A splitter drag: the pane, the cursor position at mouse-down (window px) and
+/// the pane size at that moment (rem). Splitter mouse-down records it; the
+/// root-level move handler applies the delta and the root-level up ends it, so
+/// the stage's own mouse handlers are untouched.
+#[derive(Clone, Copy)]
+struct PaneResize {
+    pane: Pane,
+    start: (f32, f32),
+    size: f32,
 }
 
 enum Drag {
@@ -99,6 +120,7 @@ impl FactoryView {
             loaded: usize::MAX,
             confirm_close: None,
             edit_font: None,
+            resize: None,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -660,6 +682,9 @@ impl FactoryView {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu_open = None;
         self.sub_open = None;
+        // a press on the stage starts a new interaction: drop any stale splitter
+        // drag (e.g. one released outside the window)
+        self.resize = None;
         let local = (ev.position.x - origin.x, ev.position.y - origin.y);
         let (lx, ly): (f32, f32) = (local.0.into(), local.1.into());
         let (wx, wy) = screen_to_world(lx, ly, self.pan, self.zoom);
@@ -767,6 +792,49 @@ impl FactoryView {
         }
         self.drag = None;
         cx.notify();
+    }
+
+    /// Splitter mouse-down: remember which pane edge is being dragged, the
+    /// cursor position (window px), and the pane size at that moment (rem).
+    fn start_resize(&mut self, pane: Pane, ev: &MouseDownEvent) {
+        let size = match pane {
+            Pane::Tree => self.ws.tree_w,
+            Pane::Right => self.model.right_panel_w,
+            Pane::Output => self.model.output_h,
+        };
+        self.resize = Some(PaneResize {
+            pane,
+            start: (ev.position.x.into(), ev.position.y.into()),
+            size,
+        });
+    }
+
+    /// Root-level mouse move: resize the dragged pane by the cursor delta (px
+    /// converted to rem, so UI scale keeps working), clamped by the pure
+    /// `clamp_*` limits in `model.rs`. No-op unless a splitter drag is active;
+    /// returns whether it handled the move.
+    fn on_pane_resize_move(&mut self, ev: &MouseMoveEvent) -> bool {
+        let Some(PaneResize { pane, start, size }) = self.resize else {
+            return false;
+        };
+        let rem = rem_px(self.model.ui_scale);
+        let dx = (f32::from(ev.position.x) - start.0) / rem;
+        let dy = (f32::from(ev.position.y) - start.1) / rem;
+        match pane {
+            // tree: splitter on its right edge — drag right to grow
+            Pane::Tree => self.ws.tree_w = clamp_tree_w(size + dx),
+            // right panel: splitter on its left edge — drag left to grow
+            Pane::Right => self.model.right_panel_w = clamp_panel_w(size - dx),
+            // output panel: splitter on its top edge — drag up to grow
+            Pane::Output => self.model.output_h = clamp_output_h(size - dy),
+        }
+        true
+    }
+
+    /// Root-level mouse up: end a splitter drag (the stage ends its own pan /
+    /// move drag in its handler). Returns whether a resize was in progress.
+    fn end_resize(&mut self) -> bool {
+        self.resize.take().is_some()
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, origin: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1457,6 +1525,10 @@ impl Render for FactoryView {
         let this_wheel = this.clone();
         let origin_wheel = stage_origin.clone();
         let this_key = this.clone();
+        // splitter resize runs at the ROOT: the splitter only starts the drag, so
+        // the stage keeps its own mouse handlers (docs/UI.md "Panels")
+        let this_resize_move = this.clone();
+        let this_resize_up = this.clone();
 
         let stage = div()
             .id(ElementId::Name("stage".into()))
@@ -1484,13 +1556,19 @@ impl Render for FactoryView {
             .children(machines)
             .child(belts_canvas);
 
-        /* ----- right panel: settings (when open) else inspector ----- */
-        let right_panel: AnyElement = if self.settings_open {
-            self.settings_panel(&this).into_any_element()
+        /* ----- right side: splitter + settings (when open) else inspector ----- */
+        let right_side: Vec<AnyElement> = if self.settings_open {
+            vec![
+                Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
+                self.settings_panel(&this).into_any_element(),
+            ]
         } else if active_factory && self.model.show_inspector {
-            self.inspector_panel(&this).into_any_element()
+            vec![
+                Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
+                self.inspector_panel(&this).into_any_element(),
+            ]
         } else {
-            div().into_any_element()
+            Vec::new()
         };
 
         /* ----- tab strip + close-confirm strip ----- */
@@ -1531,9 +1609,13 @@ impl Render for FactoryView {
             div().into_any_element()
         };
 
-        /* ----- main area: [tree] (stage | text pane | welcome) [right panel] ----- */
+        /* ----- main row: [tree | split] (stage | text pane | welcome) [split | right] ----- */
         let tree_side: Vec<AnyElement> = if self.ws.root.is_some() && self.ws.show_tree {
-            vec![self.tree_panel(&this).into_any_element()]
+            vec![
+                self.tree_panel(&this).into_any_element(),
+                // drag to resize the tree (docs/UI.md "Panels")
+                Self::splitter(&this, th, "tree", Pane::Tree).into_any_element(),
+            ]
         } else {
             Vec::new()
         };
@@ -1590,19 +1672,41 @@ impl Render for FactoryView {
                 .child("text doc — type appends, Backspace deletes, Ctrl+S saves");
         }
 
+        // drag the splitter above the output panel to resize it (docs/UI.md "Panels")
+        let output_split: AnyElement = if self.model.show_output {
+            Self::splitter(&this, th, "output", Pane::Output).into_any_element()
+        } else {
+            div().into_any_element()
+        };
         let output_panel = if self.model.show_output {
             div()
-                .h(rems(11.25))
+                .id(ElementId::Name("output".into()))
                 .w_full()
+                .h(rems(self.model.output_h))
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .border_t_1()
                 .border_color(rgba(th.border_soft))
                 .bg(rgba(th.panel_deep))
-                .p_2()
+                .px_2()
+                .py_1()
                 .t_xs(fs)
                 .font_family(self.font_of(FontSlot::Mono))
-                .text_color(rgba(th.output_text))
-                .child(self.model.output.clone())
+                .child(Self::pane_header(&this, th, fs, "output-close", "Output", |v, _| {
+                    v.do_toggle_output();
+                }))
+                .child(
+                    // output text wraps inside the panel width and scrolls
+                    // instead of being clipped (docs/UI.md "Panels")
+                    div()
+                        .id(ElementId::Name("output-text".into()))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .text_color(rgba(th.output_text))
+                        .child(self.model.output.clone()),
+                )
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -1647,6 +1751,25 @@ impl Render for FactoryView {
             .track_focus(&self.focus)
             .on_key_down(move |ev, _window, cx| {
                 this_key.update(cx, |v, cx| v.on_key(ev, cx));
+            })
+            .on_mouse_move(move |ev, _window, cx| {
+                this_resize_move.update(cx, |v, cx| {
+                    if v.on_pane_resize_move(ev) {
+                        cx.notify();
+                    }
+                });
+            })
+            // capture phase: a splitter drag must end even when the button is
+            // released over another child (no hover filter)
+            .capture_any_mouse_up(move |ev, _window, cx| {
+                if ev.button != MouseButton::Left {
+                    return;
+                }
+                this_resize_up.update(cx, |v, cx| {
+                    if v.end_resize() {
+                        cx.notify();
+                    }
+                });
             });
         // Open opens a native path dialog: handle at App level (needs &mut App).
         let root = {
@@ -1779,8 +1902,9 @@ impl Render for FactoryView {
                     .min_h_0()
                     .children(tree_side)
                     .child(main_area)
-                    .child(right_panel),
+                    .children(right_side),
             )
+            .child(output_split)
             .child(output_panel)
             .child(status_bar);
         if self.menu_open.is_some() {
@@ -1957,12 +2081,76 @@ impl FactoryView {
             .child(text.to_string())
     }
 
+    /// A settings/panel row of chips. Rows WRAP instead of clipping, so a pane
+    /// narrowed by its splitter keeps every control reachable (docs/UI.md
+    /// "Panels").
     fn row(children: Vec<AnyElement>) -> Div {
-        let mut r = div().flex().flex_row().items_center().gap_1();
+        let mut r = div().flex().flex_row().flex_wrap().items_center().gap_1();
         for c in children {
             r = r.child(c);
         }
         r
+    }
+
+    /// Pane header: the pane title left, an `x` close control right. Every pane
+    /// (tree / settings / inspector / output) carries one; closing it is the
+    /// same `do_*` toggle the View menu dispatches, which is also how it comes
+    /// back. Panel visibility belongs in the View menu, never in Settings.
+    fn pane_header(
+        this: &Entity<Self>,
+        th: &Theme,
+        fs: f32,
+        id: &str,
+        title: &str,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .pb_1()
+            .mb_1()
+            .border_b_1()
+            .border_color(rgba(th.border_soft))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .t_xs(fs)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(th.text_muted))
+                    .child(title.to_string()),
+            )
+            .child(Self::chip(this, th, fs, id, "x", false, close))
+    }
+
+    /// Pane splitter: a 5px (rem-based, so UI scale applies) grab handle on a
+    /// pane edge. Mouse-down records the drag here; the ROOT-level move/up
+    /// handlers do the resizing (`start_resize` / `on_pane_resize_move` /
+    /// `end_resize`), so dragging a pane never disturbs the stage's own mouse
+    /// handlers. Invisible at rest, accent while hovered.
+    fn splitter(this: &Entity<Self>, th: &Theme, id: &str, pane: Pane) -> Stateful<Div> {
+        let this_s = this.clone();
+        let mut d = div()
+            .id(ElementId::Name(format!("split-{id}").into()))
+            .flex_none()
+            .bg(rgba(th.bg))
+            .hover(|s| s.bg(rgba(th.accent)))
+            .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
+                this_s.update(cx, |v, cx| {
+                    v.start_resize(pane, ev);
+                    cx.notify();
+                });
+            });
+        if matches!(pane, Pane::Tree | Pane::Right) {
+            // side-by-side panes: a thin vertical band you drag left/right
+            d = d.w(rems(0.3125)).h_full().cursor(CursorStyle::ResizeLeftRight);
+        } else {
+            // stack panes: a thin horizontal band you drag up/down
+            d = d.h(rems(0.3125)).w_full().cursor(CursorStyle::ResizeUpDown);
+        }
+        d
     }
 
     /// Closable tab strip (Zed-style; on by default, View → Tab Bar to hide).
@@ -2064,7 +2252,7 @@ impl FactoryView {
         };
         let mut p = div()
             .id(ElementId::Name("tree".into()))
-            .w(rems(13.0))
+            .w(rems(self.ws.tree_w))
             .h_full()
             .flex()
             .flex_col()
@@ -2077,16 +2265,10 @@ impl FactoryView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        p = p.child(
-            div()
-                .t_xs(fs)
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgba(th.text_muted))
-                .px_1()
-                .pb_1()
-                .overflow_hidden()
-                .child(root_name),
-        );
+        // pane header: project name + close `x` (View → Project Tree reopens it)
+        p = p.child(Self::pane_header(this, th, fs, "tree-close", &root_name, |v, _| {
+            v.do_toggle_tree();
+        }));
         for e in entries {
             let is_active = !e.is_dir && active_path.as_deref() == Some(e.path.as_path());
             let expanded = e.is_dir && self.ws.expanded.contains(&e.path);
@@ -2155,7 +2337,9 @@ impl FactoryView {
                             .flex_none()
                             .text_color(rgba(row_color)),
                     )
-                    .child(div().px_1().overflow_hidden().child(label)),
+                    // label takes the remaining width and ellipsizes instead of
+                    // clipping when the tree is narrowed (docs/UI.md "Panels")
+                    .child(div().flex_1().px_1().truncate().child(label)),
             );
         }
         p
@@ -2236,11 +2420,12 @@ impl FactoryView {
 
     /// Settings surface — an in-window panel (not a modal), per the doctrine:
     /// settings never interrupt the canvas. Shown in place of the inspector.
-    fn settings_panel(&self, this: &Entity<Self>) -> Div {
+    fn settings_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
         let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut p = div()
-            .w(rems(18.75))
+            .id(ElementId::Name("settings".into()))
+            .w(rems(self.model.right_panel_w))
             .h_full()
             .flex()
             .flex_col()
@@ -2249,18 +2434,12 @@ impl FactoryView {
             .bg(rgba(th.panel_alt))
             .border_l_1()
             .border_color(rgba(th.border_soft))
-            .overflow_hidden();
+            .overflow_y_scroll();
 
-        p = p.child(Self::row(vec![
-            div()
-                .t_sm(fs)
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgba(th.accent))
-                .child("Settings".to_string())
-                .into_any_element(),
-            Self::chip(this, th, fs, "settings-close", "Close", false, |v, _| v.do_settings())
-                .into_any_element(),
-        ]));
+        // pane header: title + close `x` (same toggle as Edit → Settings…)
+        p = p.child(Self::pane_header(this, th, fs, "settings-close", "Settings", |v, _| {
+            v.do_settings();
+        }));
 
         // Everything under the header scrolls: past 100% UI scale the theme /
         // fonts / agent / about rows are taller than the window, so the header
@@ -2399,11 +2578,12 @@ impl FactoryView {
             let this_f = this.clone();
             let fid = format!("font-field-{:?}", slot).to_lowercase();
             body = body.child(Self::row(vec![
+                // no fixed label width: the row wraps instead of clipping when
+                // the panel is narrowed (docs/UI.md "Panels")
                 div()
+                    .flex_none()
                     .t_xs(fs)
-                    .w(rems(6.5))
                     .text_color(rgba(th.text_dim))
-                    .overflow_hidden()
                     .child(slot.name())
                     .into_any_element(),
                 div()
@@ -2419,7 +2599,7 @@ impl FactoryView {
                     .text_color(if editing { rgba(th.accent_bright) } else { rgba(th.text_body) })
                     .cursor_pointer()
                     .hover(|st| st.bg(rgba(th.hover)))
-                    .overflow_hidden()
+                    .truncate()
                     .on_click(move |_, _, cx| {
                         this_f.update(cx, |v, cx| {
                             v.start_edit_font(slot);
@@ -2446,28 +2626,8 @@ impl FactoryView {
             .child(Self::section_label(th, fs, "Compile target"))
             .child(Self::row(targets));
 
-        // panels
-        body = body
-            .child(Self::section_label(th, fs, "Panels"))
-            .child(Self::row(vec![
-                Self::chip(this, th, fs, "set-output", "Output", self.model.show_output, |v, _| {
-                    v.do_toggle_output();
-                })
-                .into_any_element(),
-                Self::chip(this, th, fs, "set-inspector", "Inspector", self.model.show_inspector, |v, _| {
-                    v.do_toggle_inspector();
-                })
-                .into_any_element(),
-            ]))
-            .child(Self::row(vec![Self::chip(
-                this,
-                th, fs,
-                "set-stage-reset",
-                "Reset stage view",
-                false,
-                |v, _| v.do_reset_stage_view(),
-            )
-            .into_any_element()]));
+        // (pane visibility + stage reset live in the View menu, never in
+        // Settings — docs/UI.md "Panels")
 
         // workspace chrome (session-only — not persisted in any sidecar)
         body = body
@@ -2555,11 +2715,12 @@ impl FactoryView {
         p.child(body)
     }
 
-    fn inspector_panel(&self, this: &Entity<Self>) -> Div {
+    fn inspector_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
         let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
         let mut panel = div()
-            .w(rems(18.75))
+            .id(ElementId::Name("inspector".into()))
+            .w(rems(self.model.right_panel_w))
             .h_full()
             .flex()
             .flex_col()
@@ -2568,7 +2729,11 @@ impl FactoryView {
             .bg(rgba(th.panel_alt))
             .border_l_1()
             .border_color(rgba(th.border_soft))
-            .overflow_hidden();
+            .overflow_y_scroll();
+        // pane header: title + close `x` (View → Toggle Inspector reopens it)
+        panel = panel.child(Self::pane_header(this, th, fs, "inspector-close", "Inspector", |v, _| {
+            v.do_toggle_inspector();
+        }));
         match &self.model.selected {
             Some(id) => {
                 if let Some(node) = self.model.graph.nodes.get(id) {
