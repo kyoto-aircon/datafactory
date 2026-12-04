@@ -273,3 +273,90 @@ fn new_with_explicit_extension_keeps_it() {
     assert!(!std::path::Path::new(&format!("{f}.dfactory")).exists());
     let _ = std::fs::remove_file(&f);
 }
+
+static EXT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ext_sandbox(name: &str) -> (String, String) {
+    let base = std::env::temp_dir().join(format!(
+        "df-ext-cli-{}-{}-{name}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let store = base.join("store");
+    let root = base.join("repo").join("extensions");
+    let go_dist = root.join("go").join("dist");
+    std::fs::create_dir_all(&go_dist).unwrap();
+    std::fs::write(go_dist.join("extension.wasm"), b"fake-wasm-bytes").unwrap();
+    std::fs::write(
+        root.join("registry.json"),
+        r#"{"extensions": [{"id": "go", "version": "0.1.0", "kind": "language", "target": "go",
+            "summary": "Go target", "hosts": ["cli","mcp","app"], "artifact": "go/dist/extension.wasm", "sha256": null}]}"#,
+    )
+    .unwrap();
+    std::env::set_var("DATAFACTORY_EXTENSION_DIR", &store);
+    std::env::set_var("DATAFACTORY_REGISTRY", root.join("registry.json"));
+    (store.to_string_lossy().to_string(), root.to_string_lossy().to_string())
+}
+
+#[test]
+fn extension_list_search_install_remove_round_trip() {
+    let _guard = EXT_ENV_LOCK.lock().unwrap();
+    let (store, _root) = ext_sandbox("roundtrip");
+    let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+    let out = c(&["extension", "list"]).unwrap();
+    assert!(out.contains("installed:\n  (none)"), "list output: {out}");
+    assert!(out.contains("available:\n  go 0.1.0"), "list output: {out}");
+
+    let out = c(&["extension", "search", "go"]).unwrap();
+    assert!(out.contains("go 0.1.0"), "search output: {out}");
+    let out = c(&["extension", "search", "cobol"]).unwrap();
+    assert!(out.contains("no extensions matching"), "search output: {out}");
+
+    let out = c(&["extension", "install", "go"]).unwrap();
+    assert!(out.contains("installed go-0.1.0"), "install output: {out}");
+    assert!(std::path::Path::new(&store).join("go-0.1.0/extension.wasm").exists());
+
+    let out = c(&["extension", "list"]).unwrap();
+    assert!(out.contains("go 0.1.0 [language]"), "list output: {out}");
+
+    let out = c(&["extension", "install", "cobol"]);
+    assert!(matches!(out, Err(datafactory_cli::CliError::Extension(_))));
+
+    let out = c(&["extension", "remove", "go"]).unwrap();
+    assert!(out.contains("removed 1"), "remove output: {out}");
+    let out = c(&["extension", "list"]).unwrap();
+    assert!(out.contains("installed:\n  (none)"), "list output: {out}");
+
+    let _ = std::env::remove_var("DATAFACTORY_EXTENSION_DIR");
+    let _ = std::env::remove_var("DATAFACTORY_REGISTRY");
+}
+
+#[test]
+fn compile_with_extension_target_reaches_wasm_runtime() {
+    let _guard = EXT_ENV_LOCK.lock().unwrap();
+    let (_store, _root) = ext_sandbox("compile");
+    let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(c(&["extension", "install", "go"]).is_ok());
+    let f = build_sample_factory();
+    assert!(c(&["gate", &f, "ai", "javascript"]).is_ok());
+    // The installed artifact is not a real wasm component, so the runtime
+    // must reject it through the extension error path, not UnsupportedTarget.
+    let out = c(&["compile", &f, "go"]);
+    match out {
+        Err(datafactory_cli::CliError::Compile(m)) => assert!(m.contains("extension"), "error: {m}"),
+        other => panic!("expected extension compile error, got {other:?}"),
+    }
+    // A target with no installed extension still reports UnsupportedTarget.
+    let out = c(&["compile", &f, "cobol"]);
+    assert!(matches!(
+        out,
+        Err(datafactory_cli::CliError::Compile(m)) if m.contains("unsupported target 'cobol'")
+    ));
+    let _ = std::env::remove_var("DATAFACTORY_EXTENSION_DIR");
+    let _ = std::env::remove_var("DATAFACTORY_REGISTRY");
+}

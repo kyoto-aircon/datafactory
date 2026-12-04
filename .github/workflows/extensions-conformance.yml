@@ -1,0 +1,103 @@
+name: Extensions conformance
+
+# Conformance for the in-repo language extensions (`extensions/`): build the
+# guest component from source, install it with `df extension install`, compile
+# `examples/demo-factory.json` to the extension's target, and run the emitted
+# code.
+#
+# Deliberately its own workflow, not a job in ci.yml: it needs the
+# wasm32-wasip2 target and a Go toolchain, both downloaded from the network, so
+# a registry or toolchain hiccup here must not mask (or fail) the main test
+# matrix. It is also path-filtered to the code it covers, plus workflow_dispatch.
+#
+# Rebuilding a component is not byte-identical across toolchains: the job first
+# checks the committed artifact against the digest `extensions/registry.json`
+# pins, then rebuilds from source and installs *that* build (re-pinning its
+# digest in the registry copy it installs from).
+
+on:
+  push:
+    branches: [main, "vibe/**"]
+    paths:
+      - "extensions/**"
+      - "extension-runtime/**"
+      - "compilers/**"
+      - "cli/**"
+      # workspace manifests: a wasmtime/dependency bump can break the runtime
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/extensions-conformance.yml"
+  pull_request:
+    paths:
+      - "extensions/**"
+      - "extension-runtime/**"
+      - "compilers/**"
+      - "cli/**"
+      # workspace manifests: a wasmtime/dependency bump can break the runtime
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/extensions-conformance.yml"
+  workflow_dispatch:
+
+jobs:
+  go-language-extension:
+    name: go extension (build → install → compile → run)
+    runs-on: ubuntu-latest
+    env:
+      DATAFACTORY_EXTENSION_DIR: ${{ github.workspace }}/.extension-store
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build the df CLI
+        run: cargo build -p datafactory-cli
+      - name: Committed artifact matches the pinned digest
+        run: |
+          set -eu
+          want=$(python3 -c "import json;print(json.load(open('extensions/registry.json'))['extensions'][0]['sha256'])")
+          got=$(sha256sum extensions/go/dist/extension.wasm | cut -d' ' -f1)
+          echo "registry.json: $want"
+          echo "dist artifact: $got"
+          test "$want" = "$got"
+      - name: Build the component from the guest source
+        working-directory: extensions/go
+        run: |
+          set -eu
+          cargo build --release --target wasm32-wasip2 --locked
+          cp target/wasm32-wasip2/release/datafactory_extension_go.wasm dist/extension.wasm
+      - name: Install it with df extension install
+        run: |
+          set -eu
+          built=$(sha256sum extensions/go/dist/extension.wasm | cut -d' ' -f1)
+          python3 -c 'import json,pathlib,sys; p=pathlib.Path("extensions/registry.json"); r=json.loads(p.read_text()); r["extensions"][0]["sha256"]=sys.argv[1]; p.write_text(json.dumps(r, indent=2) + "\n")' "$built"
+          ./target/debug/df extension install go
+          ./target/debug/df extension list
+      - name: Compile the demo factory to Go
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/go-run"
+          ./target/debug/df compile examples/demo-factory.json go > "$RUNNER_TEMP/go-run/factory.go"
+          for id in src-index src-pkg trn-parse trn-join trn-tests flt-deps flt-smoke ai-summary snk-report snk-log; do
+            grep -q -- "// ${id}: " "$RUNNER_TEMP/go-run/factory.go"
+          done
+          cat "$RUNNER_TEMP/go-run/factory.go"
+      - name: Run the emitted Go
+        working-directory: ${{ runner.temp }}/go-run
+        run: |
+          set -eu
+          go vet factory.go
+          go build -o factory.bin factory.go
+          ./factory.bin
+      - name: An unknown target still reports unsupported
+        run: |
+          set -eu
+          if ./target/debug/df compile examples/demo-factory.json cobol 2>&1 | tee /dev/stderr | grep -q "unsupported target 'cobol'"; then
+            echo "unknown target rejected"
+          else
+            echo "expected an unsupported-target error for 'cobol'"
+            exit 1
+          fi

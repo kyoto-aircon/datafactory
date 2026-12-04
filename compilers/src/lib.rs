@@ -21,6 +21,8 @@ pub enum CompileError {
     MissingImplementation(String, String),
     #[error("graph failed validation: {0}")]
     InvalidGraph(String),
+    #[error("language extension error: {0}")]
+    Extension(String),
 }
 
 pub fn compile(graph: &Graph, target: &str) -> Result<String, CompileError> {
@@ -29,7 +31,18 @@ pub fn compile(graph: &Graph, target: &str) -> Result<String, CompileError> {
         "javascript" => js::compile(graph),
         "python" => py::compile(graph),
         "rust" => rs::compile(graph),
-        other => Err(CompileError::UnsupportedTarget(other.to_string())),
+        other => {
+            let json = graph
+                .to_json()
+                .map_err(|e| CompileError::InvalidGraph(e.to_string()))?;
+            match datafactory_extensions::compile_language_extension(other, &json) {
+                Ok(code) => Ok(code),
+                Err(datafactory_extensions::ExtensionError::NoExtensionForTarget(_)) => {
+                    Err(CompileError::UnsupportedTarget(other.to_string()))
+                }
+                Err(e) => Err(CompileError::Extension(e.to_string())),
+            }
+        }
     }
 }
 

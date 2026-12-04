@@ -1,0 +1,10 @@
+id = "go"
+name = "Go language support"
+version = "0.1.0"
+kind = "language"
+target = "go"
+hosts = ["cli", "mcp"]
+summary = "Adds `go` as a compile target: emits Go source from the graph (WASM language extension)."
+
+[capabilities]
+subprocess = false

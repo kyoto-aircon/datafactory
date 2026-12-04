@@ -1,0 +1,15 @@
+{
+  "extensions": [
+    {
+      "id": "go",
+      "name": "Go language support",
+      "version": "0.1.0",
+      "kind": "language",
+      "target": "go",
+      "summary": "Adds `go` as a compile target: emits Go source from the graph (WASM language extension).",
+      "hosts": ["cli", "mcp"],
+      "artifact": "go/dist/extension.wasm",
+      "sha256": "fcf06a6054414eb6bd236d0f60d4c8bf536daf42ad7263f64cce033772621478"
+    }
+  ]
+}

@@ -9,6 +9,7 @@ pub enum CliError {
     Format(String),
     Compile(String),
     Backend(String),
+    Extension(String),
 }
 
 impl std::fmt::Display for CliError {
@@ -19,6 +20,7 @@ impl std::fmt::Display for CliError {
             CliError::Format(m) => write!(f, "{m}"),
             CliError::Compile(m) => write!(f, "compile error: {m}"),
             CliError::Backend(m) => write!(f, "backend error: {m}"),
+            CliError::Extension(m) => write!(f, "extension error: {m}"),
         }
     }
 }
@@ -188,8 +190,110 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
             let g = load(Path::new(&path))?;
             Ok(datafactory_projections::to_mermaid(&g))
         }
+        "extension" => extension_command(&args[1..]),
         _ => Err(CliError::Usage(usage())),
     }
+}
+
+fn extension_command(args: &[String]) -> Result<String, CliError> {
+    use datafactory_extensions as ext;
+    let sub = args.first().ok_or_else(|| CliError::Usage(usage()))?;
+    let store = ext::store_dir();
+    match sub.as_str() {
+        "list" => {
+            let installed =
+                ext::list_installed(&store).map_err(|e| CliError::Extension(e.to_string()))?;
+            let mut out = String::from("installed:");
+            if installed.is_empty() {
+                out.push_str("\n  (none)");
+            }
+            for e in &installed {
+                out.push_str(&format!(
+                    "\n  {} {} [{}] target={}",
+                    e.manifest.id,
+                    e.manifest.version,
+                    e.manifest.kind,
+                    target_label(e.manifest.target.as_deref())
+                ));
+            }
+            if let Some((reg, _root)) = ext::load_registry().map_err(|e| CliError::Extension(e.to_string()))? {
+                out.push_str("\navailable:");
+                if reg.extensions.is_empty() {
+                    out.push_str("\n  (none)");
+                }
+                for e in &reg.extensions {
+                    out.push_str(&format!(
+                        "\n  {} {} [{}] target={} — {}",
+                        e.id,
+                        e.version,
+                        e.kind,
+                        target_label(e.target.as_deref()),
+                        e.summary
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "search" => {
+            let q = arg(args, 1)?;
+            let (reg, _root) = ext::load_registry()
+                .map_err(|e| CliError::Extension(e.to_string()))?
+                .ok_or_else(|| CliError::Extension(registry_hint()))?;
+            let hits = reg.search(&q);
+            if hits.is_empty() {
+                return Ok(format!("no extensions matching '{q}'"));
+            }
+            Ok(hits
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{} {} target={} — {}",
+                        e.id,
+                        e.version,
+                        target_label(e.target.as_deref()),
+                        e.summary
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "install" => {
+            let id = arg(args, 1)?;
+            let (reg, root) = ext::load_registry()
+                .map_err(|e| CliError::Extension(e.to_string()))?
+                .ok_or_else(|| CliError::Extension(registry_hint()))?;
+            let entry = reg
+                .find(&id)
+                .ok_or_else(|| CliError::Extension(format!("no extension '{id}' in registry")))?;
+            let installed = ext::install(entry, &root, &store)
+                .map_err(|e| CliError::Extension(e.to_string()))?;
+            Ok(format!(
+                "installed {}-{} (target {})",
+                installed.manifest.id,
+                installed.manifest.version,
+                target_label(installed.manifest.target.as_deref())
+            ))
+        }
+        "remove" => {
+            let id = arg(args, 1)?;
+            let n = ext::remove(&store, &id).map_err(|e| CliError::Extension(e.to_string()))?;
+            Ok(format!("removed {n} installed version(s) of '{id}'"))
+        }
+        _ => Err(CliError::Usage(usage())),
+    }
+}
+
+/// A registry entry's `target` is optional (host-specific kinds have none);
+/// print it plainly instead of Rust's `Some("go")` debug form.
+fn target_label(target: Option<&str>) -> &str {
+    target.unwrap_or("-")
+}
+
+fn registry_hint() -> String {
+    format!(
+        "no extension registry found: run from the datafactory repo root or set {} to a registry.json path",
+        datafactory_extensions::REGISTRY_ENV
+    )
 }
 
 fn run_code(target: &str, code: &str, input: &str) -> Result<String, String> {
@@ -295,10 +399,14 @@ fn usage() -> String {
      \x20 add <file> <id> <source|filter|transform|ai|sink> <word...>\n\
      \x20 connect <file> <from-id> <to-id>\n\
      \x20 validate <file>\n\
-     \x20 compile <file> <javascript|python|rust>\n\
+     \x20 compile <file> <javascript|python|rust|installed extension>\n\
      \x20 gate <file> <node-id> <target> [--agent <id|mock>] [--agent-config <path.json>]\n\
      \x20 run <file> <target> <input-json>\n\
      \x20 doc <file>\n\
-     \x20 diagram <file>"
+     \x20 diagram <file>\n\
+     \x20 extension list\n\
+     \x20 extension search <query>\n\
+     \x20 extension install <id>\n\
+     \x20 extension remove <id>"
         .to_string()
 }
