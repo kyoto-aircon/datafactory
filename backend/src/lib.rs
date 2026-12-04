@@ -3,10 +3,7 @@ mod agent;
 mod convert;
 mod gate;
 
-pub use acp::{
-    extract_implementation, extract_json_object, read_message, write_message, AcpAgent,
-    AcpSession, AgentConfig,
-};
+pub use acp::{extract_implementation, extract_json_object, AcpAgent, AgentConfig};
 pub use agent::{Agent, AgentError, MockAgent};
 pub use convert::{build_convert_prompt, convert_source, parse_graph_reply};
 pub use gate::{freeze_node, run_gate, GateError, GateReport};
