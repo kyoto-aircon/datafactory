@@ -65,7 +65,13 @@ jobs:
           cp "target/release/datafactory${exe#datafactory}" "payload/dist/$exe"
           cp "target/release/df${exe#datafactory}" "payload/dist/df${exe#datafactory}"
           cp "target/release/df-mcp${exe#datafactory}" "payload/dist/df-mcp${exe#datafactory}"
-          tar -a -c -f "dist/${{ matrix.asset }}.zip" -C payload dist
+          # A REAL zip, never `tar -a`: GNU tar (Git Bash on the Windows runner) has
+          # no `.zip` suffix mapping and silently writes an uncompressed tar under a
+          # `.zip` name — 7-Zip only installed it because it sniffs the format, and
+          # the asset was ~94 MB instead of ~35 MB. python's zipfile deflates, and
+          # python is on every runner image.
+          py="$(command -v python3 || command -v python)"
+          ( cd payload && "$py" -m zipfile -c "../dist/${{ matrix.asset }}.zip" dist )
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:

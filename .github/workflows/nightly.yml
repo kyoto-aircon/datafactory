@@ -6,7 +6,9 @@ name: Nightly (per-commit)
 # app's "Per commit (nightly)" update channel polls releases/tags/nightly and
 # compares the release NAME (set here to the short commit SHA) against the
 # running build's embedded commit SHA — so the title MUST stay the short SHA.
-# Assets are clobbered on every push; same naming contract as release.yml.
+# Assets are clobbered on every push, so the scoop zip carries the commit SHA in
+# its name instead of being overwritten under a fixed one (see the staging step
+# and docs/VERSIONING.md); the other names match release.yml's contract.
 
 on:
   push:
@@ -50,13 +52,30 @@ jobs:
         shell: bash
         run: |
           set -e
+          sha="$(git rev-parse --short HEAD)"
           mkdir -p dist payload/dist
           exe="${{ matrix.raw }}"
           cp "target/release/$exe" "dist/${{ matrix.asset }}$( [ "$exe" = "${exe%.exe}" ] || echo .exe )"
           cp "target/release/datafactory${exe#datafactory}" "payload/dist/$exe"
           cp "target/release/df${exe#datafactory}" "payload/dist/df${exe#datafactory}"
           cp "target/release/df-mcp${exe#datafactory}" "payload/dist/df-mcp${exe#datafactory}"
-          tar -a -c -f "dist/${{ matrix.asset }}.zip" -C payload dist
+          # A REAL zip, never `tar -a`: GNU tar (Git Bash on the Windows runner) has
+          # no `.zip` suffix mapping, so it silently wrote an UNCOMPRESSED TAR under
+          # a `.zip` name — 7-Zip only installed it because it sniffs the format,
+          # and the download was ~94 MB instead of ~35 MB. python's zipfile writes
+          # a deflated zip, and python is on every runner image.
+          py="$(command -v python3 || command -v python)"
+          zipf="dist/${{ matrix.asset }}.zip"
+          # The `nightly` release CLOBBERS its assets on every push, so a Scoop
+          # manifest pinning a hash for a fixed name races the next build (that is
+          # exactly how `scoop install datafactory-nightly` started failing). The
+          # Windows scoop zip therefore carries the commit SHA: the hash in the
+          # manifest then points at bytes that never change under it.
+          case "${{ matrix.asset }}" in
+            datafactory-windows-*) zipf="dist/${{ matrix.asset }}-${sha}.zip" ;;
+          esac
+          ( cd payload && "$py" -m zipfile -c "../$zipf" dist )
+          ls -l dist
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -92,9 +111,22 @@ jobs:
             gh release create nightly --title "$sha" --prerelease --notes "$notes"
           fi
           gh release upload nightly dist/* --clobber
+          # Keep the newest 3 sha-named scoop zips (this build + the two before
+          # it) so a manifest always finds the exact bytes it pinned, while old
+          # nightlies age out instead of piling up ~35 MB each forever.
+          gh release view nightly --json assets \
+            -q '.assets[] | select(.name | test("-windows-x86_64-[0-9a-f]+\\.zip$")) | "\(.createdAt) \(.name)"' \
+            | sort -r | tail -n +4 | awk '{print $2}' \
+            | while read -r old; do
+                [ -n "$old" ] && echo "pruning old nightly asset: $old" && gh release delete-asset nightly "$old" --yes
+              done
       # Keep the nightly scoop manifest in sync on every commit — needs the
       # GITLAB_BUCKET_TOKEN repo secret (GitLab PAT with write_repository on
       # npid-ultimate/scoop-bucket). See docs/VERSIONING.md.
+      - name: Nightly scoop manifest NOT bumped (no token)
+        if: env.GITLAB_BUCKET_TOKEN == ''
+        run: echo "::warning::GITLAB_BUCKET_TOKEN is unset, so bucket/datafactory-nightly.json was NOT bumped — datafactory-nightly keeps pointing at an older (immutable) asset instead of this commit. Set the secret to make it track main."
+
       - name: Update nightly scoop manifest (GitLab)
         if: env.GITLAB_BUCKET_TOKEN != ''
         env:
@@ -104,9 +136,9 @@ jobs:
         run: |
           set -e
           sha="$(git rev-parse --short HEAD)"
-          zipf="dist/datafactory-windows-x86_64.zip"
+          zipf="dist/datafactory-windows-x86_64-${sha}.zip"
           hash="sha256:$(sha256sum "$zipf" | cut -d' ' -f1)"
-          url="https://github.com/kyoto-aircon/datafactory/releases/download/nightly/datafactory-windows-x86_64.zip"
+          url="https://github.com/kyoto-aircon/datafactory/releases/download/nightly/datafactory-windows-x86_64-${sha}.zip"
           file="bucket/datafactory-nightly.json"
           enc=$(printf '%s' "$file" | jq -sRr @uri)
           base="https://gitlab.com/api/v4/projects/$GL_PROJECT"

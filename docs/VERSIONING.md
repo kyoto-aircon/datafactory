@@ -48,10 +48,22 @@ release) with nightlies on top as `nightly (<sha>)`.
    `scoop update datafactory`, per-commit → `scoop update datafactory-nightly`
    (falling back to `scoop install` if that package isn't installed yet).
    Each release publishes, per platform, the raw app binary
-   (`datafactory-<os>-<arch>[.exe]`, used by the in-app updater) AND
-   `datafactory-<os>-<arch>.zip` containing `dist/{datafactory,df,df-mcp}` — the
-   layout the bucket manifest's `extract_dir: "dist"` expects. The bucket
-   manifests live in the GitLab bucket repo
+   (`datafactory-<os>-<arch>[.exe]`, used by the in-app updater) AND a scoop
+   archive containing `dist/{datafactory,df,df-mcp}` — the layout the bucket
+   manifest's `extract_dir: "dist"` expects. Numbered releases publish
+   `datafactory-<os>-<arch>.zip` (a tag's assets never change, so the name can
+   stay fixed). The rolling `nightly` release instead publishes
+   `datafactory-windows-x86_64-<sha>.zip`, because its assets are CLOBBERED on
+   every push: pinning a sha256 to a fixed name races the next build, and a
+   stale bucket copy then fails with "Hash check failed" — the manifest must
+   point at bytes that never change under it. The two most recent sha-named
+   zips are kept alongside the current one and older ones are pruned.
+   Both archives are real deflated ZIPS made with python's `zipfile`: do NOT go
+   back to `tar -a -c -f x.zip`, because GNU tar (Git Bash on the Windows
+   runner) has no `.zip` mapping and silently writes an uncompressed tar under
+   a `.zip` name — 7-Zip installs it only by sniffing the format, at roughly
+   2.5× the download size.
+   The bucket manifests live in the GitLab bucket repo
    (`gitlab.com/npid-ultimate/scoop-bucket`, `bucket/*.json`), not here — and
    they are updated AUTOMATICALLY: `release.yml` commits a bump of
    `bucket/datafactory.json` (version, url, sha256 of the zip) after each
@@ -60,7 +72,13 @@ release) with nightlies on top as `nightly (<sha>)`.
    the GitLab API with the `GITLAB_BUCKET_TOKEN` repo secret — a GitLab
    personal access token with `write_repository` on `npid-ultimate/scoop-bucket`,
    added under Settings → Secrets and variables → Actions. Without the secret
-   the steps skip; bump the manifests by hand in that case.
+   the steps skip, and `nightly.yml` raises a workflow warning so the drift is
+   visible instead of silent; bump the manifests by hand in that case.
+   If `scoop install`/`scoop update` fails with "Hash check failed", the local
+   bucket copy is stale (it pins the hash of a build that has since been
+   clobbered): run `scoop update` to refresh the bucket from GitLab, then
+   retry. Compare the manifest's `hash` with the asset's sha256 to tell a stale
+   bucket from a genuinely corrupted download.
 
 ## Update channels (app side)
 
