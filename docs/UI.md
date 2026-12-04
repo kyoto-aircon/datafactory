@@ -114,23 +114,38 @@ Adding a screen later: new `Entity` + `Render` impl in `app/src/`, opened via
 ## Backend connection
 
 - The UI never writes agent identities or credentials into documents. Settings ->
-  Agents manages the app-global agent set; Convert to Factory runs the main agent
-  in the background. Gate stays in the CLI for v1.
+  Agents manages the app-global agent set; Convert to Factory and Gate run the
+  main agent in the background.
 - Compile: `datafactory_compilers::compile(&graph, target)` — pure function of
   the graph, target ∈ {javascript, python, rust}.
 - Run: saves first, then `datafactory_cli::run_command(&["run", path, target, input])`
   — identical code path to the CLI (shells out to node/python3/rustc).
-- Gate: stays in the CLI for v1 (`df gate <file> <id> <target> [--agent <id|mock>] [--agent-config …]`).
-  Unverified AI nodes render BLOCKED and block compile; the inspector says so.
+- Gate: **in the app** since 2026-12-04 — Factory → Gate Selected Machine, the
+  inspector's "Gate for <target>" chip, or `df gate` (identical backend call
+  `datafactory_backend::fulfill_and_gate`). Uses the **main** named agent from
+  Settings → Agents, runs the node's tests outside the agent, and applies the
+  frozen contract in memory (`EditorModel::apply_gated_contract`) — the doc goes
+  dirty and **Save** writes it; gate never writes the file itself. Runs on the
+  background executor, and a result for a machine whose word changed meanwhile is
+  refused rather than applied. Sources/sinks need no recipe; compile stays AI-free.
 - Validation: `datafactory_format::validate(&graph)` on demand (Validate button,
-  status bar).
+  status bar) — graph-level only (self-consistency). Because Compile also asks
+  whether each machine has a recipe for the **current target**, Validate reports
+  that too (`EditorModel::unimplemented_for_target`), so a "valid" answer never
+  disagrees with the next Compile. A failed Compile selects the machine that
+  blocked it and names the CLI command that gives it a recipe.
 - Files: CLI arg or File → Open… accepts any **file** (see "What opens as what"
   below for the classification: `.dfactory` by extension, `.json` by content
   sniff, anything else as text); File → Open Folder…
   (gpui `prompt_for_paths`, directories) opens a **project**. Save = factory:
   `graph.to_json()` to the file + view state to sidecar `<file>.view.json`;
-  text doc: write the buffer back. Untitled docs (New, converted) get Save As
-  via the same native path dialog; a factory saved to a path with no extension
+  text doc: write the buffer back. Untitled docs (New, converted) get **File →
+  Save As…** (`secondary-shift-s`), which uses the native *save* panel
+  (`App::prompt_for_new_path`, seeded with the document's folder and file name) —
+  never `prompt_for_paths`, which is an *open* panel and would demand an existing
+  file. Save on an untitled doc routes to the same panel, and Run on an untitled
+  doc picks a path first (then runs what was just saved). A factory saved to a
+  path with no extension
   is written as `<name>.dfactory` (an explicit extension is kept). The sidecar
   is interface-local and disposable — positions/prefs NEVER enter the canonical
   graph (invariant 1).
@@ -202,10 +217,10 @@ What we ship:
   bar live where they belong: Factory ▸ Compile Target, the Settings "Compile
   target" list (mark + full name), and the status message on switch.
 - **Menus** (left end of the single top bar on Windows/Linux): File (New/Open…/
-  Open Folder…/Save), Edit (Delete Selected Node, Cancel, Settings…), View
+  Open Folder…/Save/Save As…), Edit (Delete Selected Node, Cancel, Settings…), View
   (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
   Project Tree, Tab Bar, Theme ▸, Snap to Grid ▸),
-  Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
+  Factory (Convert to Factory, Gate Selected Machine, Validate/Compile/Run, Compile Target ▸, Tool ▸),
   Help (Send Feedback, About DataFactory). Top-level buttons are fixed-width
   so dropdowns can be positioned without measuring. A dropdown is an absolute
   child of the root, so its **Y**
@@ -994,3 +1009,41 @@ sidebar.
   `set_word` and the buffer is rebuilt when the selection or the word changes
   (`sync_word_edit`), so a caret never becomes a second copy of the document. The
   run input, text docs and the Settings agent/font fields keep lite editing.
+- 2026-12-04 — **Save As is a real command, and saving uses a save panel.** Two bugs
+  reported together: the File menu had no Save As (only Save, which for an untitled
+  doc said "use Save As" — a dead end), and the panel it opened was `prompt_for_paths`,
+  the *open* panel, so an untitled factory could only be saved by picking an existing
+  file. Fixed by adding `SaveAs` to the action set (File → Save As…, `secondary-shift-s`,
+  macOS menu + in-app menu share one `menu_specs` entry) and switching `save_as_dialog`
+  to `App::prompt_for_new_path(dir, Some(name))` via a pure `save_as_seed` (document's
+  own folder/name, else the working directory, `untitled.dfactory` / `untitled.md`).
+  Run no longer stops at "save the factory first": an untitled doc gets the save panel,
+  and `run_after_save` runs the file it just wrote. The menu-ellipsis test allowlist
+  gained "Save As…" — it is a dialog-opening item, which is what that test checks.
+
+- 2026-12-04 — **Gate moves into the app** (reverses the 2026-12-02 "gate stays in
+  the CLI for v1" decision). The user-facing reason: the app could *show* the failure
+  ("no implementation for target 'rust'") but offered no way to act on it, so every new
+  machine meant a terminal round-trip. `Gate` is a Factory-menu command
+  (`Gate Selected Machine`) and an inspector chip on any filter/transform/AI machine
+  without a recipe for the current target; it refuses sources/sinks (the compiler builds
+  those) and never re-gates a machine that already has the recipe. The work runs on the
+  background executor through `datafactory_backend::fulfill_and_gate` — the exact call
+  `df gate` makes — with the **main** agent from Settings → Agents; if no agent is
+  configured it says so and does nothing (no mock fallback in the GUI: a fake frozen
+  implementation is worse than an error). Compile stays a pure function of the graph
+  (invariant 4): the agent authors, the gate tests, the graph records. Applying the
+  result is `EditorModel::apply_gated_contract` — pure, unit-tested, dirty-on-success,
+  and it refuses a result whose machine was renamed or deleted while the agent ran. The
+  gate writes nothing to disk; Save does, which keeps "the file is what you approved".
+
+- 2026-12-04 — **Validate must not disagree with Compile.** Validate answered a
+  graph-level question ("self-consistent?") while Compile answers a target-level one
+  ("does each machine have a recipe for this target?"), so a factory with an ungated
+  filter read "valid" and then failed with a message that named no remedy and had no
+  in-app fix. `EditorModel::unimplemented_for_target(target)` now names those machines
+  (filter/transform/AI without an `implementations` entry for the target); Validate
+  reports them next to "valid", Compile selects the first blocker, and the inspector
+  shows "no <target> recipe" plus the "Gate for <target>" chip. Compile stays a pure
+  function of the graph — the split is unchanged, only the reporting is. Bringing gate
+  into the GUI is a separate decision (logged above).

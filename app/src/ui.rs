@@ -118,6 +118,9 @@ pub struct FactoryView {
     word_hit: Rc<RefCell<WordHit>>,
     /// Left button is down inside the word field (drag-select in progress).
     word_selecting: bool,
+    /// Run was clicked on a document with no path yet: pick one in the save
+    /// panel first, then run what was just saved.
+    run_after_save: bool,
 }
 
 /// Settings "Add custom agent" draft. Values are edited in place by the lite
@@ -494,6 +497,7 @@ impl FactoryView {
             word_edit: None,
             word_hit: Rc::new(RefCell::new(WordHit::default())),
             word_selecting: false,
+            run_after_save: false,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -926,16 +930,25 @@ impl FactoryView {
         if self.ws.is_empty() {
             return;
         }
-        self.model.status = match self.ws.kind(self.ws.active) {
+        let saved = match self.ws.kind(self.ws.active) {
             DocKind::Factory => match self.model.save_as(p.clone()) {
-                Ok(()) => format!("saved as {}", p.display()),
-                Err(e) => e,
+                Ok(()) => Ok(format!("saved as {}", p.display())),
+                Err(e) => Err(e),
             },
             DocKind::Text => match self.text.save_as(p.clone()) {
-                Ok(()) => format!("saved as {}", p.display()),
-                Err(e) => e,
+                Ok(()) => Ok(format!("saved as {}", p.display())),
+                Err(e) => Err(e),
             },
         };
+        let run_now = self.run_after_save && saved.is_ok();
+        self.run_after_save = false;
+        self.model.status = match saved {
+            Ok(msg) => msg,
+            Err(e) => e,
+        };
+        if run_now {
+            self.do_run();
+        }
     }
 
     fn do_toggle_tree(&mut self) {
@@ -1145,22 +1158,45 @@ impl FactoryView {
         .detach();
     }
 
+    /// Where a save panel should start, and the name to put in it: the active
+    /// document's own folder when it has one, else the working directory.
+    fn save_as_seed(&self) -> (PathBuf, String) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if self.ws.is_empty() {
+            return (cwd, format!("untitled.{}", datafactory_format::FILE_EXTENSION));
+        }
+        match self.ws.kind(self.ws.active) {
+            DocKind::Factory => save_panel_seed(
+                self.model.path.as_deref(),
+                &cwd,
+                &format!("untitled.{}", datafactory_format::FILE_EXTENSION),
+            ),
+            DocKind::Text => save_panel_seed(self.text.path.as_deref(), &cwd, "untitled.md"),
+        }
+    }
+
     fn save_as_dialog(this: &Entity<Self>, cx: &mut App) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
+        // A *save* panel: `prompt_for_paths` is the open panel and would force
+        // picking an existing file.
+        let (dir, name) = this.read(cx).save_as_seed();
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
         let this = this.clone();
         cx.spawn(async move |cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.into_iter().next() {
-                    let _ = this.update(cx, |v, cx| {
-                        v.do_save_as(p);
+            if let Ok(Ok(Some(p))) = rx.await {
+                let _ = this.update(cx, |v, cx| {
+                    v.do_save_as(p);
+                    cx.notify();
+                });
+            } else {
+                // Cancelled: a Run that was waiting for a path must not fire on
+                // some later, unrelated save.
+                let _ = this.update(cx, |v, cx| {
+                    if v.run_after_save {
+                        v.run_after_save = false;
+                        v.model.status = "run cancelled — save the factory first".to_string();
                         cx.notify();
-                    });
-                }
+                    }
+                });
             }
         })
         .detach();
@@ -1200,8 +1236,21 @@ impl FactoryView {
             self.model.status = "factory action — open a factory document".to_string();
             return;
         }
+        let target = self.model.target.clone();
         self.model.status = match self.model.validate_status() {
-            Ok(()) => "valid".to_string(),
+            // A valid graph can still lack a recipe per machine. Compile asks for
+            // one, so Validate reports it too instead of a bare "valid".
+            Ok(()) => {
+                let missing = self.model.unimplemented_for_target(&target);
+                if missing.is_empty() {
+                    format!("valid — every machine has a {target} recipe")
+                } else {
+                    format!(
+                        "valid graph — no {target} recipe for: {} (gate them, or switch target)",
+                        missing.join(", ")
+                    )
+                }
+            }
             Err(e) => e,
         };
     }
@@ -1212,10 +1261,138 @@ impl FactoryView {
             return;
         }
         self.model.show_output = true;
+        let target = self.model.target.clone();
         self.model.status = match self.model.compile() {
-            Ok(()) => format!("compiled to {}", self.model.target),
-            Err(e) => e,
+            Ok(()) => format!("compiled to {target}"),
+            Err(e) => {
+                // Point at the machine that stops the compile; the inspector
+                // then shows its state and the way out.
+                let blocked = self.model.unimplemented_for_target(&target);
+                if let Some(id) = blocked.first() {
+                    self.model.selected = Some(id.clone());
+                    format!("{e} — gate it from the CLI (df gate <file> {id} {target}), or switch target")
+                } else {
+                    e
+                }
+            }
         };
+    }
+
+    /// Gate the selected machine: the main agent drafts a recipe for the current
+    /// target, the gate runs the machine's tests OUTSIDE the agent, and only a
+    /// passing recipe is frozen into the graph. Same backend call as `df gate`
+    /// (`datafactory_backend::fulfill_and_gate`); compile stays AI-free.
+    fn do_gate(&mut self, cx: &mut Context<Self>) {
+        if !self.active_is_factory() {
+            self.model.status = "factory action — open a factory document".to_string();
+            return;
+        }
+        let Some(id) = self.model.selected.clone() else {
+            self.model.status = "select a machine to gate first".to_string();
+            return;
+        };
+        let Some(node) = self.model.graph.nodes.get(&id) else {
+            return;
+        };
+        if !matches!(node.kind, NodeKind::Filter | NodeKind::Transform | NodeKind::Ai) {
+            self.model.status = format!(
+                "{id} is a {} — only filter, transform and AI machines need a recipe",
+                kind_label(&node.kind)
+            );
+            return;
+        }
+        let target = self.model.target.clone();
+        let word = node.word.clone();
+        let implemented = node
+            .contract
+            .as_ref()
+            .map(|c| c.implementations.iter().any(|i| i.target == target))
+            .unwrap_or(false);
+        if implemented {
+            self.model.status = format!("{id} already has a {target} recipe — change its word to re-gate");
+            return;
+        }
+        let (agent_id, entry) = match self.agents.resolve_main() {
+            Ok(v) => v,
+            Err(e) => {
+                self.model
+                    .status = format!("gate: {e} — add an agent in Settings");
+                return;
+            }
+        };
+        let agent_name = self.agents.display_name(agent_id).to_string();
+        let config = entry.to_config();
+        let mut graph = self.model.graph.clone();
+        self.model.show_output = true;
+        self.model.status = format!("gating {id} for {target}…");
+        self.model.output = format!("gating {id} ({:?}) for {target} with {agent_name}\n", node.kind);
+        cx.spawn(async move |this, cx| {
+            let gate_id = id.clone();
+            let gate_target = target.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let agent = datafactory_backend::AcpAgent::new(config);
+                    match datafactory_backend::fulfill_and_gate(
+                        &agent,
+                        &mut graph,
+                        &gate_id,
+                        &gate_target,
+                    ) {
+                        Ok(report) => Ok((graph, report)),
+                        Err(e) => Err(e),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.on_gate_result(&id, &word, &target, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Apply a gate result: a passing recipe is frozen onto the machine it was
+    /// drafted for; a failing one is reported and nothing is written.
+    fn on_gate_result(
+        &mut self,
+        id: &NodeId,
+        word: &str,
+        target: &str,
+        result: Result<(Graph, datafactory_backend::GateReport), datafactory_backend::BackendError>,
+    ) {
+        let (graph, report) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.model.status = format!("gate failed: {e}");
+                self.model.output = format!("gate failed for {id}: {e}\n");
+                return;
+            }
+        };
+        if !report.passed {
+            self.model.status = format!("{id} failed the gate — nothing was written");
+            self.model.output = format!(
+                "{id} failed the gate for {target} ({} case(s)):\n{}",
+                report.failures.len(),
+                report.failures.join("\n")
+            );
+            return;
+        }
+        // The agent runs off the UI thread, so the machine may have moved on.
+        match self.model.apply_gated_contract(id, word, &graph) {
+            Ok(version) => {
+                self.model.status = format!(
+                    "{id} passed the gate — {target} recipe frozen (v{version}). Save to keep it"
+                );
+                self.model.output = format!(
+                    "{id} passed the gate for {target} (frozen v{version})\ncompile it with Compile, or `df compile <file> {target}`"
+                );
+            }
+            Err(e) => {
+                self.model.status = e;
+                self.model.output = format!("{id}: gate result not applied");
+            }
+        }
     }
 
     fn do_run(&mut self) {
@@ -2796,6 +2973,12 @@ impl Render for FactoryView {
         };
         let root = {
             let this = this.clone();
+            root.on_action::<SaveAs>(move |_, _, cx| {
+                FactoryView::save_as_dialog(&this, cx);
+            })
+        };
+        let root = {
+            let this = this.clone();
             root.on_action::<OpenFolder>(move |_, _, cx| {
                 FactoryView::open_folder_dialog(&this, cx);
             })
@@ -2857,7 +3040,33 @@ impl Render for FactoryView {
         let root = bind!(root, ResetStageView, do_reset_stage_view);
         let root = bind!(root, Validate, do_validate);
         let root = bind!(root, Compile, do_compile);
-        let root = bind!(root, Run, do_run);
+        // Run needs a path: an unsaved document gets the save panel first, then runs.
+        let root = {
+            let this = this.clone();
+            root.on_action::<Run>(move |_, _, cx| {
+                if this.read(cx).needs_save_as() {
+                    this.update(cx, |v, _| v.run_after_save = true);
+                    FactoryView::save_as_dialog(&this, cx);
+                } else {
+                    this.update(cx, |v, cx| {
+                        v.do_run();
+                        cx.notify();
+                    });
+                }
+            })
+        };
+        // Gate runs an agent off the UI thread, so it needs the view's Context.
+        let root = {
+            let this = this.clone();
+            root.on_action::<Gate>(move |_, _, cx| {
+                this.update(cx, |v, cx| {
+                    v.menu_open = None;
+                    v.sub_open = None;
+                    v.do_gate(cx);
+                    cx.notify();
+                });
+            })
+        };
         let root = bind!(root, TargetJavaScript, do_set_target, "javascript");
         let root = bind!(root, TargetPython, do_set_target, "python");
         let root = bind!(root, TargetRust, do_set_target, "rust");
@@ -4063,6 +4272,16 @@ impl FactoryView {
                 if let Some(node) = self.model.graph.nodes.get(id) {
                     let blocked = matches!(node.kind, NodeKind::Ai)
                         && !node.contract.as_ref().map(|c| c.is_frozen()).unwrap_or(false);
+                    let target = self.model.target.clone();
+                    let implemented: Vec<String> = node
+                        .contract
+                        .as_ref()
+                        .map(|c| c.implementations.iter().map(|i| i.target.clone()).collect())
+                        .unwrap_or_default();
+                    let needs_recipe = matches!(
+                        node.kind,
+                        NodeKind::Filter | NodeKind::Transform | NodeKind::Ai
+                    ) && !implemented.iter().any(|t| *t == target);
                     panel = panel
                         .child(
                             div()
@@ -4083,7 +4302,7 @@ impl FactoryView {
                                 .t_xs(fs)
                                 .text_color(if blocked { rgba(th.danger_bright) } else { rgba(th.ok) })
                                 .child(if blocked {
-                                    "BLOCKED: unverified AI node — gate it with `df gate <file> <id> <target>` (CLI), then reopen".to_string()
+                                    format!("BLOCKED: unverified AI node — gate it from the CLI (`df gate <file> {id} {target}`), then reopen")
                                 } else {
                                     match &node.contract {
                                         Some(c) if c.is_frozen() => format!(
@@ -4097,6 +4316,47 @@ impl FactoryView {
                                     }
                                 }),
                         )
+                        .child(
+                            // Compile needs a recipe per target: say whether this
+                            // machine has one, so the error never arrives cold.
+                            div()
+                                .t_xs(fs)
+                                .text_color(rgba(if needs_recipe {
+                                    th.danger
+                                } else {
+                                    th.text_dim
+                                }))
+                                .child(if needs_recipe {
+                                    format!(
+                                        "no {target} recipe — gate it, or compile to {}",
+                                        if implemented.is_empty() {
+                                            "a language it has (none yet)".to_string()
+                                        } else {
+                                            implemented.join("/")
+                                        }
+                                    )
+                                } else if implemented.iter().any(|t| *t == target) {
+                                    format!("{target} recipe: present")
+                                } else {
+                                    // Sources and sinks are built by the compiler itself.
+                                    format!("{} — no {target} recipe needed", kind_label(&node.kind))
+                                }),
+                        )
+                        .child(if needs_recipe {
+                            // The fix for the status-bar error, next to the machine it names.
+                            Self::chip(
+                                this,
+                                th,
+                                fs,
+                                &format!("gate-{id}"),
+                                &format!("Gate for {target}"),
+                                false,
+                                |v, cx| v.do_gate(cx),
+                            )
+                            .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        })
                         .child(Self::chip(this, th, fs, &format!("del-{id}"), "Delete node", false, {
                             let id = id.clone();
                             move |v, _| v.model.delete_node(&id)

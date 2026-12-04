@@ -451,6 +451,63 @@ impl EditorModel {
         datafactory_format::validate(&self.graph).map_err(|e| e.to_string())
     }
 
+    /// Machines a compile to `target` cannot build: filter / transform / AI nodes
+    /// with no `implementations` entry for that target. `validate` answers the
+    /// graph-level question (is this document self-consistent?); this answers the
+    /// target-level one compile asks, so Validate and Compile cannot disagree.
+    pub fn unimplemented_for_target(&self, target: &str) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self
+            .graph
+            .nodes
+            .values()
+            .filter(|n| matches!(n.kind, NodeKind::Filter | NodeKind::Transform | NodeKind::Ai))
+            .filter(|n| {
+                !n.contract
+                    .as_ref()
+                    .map(|c| c.implementations.iter().any(|i| i.target == target))
+                    .unwrap_or(false)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Take the frozen contract a gate produced for `id` onto the live graph.
+    /// The agent ran off the UI thread, so refuse when the machine no longer
+    /// reads what was gated — a result for someone else's word is not applied.
+    /// Returns the frozen node version; the doc becomes dirty (the gate writes
+    /// nothing to disk here — Save does that).
+    pub fn apply_gated_contract(
+        &mut self,
+        id: &NodeId,
+        gated_word: &str,
+        gated: &Graph,
+    ) -> Result<u32, String> {
+        match self.graph.nodes.get(id) {
+            Some(n) if n.word == gated_word => {}
+            Some(_) => {
+                return Err(format!(
+                    "{id} changed while gating — nothing applied, gate it again"
+                ))
+            }
+            None => return Err(format!("{id} was deleted while gating")),
+        }
+        let Some(contract) = gated.nodes.get(id).and_then(|n| n.contract.clone()) else {
+            return Err(format!("{id} passed the gate but returned no contract"));
+        };
+        let version = contract
+            .frozen
+            .as_ref()
+            .map(|f| f.node_version)
+            .unwrap_or(1);
+        if let Some(node) = self.graph.nodes.get_mut(id) {
+            node.contract = Some(contract);
+        }
+        self.dirty = true;
+        Ok(version)
+    }
+
     /// Deterministic compile, same code path as the CLI. AI is never here.
     pub fn compile(&mut self) -> Result<(), String> {
         let code =
@@ -867,6 +924,28 @@ pub fn factory_save_path(path: &Path) -> PathBuf {
             s.push(datafactory_format::FILE_EXTENSION);
             PathBuf::from(s)
         }
+    }
+}
+
+/// Seed for a save panel: the folder to start in and the name to suggest. A
+/// document that already has a path saves next to itself under its own name; an
+/// untitled one starts in `fallback_dir` (the working directory) as `fallback_name`.
+pub fn save_panel_seed(
+    path: Option<&Path>,
+    fallback_dir: &Path,
+    fallback_name: &str,
+) -> (PathBuf, String) {
+    match path {
+        Some(p) => (
+            p.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| fallback_dir.to_path_buf()),
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| fallback_name.to_string()),
+        ),
+        None => (fallback_dir.to_path_buf(), fallback_name.to_string()),
     }
 }
 
@@ -1356,6 +1435,93 @@ mod tests {
         m.connect(&ai, &b).unwrap();
         assert!(m.validate_status().is_err());
         assert!(m.compile().is_err(), "unverified AI node blocks compile");
+    }
+
+    #[test]
+    fn save_panel_seed_starts_beside_a_saved_doc_and_in_cwd_for_untitled() {
+        let cwd = Path::new("/work");
+        // untitled: working directory + the default name
+        assert_eq!(
+            save_panel_seed(None, cwd, "untitled.dfactory"),
+            (PathBuf::from("/work"), "untitled.dfactory".to_string())
+        );
+        // already saved: its own folder and file name, so saving keeps its place
+        assert_eq!(
+            save_panel_seed(Some(Path::new("/work/factories/demo.dfactory")), cwd, "untitled.dfactory"),
+            (PathBuf::from("/work/factories"), "demo.dfactory".to_string())
+        );
+        // a bare relative name has no parent to start in
+        assert_eq!(
+            save_panel_seed(Some(Path::new("demo.json")), cwd, "untitled.dfactory"),
+            (PathBuf::from("/work"), "demo.json".to_string())
+        );
+    }
+
+    #[test]
+    fn gate_result_is_applied_only_to_the_machine_it_was_drafted_for() {
+        let mut m = EditorModel::new_empty();
+        let f = m.stamp(NodeKind::Filter, 300.0, 44.0);
+        m.target = "rust".to_string();
+        let word = m.graph.nodes.get(&f).unwrap().word.clone();
+
+        // a gated graph carrying a frozen rust contract for `f`
+        let mut gated = m.graph.clone();
+        let mut contract = datafactory_format::NodeContract {
+            prompt: word.clone(),
+            tests: vec![],
+            examples: vec![],
+            implementations: vec![datafactory_format::Implementation {
+                target: "rust".to_string(),
+                function: "|v| v".to_string(),
+            }],
+            frozen: None,
+        };
+        datafactory_backend::freeze_node(&mut contract);
+        gated.nodes.get_mut(&f).unwrap().contract = Some(contract);
+
+        // a stale result (machine renamed meanwhile) is refused, not applied
+        m.dirty = false; // stamping dirtied it; nothing below may dirty it again
+        assert!(m.apply_gated_contract(&f, "some older word", &gated).is_err());
+        assert!(m.graph.nodes.get(&f).unwrap().contract.is_none());
+        assert!(!m.dirty);
+
+        // the matching one lands, freezes at v1, dirties the doc, and unblocks
+        assert_eq!(m.apply_gated_contract(&f, &word, &gated), Ok(1));
+        assert!(m.dirty);
+        assert!(m.graph.nodes.get(&f).unwrap().contract.as_ref().unwrap().is_frozen());
+        assert!(m.unimplemented_for_target("rust").is_empty());
+
+        // an unknown machine is refused too
+        assert!(m.apply_gated_contract(&"nope".to_string(), &word, &gated).is_err());
+    }
+
+    #[test]
+    fn valid_graph_can_still_name_machines_that_block_a_target() {
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let f = m.stamp(NodeKind::Filter, 300.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 540.0, 44.0);
+        m.connect(&a, &f).unwrap();
+        m.connect(&f, &b).unwrap();
+        // Self-consistent document: validation is graph-level and says so ...
+        assert!(m.validate_status().is_ok());
+        // ... while compile asks per target, and the filter has no recipe yet.
+        m.target = "rust".to_string();
+        assert_eq!(m.unimplemented_for_target("rust"), vec![f.clone()]);
+        assert!(m.compile().is_err());
+        // A recipe for one target only satisfies that target.
+        m.graph.nodes.get_mut(&f).unwrap().contract = Some(datafactory_format::NodeContract {
+            prompt: "keep matching rows".to_string(),
+            tests: vec![],
+            examples: vec![],
+            implementations: vec![datafactory_format::Implementation {
+                target: "javascript".to_string(),
+                function: "(x) => x".to_string(),
+            }],
+            frozen: None,
+        });
+        assert!(m.unimplemented_for_target("javascript").is_empty());
+        assert_eq!(m.unimplemented_for_target("rust"), vec![f.clone()]);
     }
 
     #[test]

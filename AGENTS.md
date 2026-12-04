@@ -49,7 +49,8 @@ sandboxed component runtime, `df extension` commands, `go` target as a compile-o
 extension), projections, MCP server, GPUI desktop app
 (`app/` crate, first GUI host — menus/settings/UI-scale/themes per `docs/UI.md`; two themes,
 Pixel default; Settings Agents list with set-main/remove, custom add and registry install;
-gate wiring inside the GUI is next).
+File → Save As… through a real save panel; Factory → Gate Selected Machine / the inspector's
+"Gate for <target>" chip fulfill a machine with the main agent and freeze it in place).
 Remaining: raw-model agent tier + gate-failure repair loop, host-side `run`/`gate` for
 extension targets (a WIT/manifest contract decision, see `extensions/README.md`),
 typed ports + WGSL target, live execution (Phase 4), prose extraction (Phase 6),
