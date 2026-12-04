@@ -96,7 +96,13 @@ fn resolve_cwd(config: &AgentConfig) -> Result<PathBuf, AgentError> {
 
 fn map_acp_error(command: &str, e: acp::Error) -> AgentError {
     let msg = e.to_string();
-    if msg.to_lowercase().contains("spawn") {
+    let lower = msg.to_lowercase();
+    // The SDK reports a missing executable differently per platform
+    // ("No such file or directory" on Unix, "program not found" on Windows).
+    if lower.contains("spawn")
+        || lower.contains("program not found")
+        || lower.contains("no such file")
+    {
         AgentError::Spawn(command.to_string(), msg)
     } else {
         AgentError::Protocol(msg)
@@ -118,7 +124,9 @@ fn run_with_agent(config: &AgentConfig, prompt_text: &str) -> Result<String, Age
     let result = runtime.block_on(async move {
         tokio::time::timeout(timeout, async move {
             let local = tokio::task::LocalSet::new();
-            local.run_until(run_client(command, args, cwd, prompt_text)).await
+            local
+                .run_until(run_client(command, args, cwd, prompt_text))
+                .await
         })
         .await
     });
@@ -138,12 +146,12 @@ async fn run_client(
     cwd: PathBuf,
     prompt_text: String,
 ) -> Result<String, acp::Error> {
-    use acp::schema::ProtocolVersion;
     use acp::schema::v1::{
-        ContentBlock, Implementation as ClientInfo, InitializeRequest,
-        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-        SessionNotification, SessionUpdate, StopReason,
+        ContentBlock, Implementation as ClientInfo, InitializeRequest, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, SessionNotification, SessionUpdate,
+        StopReason,
     };
+    use acp::schema::ProtocolVersion;
 
     let agent = acp::AcpAgent::new(acp::AcpAgentConfig::new(command).args(args));
     acp::Client
@@ -165,10 +173,8 @@ async fn run_client(
             // version and refuse to continue on a mismatch.
             let init = cx
                 .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1).client_info(ClientInfo::new(
-                        "datafactory",
-                        env!("CARGO_PKG_VERSION"),
-                    )),
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_info(ClientInfo::new("datafactory", env!("CARGO_PKG_VERSION"))),
                 )
                 .block_task()
                 .await?;
@@ -212,13 +218,20 @@ async fn run_client(
 
 /// Build the fulfillment request sent to the agent. The reply contract: exactly
 /// one JSON object `{ "target": ..., "function": ... }`, optionally fenced.
-pub fn build_prompt(prompt: &str, target: &str, tests: &[TestCase], examples: &[Example]) -> String {
+pub fn build_prompt(
+    prompt: &str,
+    target: &str,
+    tests: &[TestCase],
+    examples: &[Example],
+) -> String {
     let tests_json = serde_json::to_string(tests).unwrap_or_else(|_| "[]".to_string());
     let examples_json = serde_json::to_string(examples).unwrap_or_else(|_| "[]".to_string());
     let shape = match target {
         "javascript" => "a JavaScript arrow function, e.g. (x) => x * 2",
         "python" => "a Python lambda, e.g. lambda x: x * 2",
-        "rust" => "a Rust closure over json::Value, e.g. |x: Value| Value::Number(x.as_f64() * 2.0)",
+        "rust" => {
+            "a Rust closure over json::Value, e.g. |x: Value| Value::Number(x.as_f64() * 2.0)"
+        }
         other => other,
     };
     format!(
