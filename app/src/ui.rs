@@ -3,6 +3,7 @@
 //! state only — never written into the graph file.
 
 use crate::actions::*;
+use crate::feedback;
 use crate::icons;
 use crate::model::*;
 use crate::theme::{self as themes, FontSlot, Theme, ThemeId};
@@ -105,6 +106,9 @@ pub struct FactoryView {
     registry: Option<datafactory_backend::Registry>,
     registry_status: String,
     registry_open: bool,
+    /// Help → Send Feedback: the message being typed into the inline strip
+    /// (`Some` while composing). Enter hands it to `feedback::open_issue`.
+    feedback_draft: Option<String>,
 }
 
 /// Settings "Add custom agent" draft. Values are edited in place by the lite
@@ -334,6 +338,7 @@ impl FactoryView {
             registry: None,
             registry_status: String::new(),
             registry_open: false,
+            feedback_draft: None,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -628,6 +633,37 @@ impl FactoryView {
     fn confirm_update_cancel(&mut self) {
         self.confirm_update = false;
         self.model.status = "update canceled — unsaved files were not saved".to_string();
+    }
+
+    /// Help → Send Feedback: start composing in the inline strip. gpui 0.2.2 has
+    /// no text input (docs/UI.md decision log 2026-12-02), so this reuses the
+    /// Settings font-field typing surface: keystrokes append to a buffer
+    /// (`on_key`), Backspace pops (`do_backspace`), Enter opens GitHub's
+    /// pre-filled form (`do_feedback_send`), Esc cancels (`do_cancel`).
+    fn do_feedback(&mut self) {
+        self.feedback_draft = Some(String::new());
+        self.model.status =
+            "feedback: type your message — Enter opens GitHub's pre-filled issue form, Esc cancels"
+                .to_string();
+    }
+
+    /// Enter or the strip's chip: open the pre-filled GitHub form in the user's
+    /// browser. Nothing is posted from the app and no credentials are involved —
+    /// the user reviews the issue and submits it on GitHub.
+    fn do_feedback_send(&mut self) {
+        let message = self.feedback_draft.take().unwrap_or_default();
+        self.model.status = match feedback::open_issue(&message) {
+            Ok(()) => format!(
+                "feedback: opened GitHub in your browser — review the issue, then submit (label: {})",
+                feedback::LABEL
+            ),
+            Err(e) => format!("feedback: {e}"),
+        };
+    }
+
+    fn do_feedback_cancel(&mut self) {
+        self.feedback_draft = None;
+        self.model.status = "feedback cancelled".to_string();
     }
 
     /// Apply the pending update per the installation method (Scoop vs GitHub
@@ -1054,6 +1090,10 @@ impl FactoryView {
             self.model.status = "new agent cancelled".to_string();
             return;
         }
+        if self.feedback_draft.is_some() {
+            self.do_feedback_cancel();
+            return;
+        }
         if self.edit_font.take().is_some() {
             self.model.status = "font edit cancelled".to_string();
             return;
@@ -1074,6 +1114,10 @@ impl FactoryView {
     fn do_backspace(&mut self) {
         if let (Some(draft), Some(field)) = (self.agent_draft.as_mut(), self.agent_field) {
             draft.field_mut(field).pop();
+            return;
+        }
+        if let Some(buf) = self.feedback_draft.as_mut() {
+            buf.pop();
             return;
         }
         if let Some((_, buf)) = self.edit_font.as_mut() {
@@ -1440,6 +1484,28 @@ impl FactoryView {
                         }
                         cx.notify();
                     }
+                }
+            }
+            return;
+        }
+        // While the feedback strip is open, keystrokes go into its message
+        // buffer; Enter opens GitHub's form (do_feedback_send), Esc/Backspace via
+        // do_cancel / do_backspace.
+        if self.feedback_draft.is_some() {
+            if ks.key == "enter" {
+                self.do_feedback_send();
+                cx.notify();
+                return;
+            }
+            if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
+                return;
+            }
+            if let Some(ch) = &ks.key_char {
+                if ch.chars().count() == 1 {
+                    if let Some(buf) = self.feedback_draft.as_mut() {
+                        buf.push(ch.chars().next().unwrap());
+                    }
+                    cx.notify();
                 }
             }
             return;
@@ -2242,6 +2308,51 @@ impl Render for FactoryView {
             div().into_any_element()
         };
 
+        /* ----- feedback strip: type a message, Enter opens GitHub's form ----- */
+        let feedback_strip: AnyElement = if let Some(buf) = self.feedback_draft.as_ref() {
+            let mut bar = div()
+                .id(ElementId::Name("feedback-strip".into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .bg(rgba(th.panel))
+                .border_b_1()
+                .border_color(rgba(th.border))
+                .t_xs(fs)
+                .text_color(rgba(th.text_body))
+                .child("send feedback — a pre-filled GitHub issue opens in your browser (version, OS/arch and the log tail are added); you review and submit it there:");
+            bar = bar
+                .child(
+                    // no text input in gpui 0.2.2: this is the Settings
+                    // font-field typing surface — a keystroke buffer with a
+                    // trailing `_` caret, not a real field
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(rad(th, 0.375))
+                        .bg(rgba(th.chip_bg))
+                        .border_1()
+                        .border_color(rgba(th.accent))
+                        .t_xs(fs)
+                        .text_color(rgba(th.accent_bright))
+                        .truncate()
+                        .child(format!("{buf}_")),
+                )
+                .child(Self::chip(&this, th, fs, "feedback-send", "Open GitHub", false, |v, _| {
+                    v.do_feedback_send();
+                }))
+                .child(Self::chip(&this, th, fs, "feedback-cancel", "Cancel", false, |v, _| {
+                    v.do_feedback_cancel();
+                }));
+            bar.into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
         /* ----- main row: [tree | split] (stage | text pane | welcome) [split | right] ----- */
         let tree_side: Vec<AnyElement> = if self.ws.root.is_some() && self.ws.show_tree {
             vec![
@@ -2509,6 +2620,7 @@ impl Render for FactoryView {
         let root = bind!(root, SnapToGridOn, do_set_snap, true);
         let root = bind!(root, SnapToGridOff, do_set_snap, false);
         let root = bind!(root, About, do_about);
+        let root = bind!(root, Feedback, do_feedback);
 
         /* ----- everything below the top bar -----
            One relative column (same layout as before) so an open menu can lay a
@@ -2526,6 +2638,7 @@ impl Render for FactoryView {
             .child(tab_strip)
             .child(confirm_strip)
             .child(update_strip)
+            .child(feedback_strip)
             .child(
                 div()
                     .flex()

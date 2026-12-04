@@ -25,6 +25,7 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the app-global `config.json` |
 | `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / main row (tree \| stage \| right panel, with drag splitters) / output panel / status bar. Every pane has a header with an `x` close control and is resizable by its splitter (see "Panels"). Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 | `app/src/titlebar.rs` | Custom titlebar (see "Titlebar"): app name + active doc left, minimize/maximize/close right, per-OS drag. Colors from `theme.rs` only; glyphs drawn in code on a canvas (no emoji, no new assets) |
+| `app/src/feedback.rs` | Send Feedback (see "Menus & settings"): pure, unit-tested GitHub "new issue" URL builder (percent-encoding, length caps, label) plus the browser shell-out (`cmd /C start` / `open` / `xdg-open`). No auth, nothing stored |
 
 Screen layout (top to bottom): **custom titlebar** (window chrome, see "Titlebar") →
 **one top bar** (menus + action chips, see below) →
@@ -195,8 +196,9 @@ What we ship:
   (UI Zoom In/Out/Reset, Toggle Output Panel, Toggle Inspector, Reset Stage View,
   Project Tree, Tab Bar, Theme ▸, Snap to Grid ▸),
   Factory (Convert to Factory, Validate/Compile/Run, Compile Target ▸, Tool ▸),
-  Help (About). Top-level buttons are fixed-width so dropdowns can be positioned
-  without measuring. A dropdown is an absolute child of the root, so its **Y**
+  Help (Send Feedback, About DataFactory). Top-level buttons are fixed-width
+  so dropdowns can be positioned without measuring. A dropdown is an absolute
+  child of the root, so its **Y**
   (top-level panel and its submenu alike) is
   `(titlebar BAR_H + 2.25) * rem + 1px` — custom titlebar + top-bar `py_1`
   padding + 1.75rem button + 1px border — which makes it hang below the menu
@@ -264,6 +266,25 @@ What we ship:
   matching OS/arch is downloaded and swapped in (Windows: a detached helper script
   renames the running exe aside after quit, then relaunches; Unix: rename-over +
   relaunch immediately), and the app quits.
+- **Feedback:** Help → Send Feedback opens GitHub's own "new issue" form for
+  `kyoto-aircon/datafactory` in the user's browser, pre-filled
+  (`…/issues/new?title=…&body=…&labels=desktop-app-feedback`) — the user reviews
+  it there and submits it. The app posts nothing and stores no credentials: no
+  auth, no OAuth, no token, no HTTP client. Opening the page reuses the Updates
+  shell-out pattern (`app/src/feedback.rs`: `cmd /C start` on Windows, `open` on
+  macOS, `xdg-open` elsewhere), so no new dependency. The message is collected in
+  an inline strip (the tab-close / update-confirm pattern, never a modal) that
+  reuses the Settings font-field keystroke editing — gpui 0.2.2 has no text
+  input, so it is a typing buffer with a `_` caret, not a text field: Enter opens
+  the form, Esc cancels, the strip's chips do the same. The body carries the typed
+  message plus the context a maintainer asks for anyway: app version (+ short
+  commit), OS/arch, and the capped tail of the app log (the log file NAME only,
+  never the absolute path with the account name). Every value is percent-encoded
+  and length-capped (pure functions, unit-tested: spaces, newlines, `#`/`&`/`?`,
+  unicode, the label, the truncation cap). With no typed message the body is a
+  two-line scaffold to fill in on GitHub. **The `desktop-app-feedback` label must
+  exist on the repository** or GitHub silently drops it from the form — the app
+  reports that, it does not create labels.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
 - **Theme** is an **app-global** preference, not per file: chosen in Settings (Theme
@@ -550,6 +571,29 @@ sidebar.
 
 ## Decision log
 
+- 2026-12-04 — **Send Feedback** (issue #33): Help → Send Feedback opens GitHub's
+  own "new issue" form pre-filled for this repo
+  (`…/issues/new?title=…&body=…&labels=desktop-app-feedback`) in the user's
+  browser; the user reviews and submits it, so the app stores **no credentials**
+  (no auth, no OAuth, no token, no HTTP client). Surface: the **Help menu**, not
+  the titlebar — Help already holds About and is the conventional home for
+  report-an-issue (Apple HIG), it is one `menu_specs()` item on both menu
+  front-ends, and the titlebar is window chrome whose one conditional button
+  exists because an update is urgent and version-specific (feedback is neither)
+  and would need a new button/glyph squeezed next to minimize/maximize/close.
+  Typing: gpui 0.2.2 has no text input and v1 has no text fields (2026-12-02), so
+  the message is collected in the inline-strip pattern (tab close / update
+  confirm) using the Settings font-field keystroke editing — Enter opens the
+  form, Esc cancels, nothing pretends to be a text field. Pre-filled context: app
+  version + short commit, OS/arch, and the capped tail of `datafactory.log` (file
+  name only, never the absolute path). `app/src/feedback.rs` builds the URL in
+  pure unit-tested functions (percent-encoding, caps, label) and shells out to
+  the platform opener — on Windows `cmd /C start "" <url>` with the URL passed
+  through `raw_arg` **quoted**, because `cmd` splits an unquoted URL on the `&`
+  between query parameters (verified: `arg` cannot fix this, it only quotes on
+  spaces and escapes inner quotes as `\"`). **The `desktop-app-feedback` label
+  must exist on the repository** or GitHub drops it from the pre-filled form; the
+  app reports that, it does not create labels.
 - 2026-12-03 — custom titlebar replaces the system titlebar (see "Titlebar"): gpui
   0.2.2 API verified from the crate source — `appears_transparent` hides the caption
   on Windows and makes the macOS titlebar transparent (traffic lights kept at

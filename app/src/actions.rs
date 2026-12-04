@@ -67,6 +67,7 @@ actions!(
         ToolDelete,
         // Help
         About,
+        Feedback,
         // chip-only (Settings panel / titlebar), no menu entry, no keybind
         Update,
     ]
@@ -186,7 +187,10 @@ pub fn menu_specs() -> Vec<MenuSpec> {
         },
         MenuSpec {
             name: "Help",
-            items: vec![item!("About DataFactory", None, About)],
+            items: vec![
+                item!("Send Feedback", None, Feedback),
+                item!("About DataFactory", None, About),
+            ],
         },
     ]
 }
@@ -298,6 +302,9 @@ mod tests {
         assert!(find("View", "Project Tree") && find("View", "Tab Bar"));
         assert!(find("Factory", "Run") && find("Factory", "Convert to Factory"));
         assert!(find("Help", "About DataFactory"));
+        // feedback opens the browser on GitHub's own form: no in-app dialog, so
+        // no ellipsis (and no keybind — it is a menu command, not a frequent one)
+        assert!(find("Help", "Send Feedback"));
         // submenus exist
         let factory = specs.iter().find(|m| m.name == "Factory").unwrap();
         let subs: Vec<&str> = factory
