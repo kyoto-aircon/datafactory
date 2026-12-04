@@ -342,15 +342,11 @@ Themes are **pure data** in `app/src/theme.rs` (`ThemeId` + `Theme`: color token
 - **Pixel** — the **default** theme, inspired by rebased.gitlab.com (GitLab Rebased
   2026): near-black page (`#050408`), tiles with 1px hairline edges
   (`rgba(247,247,245,0.14)`), square corners everywhere, monospace-feel microcopy.
-  The stage grid is **uniform in every theme**: hairline lines plus one dot per cell
-  corner in the theme's `grid`/`dot` tokens — clearly visible but subtle at any
-  zoom (adaptive line step, see "Geometry"). On top of that, the pixel theme keeps
-  a **faint pixel-art beam backdrop** at 4× cell resolution (one dithered square per
-  4×4 cells, colored from two ramps — cool: purples/blues/pinks; warm:
-  oranges/creams/reds, sampled from the site's own backdrop generator, quantized
-  with a 4×4 Bayer ordered dither, deterministic hash of cell coords, drawn in code
-  on the canvas, never an image asset) UNDER the uniform grid, so the beams
-  decorate without ever hiding the grid. In pixel theme: ports are squares, belts
+  The stage grid is **one uniform colour everywhere, in every theme**: hairline
+  lines plus the SAME single dot colour (the theme's `dot` token) at every cell
+  corner — clearly visible but subtle at any zoom (adaptive line step, see
+  "Geometry"). No colour ramp across the stage and no larger square per N×N cells:
+  the pixel theme is uniform here too. In pixel theme: ports are squares, belts
   are stepped (bezier quantized to an 8-unit grid, drawn as right-angle segments),
   machine silhouettes get a hard offset pixel shadow, and machine kinds use vivid
   data-viz colors (green/amber/orange/purple/aqua). Chrome (top bar, panels, chips)
@@ -405,7 +401,7 @@ Component inventory (all in `app/src/ui.rs`):
 | machine tile | per-kind **silhouette** (Source = disc, Filter = right-pointing triangle, Transform = hexagon, AI = diamond, Sink = square) painted on the shapes canvas from one pure outline (`kind_outline` in model.rs) that also drives hit-testing; the tile div on top carries only centered kind label + truncated word + BLOCKED badge; border = outer outline in border color + inset outline in kind color; pixel theme adds a hard offset shadow silhouette | one per node |
 | port dot | painted circle (base) / square (pixel) in belts canvas | out (green) / in (blue) / hot (amber) |
 | belt | painted in belts canvas as **constant-width segment quads + joint caps** (round caps in base, square caps in pixel) over a bezier (base) / 8-unit-stepped (pixel) centerline — never a miter offset polygon, which pinches at joints | one per graph belt |
-| grid | painted lines at cell corners with adaptive step + one uniform dot per corner in EVERY theme (`grid`/`dot` tokens — clearly visible, subtle); pixel theme additionally paints the faint dithered beam backdrop at 4× cells underneath | stage background |
+| grid | painted lines at cell corners with adaptive step + one uniform `dot` square per corner, same colour everywhere in EVERY theme (`grid`/`dot` tokens — clearly visible, subtle); no per-cell or per-block colour variation | stage background |
 | cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
 | pane header | one row: pane title left (muted bold, truncates), `x` `chip` right; hairline `border_soft` under it | tree, settings, inspector, output panes |
 | splitter | 5px `rems(0.3125)` pane-edge band, `th.bg` at rest / `th.accent` on hover, resize cursor; mouse-down starts the root-level resize drag | tree \| stage, stage \| right panel, main row \| output |
@@ -541,9 +537,10 @@ sidebar.
 - No modal dialogs in v1 — status bar carries errors and hints.
 - Base theme: don't "modernize" the prototype's look; the GUI must feel like the prototype.
 - Pixel theme: pixel art is drawn in code on the stage canvas only, and it is
-  **deterministic** (hash of grid cell coords — no RNG, no animation loop in v1).
-  Chrome stays flat tiles + hairlines; no gradients, glows, or rounded corners in
-  pixel theme; the colored beams are quantized ramp stops (Bayer dither), not smooth blends.
+  **deterministic** (a pure function of the graph and the view — no RNG, no
+  animation loop in v1). Chrome stays flat tiles + hairlines; no gradients, glows,
+  or rounded corners in pixel theme; the grid is flat single-colour — no dithering,
+  no ramps, no larger blocks.
 
 ## Decision log
 
@@ -612,7 +609,8 @@ sidebar.
   into `app/src/theme.rs` as pure data (`ThemeId` + `Theme`). **Base** = the prototype-anchored
   palette, zero decoration; **Pixel** = rebased.gitlab.com-inspired and is the **default** —
   near-black bg, hairline-edged square tiles, dot-grid stage with deterministic Bayer-dithered
-  diagonal color beams drawn on canvas, square ports, stepped belts, pixel-shadowed machine tiles,
+  diagonal color beams drawn on canvas (**beams superseded 2026-12-04**: the grid is now one
+  uniform colour, see the last entry), square ports, stepped belts, pixel-shadowed machine tiles,
   vivid per-kind colors. Theme is chosen in Settings / View → Theme and persisted in the sidecar
   (`theme` field; old sidecars default to pixel). Pixel art is drawn in code (no assets), is static
   in v1 (hash-deterministic, no RAF), and lives on the stage canvas only — chrome stays flat.
@@ -708,9 +706,9 @@ sidebar.
   5. **Uniform grid in every theme + Blueprint theme.** The pixel theme's grid dots
      no longer take the beam ramp colors (they varied into near-black and blended
      into the `#050408` page): `grid_marks` now paints one uniform `dot`-colored
-     square per cell corner in every theme, plus the hairline lines (`grid` token);
-     the dithered beam field remains only as a faint backdrop at 4× cell resolution
-     UNDER the grid. Dot/grid alphas were raised so the grid is clearly visible
+     square per cell corner in every theme, plus the hairline lines (`grid` token).
+     (The 4×-cell beam backdrop this left under the grid was removed on
+     2026-12-04 — see the last entry.) Dot/grid alphas were raised so the grid is clearly visible
      but subtle everywhere. New `ThemeId::Blueprint`: deep blue `#0b3d91`-family
      page, white/cyan hairline grid, white machine outlines over pale per-kind
      fills with deep-blue labels, round ports / smooth belts — pure data in
@@ -821,7 +819,6 @@ sidebar.
   pan / move / zoom handlers are untouched. Pane content now autosizes instead of
   clipping: settings rows `flex_wrap`, inspector/output text wraps + scrolls, tree
   rows ellipsize, inner fixed `rem` widths removed.
-
 - 2026-12-04 - **Agents: Zed-style named set + ACP registry (issue #26).** The single
   session-only `agent_config` path is gone. `backend/src/agents.rs` owns an
   `AgentStore` (`agents.json`: named entries + exactly one `main`), deterministic
@@ -835,3 +832,16 @@ sidebar.
   and `--agent-config` still accepts the legacy single-agent JSON, a named store,
   or Zed `agent_servers`. Nothing about agents is written to the graph or the
   `.view.json` sidecar.
+
+- 2026-12-04 — **stage grid is one uniform colour in every theme** (see "Themes"):
+  the pixel theme painted, for every 4×4 grid cells, a large square of side
+  `CELL_W * zoom * 4` clamped to 240px, coloured by a dithered diagonal ramp
+  (`pixel_cell_color` over `ramp_cool`/`ramp_warm`, plus rare `dot_bright`
+  sparkles). At any real zoom those were huge anomalous blocks and a colour ramp
+  across the stage, so `grid_marks` now paints ONLY the uniform `th.dot` square
+  per grid corner — the same mark the other themes always had. The machinery that
+  existed only for the beams is deleted rather than left dormant:
+  `pixel_cell_color`, `beam_coord`, `ramp_color`, `bayer4` and `hash01` in
+  `theme.rs`, the `dot_bright` / `ramp_cool` / `ramp_warm` theme fields, and their
+  unit tests. Every other pixel-theme flourish stays: square ports, stepped
+  belts, the hard offset machine shadow and the vivid per-kind colours.

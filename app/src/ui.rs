@@ -1650,10 +1650,8 @@ fn grid_lines(size: Size<Pixels>, pan: (f32, f32), zoom: f32) -> Vec<((f32, f32)
 /// Stage grid marks: one small square per grid **corner** (the same
 /// intersections the lines and snap use). The dot color is UNIFORM
 /// (`th.dot`) in every theme — clearly visible but subtle — so the grid never
-/// blends into the background. The pixel theme additionally paints the
-/// deterministic dithered beam field (`themes::pixel_cell_color`) as larger
-/// squares every 4x4 cells UNDER the dots, as a faint backdrop.
-/// Returns screen-space (cx, cy, side, rgba); beams first, dots on top.
+/// blends into the background and no cell reads as a special block.
+/// Returns screen-space (cx, cy, side, rgba).
 fn grid_marks(
     size: Size<Pixels>,
     pan: (f32, f32),
@@ -1668,14 +1666,10 @@ fn grid_marks(
     let y0 = -(pan.1 / (CELL_H * zoom)).floor() as i64;
     let y1 = ((h - pan.1) / (CELL_H * zoom)).ceil() as i64;
     let side = (4.0 * zoom).clamp(2.0, 10.0);
-    let beam_side = (CELL_W * zoom * 4.0).clamp(12.0, 240.0);
     for k in x0..=x1 {
         for l in y0..=y1 {
             let (wx, wy) = (k as f32 * CELL_W, l as f32 * CELL_H);
             let (sx, sy) = world_to_screen(wx, wy, pan, zoom);
-            if th.pixel && k.rem_euclid(4) == 0 && l.rem_euclid(4) == 0 {
-                marks.push((sx, sy, beam_side, themes::pixel_cell_color(th, k, l)));
-            }
             marks.push((sx, sy, side, th.dot));
         }
     }
@@ -1859,7 +1853,7 @@ impl Render for FactoryView {
                 origin_grid.set(bounds.origin);
                 let v = this_grid.read(cx);
                 let th = themes::theme(v.model.theme);
-                // lines + uniform dots in every theme (pixel adds the 4x beam backdrop)
+                // lines + uniform dots in every theme
                 let lines = grid_lines(bounds.size, v.pan, v.zoom);
                 let marks = grid_marks(bounds.size, v.pan, v.zoom, th);
                 // snap-target highlight: hovered cell, only when snapping is on

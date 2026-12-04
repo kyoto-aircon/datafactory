@@ -7,8 +7,7 @@
 //! - `Base` — the bare-minimum theme: the prototype-anchored palette, zero
 //!   decoration. Reference implementation of every component in its simplest form.
 //! - `Pixel` — the DEFAULT theme, inspired by rebased.gitlab.com: near-black
-//!   page, hairline-edged square tiles, and a deterministic pixel-art beam
-//!   backdrop under a uniform dot/line grid (see `pixel_cell_color`). Square
+//!   page, hairline-edged square tiles, and a uniform dot/line grid. Square
 //!   ports, stepped belts, pixel-shadowed tiles.
 //! - `Blueprint` — classic blueprint look: deep blue `#0b3d91` family, white
 //!   hairline grid, white machine outlines over pale per-kind fills.
@@ -100,7 +99,7 @@ impl ThemeId {
 
 pub struct Theme {
     pub id: ThemeId,
-    /// Pixel-canvas stage style (dots/beams, square ports, stepped belts, shadows).
+    /// Pixel-canvas stage style (square ports, stepped belts, shadows).
     pub pixel: bool,
     /* ----- chrome ----- */
     pub bg: u32,            // root background
@@ -142,13 +141,8 @@ pub struct Theme {
     pub ui_font: &'static str,      // chrome text
     pub machine_font: &'static str, // stage machine label/word
     pub mono_font: &'static str,    // output panel / text docs
-    /* ----- pixel backdrop (pixel theme only) ----- */
-    pub dot: u32,        // faint grid dot
-    pub dot_bright: u32, // rare sparkle pixel
-    /// Diagonal beam ramps (dark -> bright -> dark), sampled from the site's
-    /// own backdrop generator; indexed by quantized beam coordinate.
-    pub ramp_cool: [u32; 16],
-    pub ramp_warm: [u32; 14],
+    /* ----- stage grid (one uniform dot colour, every theme) ----- */
+    pub dot: u32, // faint grid dot
 }
 
 impl Theme {
@@ -220,13 +214,10 @@ pub static BASE: Theme = Theme {
     machine_font: SYSTEM_UI_FONT,
     mono_font: MONO_FONT,
     dot: 0x232230ff,
-    dot_bright: 0x232230ff,
-    ramp_cool: [0x232230ff; 16],
-    ramp_warm: [0x232230ff; 14],
 };
 
 /// Pixel theme — rebased.gitlab.com-inspired, and the default.
-/// Palette sampled from the site's CSS vars + backdrop generator (2026-12-03).
+/// Palette sampled from the site's CSS vars (2026-12-03).
 pub static PIXEL: Theme = Theme {
     id: ThemeId::Pixel,
     pixel: true,
@@ -273,18 +264,6 @@ pub static PIXEL: Theme = Theme {
     machine_font: MONO_FONT,
     mono_font: MONO_FONT,
     dot: 0x9d99ad66,       // uniform grid dot, ~40% alpha (clearly visible, subtle)
-    dot_bright: 0xf7f7f5ff,  // sparkle
-    // Beam ramps lifted from the site's GateBackdrop generator (view.js),
-    // dark -> vivid -> dark so band edges blend into the page bg.
-    ramp_cool: [
-        0x1c1520ff, 0x2a1828ff, 0x4a2340ff, 0x9a4a7aff, 0xc97aa8ff, 0xe8c4dcff, 0xefe2f0ff,
-        0xb9b6ecff, 0x7f84d6ff, 0x4f3f9aff, 0xb5413cff, 0xe07428ff, 0xe8a33eff, 0xa85a26ff,
-        0x4a2418ff, 0x24191aff,
-    ],
-    ramp_warm: [
-        0x1d1619ff, 0x2b1a1fff, 0x4a2230ff, 0xa85a5aff, 0xe09a7cff, 0xf6d2b4ff, 0xfbe7d4ff,
-        0xf0c48cff, 0xd98a46ff, 0xa0482aff, 0x6a2430ff, 0x3a1a24ff, 0x2a1a1eff, 0x201a1dff,
-    ],
 };
 
 /// Blueprint theme — classic blueprint look: deep blue page (#0b3d91 family),
@@ -338,76 +317,7 @@ pub static BLUEPRINT: Theme = Theme {
     machine_font: SYSTEM_UI_FONT,
     mono_font: MONO_FONT,
     dot: 0xffffff4d,         // white grid dots
-    dot_bright: 0xffffffff,
-    ramp_cool: [0xffffff2e; 16], // unused (not pixel-styled)
-    ramp_warm: [0xffffff2e; 14],
 };
-
-/* ---------- deterministic pixel backdrop (pure, unit-tested) ---------- */
-
-/// 4x4 Bayer ordered-dither threshold in [0, 1).
-pub fn bayer4(x: i64, y: i64) -> f32 {
-    const M: [[u32; 4]; 4] = [
-        [0, 8, 2, 10],
-        [12, 4, 14, 6],
-        [3, 11, 1, 9],
-        [15, 7, 13, 5],
-    ];
-    (M[y.rem_euclid(4) as usize][x.rem_euclid(4) as usize] as f32 + 0.5) / 16.0
-}
-
-/// Deterministic integer hash -> [0, 1). No RNG anywhere in the backdrop.
-pub fn hash01(x: i64, y: i64) -> f32 {
-    let mut h = (x as u64).wrapping_mul(0x9E3779B97F4A7C15)
-        ^ (y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)
-        ^ 0x165667B19E3779F9;
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58476D1CE4E5B9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94D049BB133111EB);
-    h ^= h >> 31;
-    (h >> 40) as f32 / (1u64 << 24) as f32
-}
-
-/// Beam coordinates for grid cell (i, j): `o` is the along-beam axis (the beams
-/// run diagonally), `w` the across-beam axis that picks warm vs cool ramp.
-/// Normalized so a handful of beams cross a typical stage view.
-pub fn beam_coord(i: i64, j: i64) -> (f32, f32) {
-    let a = -0.62_f32; // diagonal angle, ~-35.5 deg
-    let (c, s) = (a.cos(), a.sin());
-    let o = (i as f32 * c + j as f32 * s) / 12.0;
-    let w = (-i as f32 * s + j as f32 * c) / 9.0;
-    (o, w)
-}
-
-/// Map t in [0, 1] onto a ramp, quantized to whole stops with Bayer dither —
-/// this quantization is what makes the beams read as pixel bands, not gradients.
-pub fn ramp_color(ramp: &[u32], t: f32, dither: f32) -> u32 {
-    let n = ramp.len().max(1) as f32;
-    let pos = t.clamp(0.0, 1.0) * (n - 1.0) + (dither - 0.5);
-    ramp[(pos.round().clamp(0.0, n - 1.0)) as usize]
-}
-
-/// Color of the pixel painted at grid cell (i, j) in the pixel theme.
-/// Cells outside the beam band get the faint dot; inside it, a dithered ramp
-/// stop; a rare hash-selected subset sparkles bright.
-pub fn pixel_cell_color(th: &Theme, i: i64, j: i64) -> u32 {
-    debug_assert!(th.pixel);
-    if hash01(i.wrapping_mul(31).wrapping_add(7), j.wrapping_mul(17).wrapping_add(3)) > 0.996 {
-        return th.dot_bright;
-    }
-    let (o, w) = beam_coord(i, j);
-    if o.abs() > 1.3 {
-        return th.dot;
-    }
-    let ramp: &[u32] = if w + hash01(i, j) * 0.2 >= 0.0 {
-        &th.ramp_warm
-    } else {
-        &th.ramp_cool
-    };
-    let t = ((o / 1.3).clamp(-1.0, 1.0) + 1.0) / 2.0;
-    ramp_color(ramp, t, bayer4(i, j))
-}
 
 /// Quantize a world point to the pixel step grid (used for stepped belts).
 pub fn pixel_step(p: (f32, f32), step: f32) -> (f32, f32) {
@@ -517,62 +427,6 @@ mod tests {
         );
         assert_eq!(resolve_font(th, FontSlot::Ui, false, Some("   ")), th.font(FontSlot::Ui));
         assert_eq!(resolve_font(th, FontSlot::Mono, false, None), th.font(FontSlot::Mono));
-    }
-
-    #[test]
-    fn bayer_and_hash_are_deterministic_and_bounded() {
-        for x in -8..8 {
-            for y in -8..8 {
-                let b = bayer4(x, y);
-                assert!((0.0..1.0).contains(&b));
-                assert_eq!(b, bayer4(x, y));
-                let h = hash01(x, y);
-                assert!((0.0..1.0).contains(&h));
-                assert_eq!(h, hash01(x, y));
-            }
-        }
-        // bayer4 covers all 16 thresholds
-        let mut seen: Vec<u32> = (0..4)
-            .flat_map(|y| (0..4).map(move |x| (bayer4(x, y) * 16.0) as u32))
-            .collect();
-        seen.sort_unstable();
-        assert_eq!(seen, (0..16).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn ramp_color_quantizes_with_dither_and_clamps() {
-        let ramp = [0x000000ff, 0x111111ff, 0x222222ff];
-        assert_eq!(ramp_color(&ramp, 0.0, 0.0), 0x000000ff);
-        assert_eq!(ramp_color(&ramp, 1.0, 1.0), 0x222222ff);
-        assert_eq!(ramp_color(&ramp, -5.0, 0.5), 0x000000ff, "clamps low");
-        assert_eq!(ramp_color(&ramp, 99.0, 0.5), 0x222222ff, "clamps high");
-        // mid with dither rounds to a whole stop, never between
-        let c = ramp_color(&ramp, 0.5, 0.9);
-        assert!(ramp.contains(&c));
-    }
-
-    #[test]
-    fn pixel_cell_color_is_deterministic_and_uses_theme_tokens() {
-        let th = theme(ThemeId::Pixel);
-        for i in -10..10 {
-            for j in -10..10 {
-                assert_eq!(pixel_cell_color(th, i, j), pixel_cell_color(th, i, j));
-            }
-        }
-        // far outside the beam band => faint dot
-        let far = pixel_cell_color(th, 1000, 1000);
-        assert_eq!(far, th.dot);
-        // some cell in view lands on a ramp color
-        let mut on_beam = false;
-        for i in -20..20 {
-            for j in -20..20 {
-                let c = pixel_cell_color(th, i, j);
-                if th.ramp_cool.contains(&c) || th.ramp_warm.contains(&c) {
-                    on_beam = true;
-                }
-            }
-        }
-        assert!(on_beam, "expected some beam-colored cells");
     }
 
     #[test]
