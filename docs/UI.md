@@ -460,10 +460,13 @@ Interactions (mirror the prototype):
 - Zoom: wheel, anchored at cursor, clamp 30%–250% (direction follows the natural
   scrolling setting).
 - Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
-- Typing: in a factory doc, with a node selected, keystrokes edit its `word`;
-  with nothing selected, they edit the run input. In a text doc, keystrokes
-  append to the buffer and Backspace deletes the last char (no cursor model in
-  v1 — same lite editing as node words). Del deletes the selected node.
+- Typing: in a factory doc, with a node selected, the inspector's **word field**
+  takes the keystrokes — it is a real one-line field (caret, click/drag selection,
+  arrows/Home/End, Shift extends, Ctrl/Cmd+A selects all), so text is inserted at
+  the caret instead of only appended and Backspace deletes the selection or the
+  char before it. With no node selected, keystrokes edit the run input. In a text
+  doc, keystrokes append to the buffer and Backspace deletes the last char (still
+  no cursor model there). Del deletes the selected node.
 - UI scale (chrome only): **Settings panel only** (`UI −` / `<pct>` / `UI +`), or
   Ctrl+= / Ctrl+- / Ctrl+0 (the View menu shows the same entries). Steps of ×1.25, clamped 50%–250%. Applied as the
   gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
@@ -655,6 +658,10 @@ sidebar.
   canonical graph (invariant: no rendering state in the format).
 - 2026-12-02 — no text inputs in v1 (gpui 0.2.2 ships no simple text field);
   keyboard typing edits word / run input instead. Revisit when an input element lands.
+  **Partly superseded 2026-12-04**: the selected node's word is now a real one-line
+  field (caret, selection, click/drag) built from a custom element — see the
+  2026-12-04 entry at the bottom. The run input, text docs and the Settings agent /
+  font fields stay lite (append + Backspace).
 - 2026-12-02 — AI gate stays in the CLI for v1; GUI renders unverified AI nodes as
   BLOCKED placeholders (per plan).
 - 2026-12-02 — rendering split: canvases (`paint_path`/`paint_quad`) for grid,
@@ -965,3 +972,25 @@ sidebar.
   first sidecar that still carries one seeds the global setting and is persisted once
   (`updates::theme_after_seed`), so an existing factory comes back in the theme it was
   drawn in; after that a stale sidecar theme never overrides the user's choice.
+
+- 2026-12-04 — **the word field is a real text field, and space types.** Two bugs,
+  one cause each. (1) *Space did nothing*: gpui 0.2.2 on Windows maps the space bar
+  to the immutable key `"space"` and short-circuits before `generate_key_char`
+  (`platform/windows/events.rs::parse_immutable`), so the keystroke arrives with
+  `key_char: None`; every in-app field typed from `key_char` alone, which silently
+  dropped spaces. `ui::typed_char` now rebuilds `' '` from `key == "space"` and all
+  fields (node word, run input, text docs, agent draft, feedback, font picker) go
+  through it. (2) *No caret, no selection, no affordance*: the node word was plain
+  text — typing appended, Backspace popped, and nothing marked it as editable. The
+  inspector now draws it in a `WordEdit` buffer (text + caret + anchor as byte
+  offsets) inside a bordered, recessed box with an I-beam cursor and an accent
+  border on hover; the text run, selection highlight and caret are a custom
+  `WordElement` (gpui 0.2.2 ships no input element) that shapes one line, keeps the
+  caret in view on a long word, and parks its shaped line + bounds + scroll on the
+  view so `word_caret_at` can map a click or drag back to a caret offset. Keys:
+  arrows/Home/End move, Shift extends, Ctrl/Cmd+A selects all, Backspace deletes the
+  selection or the char before the caret; Delete stays bound to DeleteSelected. The
+  graph remains the source of truth — every edit is written back through
+  `set_word` and the buffer is rebuilt when the selection or the word changes
+  (`sync_word_edit`), so a caret never becomes a second copy of the document. The
+  run input, text docs and the Settings agent/font fields keep lite editing.
