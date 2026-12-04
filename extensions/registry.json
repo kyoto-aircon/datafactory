@@ -1,0 +1,15 @@
+{
+  "extensions": [
+    {
+      "id": "go",
+      "name": "Go language support",
+      "version": "0.1.0",
+      "kind": "language",
+      "target": "go",
+      "summary": "Compiles factories to self-contained Go; gate/run via `go run`.",
+      "hosts": ["cli", "mcp", "app"],
+      "artifact": "go/dist/extension.wasm",
+      "sha256": null
+    }
+  ]
+}

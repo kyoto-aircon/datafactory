@@ -1,5 +1,5 @@
 [workspace]
-members = ["format", "compilers", "backend", "projections", "cli", "mcp", "app"]
+members = ["format", "compilers", "backend", "projections", "extension-runtime", "cli", "mcp", "app"]
 resolver = "2"
 
 # xattr 0.2.3 (via gpui -> gpui_http_client -> zed-async-tar) references

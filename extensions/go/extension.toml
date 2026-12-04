@@ -1,0 +1,10 @@
+id = "go"
+name = "Go language support"
+version = "0.1.0"
+kind = "language"
+target = "go"
+hosts = ["cli", "mcp", "app"]
+summary = "Compiles factories to self-contained Go; gate/run via `go run`."
+
+[capabilities]
+subprocess = true

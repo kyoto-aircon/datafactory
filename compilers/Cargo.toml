@@ -6,6 +6,7 @@ license = "MIT"
 description = "Deterministic compilers from the canonical graph format to target languages. Pure functions of the graph; no AI in this path."
 
 [dependencies]
+datafactory-extensions = { path = "../extension-runtime" }
 datafactory-format = { path = "../format" }
 thiserror = "2"
 
