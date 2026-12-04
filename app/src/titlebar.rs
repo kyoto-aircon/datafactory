@@ -3,17 +3,18 @@
 //! Rendered as the topmost row of `FactoryView`. Left: app name + active doc
 //! name. Right: minimize / maximize-restore / close in Windows/Linux order.
 //!
-//! Drag, per OS (gpui 0.2.2 surface, verified against the crate source): the
+//! Drag, per OS (gpui 0.2.2 surface, verified against the crate source, and on
+//! Windows measured on the live window's `WM_NCHITTEST` answers): the
 //! left/middle strip carries a `WindowControlArea::Drag` hitbox — on Windows
 //! that maps to `HTCAPTION` in gpui's `WM_NCHITTEST` handler — and every OS also
 //! runs the strip's own mouse-down handler. On Linux that handler calls
 //! `Window::start_window_move()`; on macOS gpui 0.2.2 has no programmatic move
 //! API (`start_window_move` is a no-op outside Linux), so the documented
-//! fallback is double-click → toggle maximize. On Windows neither gpui helper
-//! does anything (the native hit-test path is not applied in this app,
-//! `start_window_move` is a no-op there, and `zoom()` is
-//! `ShowWindowAsync(SW_MAXIMIZE)` only, so it never restores), so the handlers
-//! drive the window through Win32 instead — see the `win32` module.
+//! fallback is double-click → toggle maximize. On Windows `start_window_move`
+//! is a no-op, `zoom()` is `ShowWindowAsync(SW_MAXIMIZE)` only (it never
+//! restores), and the HTCAPTION press the OS sends for the strip is swallowed
+//! by the input dispatch, so the handler starts the caption drag itself and
+//! owns the maximize/restore toggle — see the `win32` module.
 //!
 //! All colors come from `theme.rs`; glyphs are painted in code on a `canvas` —
 //! no emoji, no icon assets.
@@ -37,13 +38,13 @@ const MAC_PAD: f32 = 5.0;
 const GLYPH: f32 = 0.8;
 
 /// Win32 window-chrome calls (Windows only), declared here instead of pulling in
-/// `windows-sys`: four functions from one library.
+/// `windows-sys`: the handful of user32 entry points the titlebar needs.
 ///
-/// Needed because gpui 0.2.2's Windows backend never delivers the HTCAPTION /
-/// HTMAXBUTTON hit-test results for our `WindowControlArea` hitboxes in this
-/// app, and its `Window::zoom()` is `ShowWindowAsync(SW_MAXIMIZE)`-only — it
-/// cannot restore. So the titlebar starts its own caption drag and owns the
-/// maximize/restore toggle.
+/// gpui 0.2.2's `Window::zoom()` on Windows is `ShowWindowAsync(SW_MAXIMIZE)`
+/// — it cannot restore — and `start_window_move()` is a no-op there, so the
+/// titlebar starts its own caption drag and owns the maximize/restore toggle.
+/// It also re-asserts the maximized rectangle after a drag, which needs the
+/// monitor/work-area and DPI metrics below (see `fill_work_area_if_maximized`).
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::ffi::c_void;
@@ -55,6 +56,49 @@ mod win32 {
     /// `ShowWindowAsync` commands.
     pub const SW_MAXIMIZE: i32 = 3;
     pub const SW_RESTORE: i32 = 9;
+    /// `MonitorFromWindow` flag: nearest monitor when the window is off-monitor.
+    pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    /// `GetSystemMetricsForDpi` indices for the resize border (`SM_CXPADDEDBORDER`
+    /// is the extra padding Windows adds outside it).
+    pub const SM_CXSIZEFRAME: i32 = 32;
+    pub const SM_CYSIZEFRAME: i32 = 33;
+    pub const SM_CXPADDEDBORDER: i32 = 92;
+    /// `SetWindowPos` flags: keep the z-order and the input focus, and let the
+    /// window recalculate its non-client area (gpui owns it via `WM_NCCALCSIZE`).
+    pub const SWP_NOZORDER: u32 = 0x0004;
+    pub const SWP_NOACTIVATE: u32 = 0x0010;
+    pub const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    #[repr(C)]
+    pub struct POINT {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    /// `MONITORINFO` (the `MONITORINFOEXW` tail is not needed here, and
+    /// `cbSize` selects the shape the OS fills in).
+    #[repr(C)]
+    pub struct MONITORINFO {
+        pub cb_size: u32,
+        pub rc_monitor: RECT,
+        pub rc_work: RECT,
+        pub dw_flags: u32,
+    }
+
+    /// `LPARAM` for the two coordinates of a mouse message: each is a signed
+    /// 16-bit screen coordinate packed low/high (screen coordinates are negative
+    /// on monitors left of or above the primary one).
+    pub fn make_lparam(x: i32, y: i32) -> isize {
+        (((y as i16 as u16) as isize) << 16) | ((x as i16 as u16) as isize)
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -62,6 +106,22 @@ mod win32 {
         pub fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
         pub fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
         pub fn IsZoomed(hwnd: *mut c_void) -> i32;
+        pub fn GetCursorPos(point: *mut POINT) -> i32;
+        pub fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MONITORINFO) -> i32;
+        pub fn GetWindowRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
+        pub fn GetClientRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
+        pub fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+        pub fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
+        pub fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
     }
 }
 
@@ -77,15 +137,129 @@ fn hwnd(window: &Window) -> Option<*mut c_void> {
     }
 }
 
-/// Start a native window move (caption drag) on Windows.
+/// Start a native window move (caption drag) on Windows; returns the `HWND` when
+/// the gesture left the window maximized, which the caller then has to fit to its
+/// work area (see `fill_work_area_if_maximized`).
+///
+/// These are the two calls the OS itself makes for a press on a real caption:
+/// drop the current mouse capture, then a non-client caption press. The press
+/// point goes in `lParam` as screen pixels (`MAKELPARAM`), exactly as Windows
+/// sends it — that is the anchor the OS drags, snaps and restores against, and
+/// passing 0 there (as this did until issue #30) anchored every drag at the
+/// top-left corner of the desktop instead of at the pointer.
 #[cfg(target_os = "windows")]
-fn start_drag(window: &Window) {
-    if let Some(hwnd) = hwnd(window) {
+fn start_drag(window: &Window) -> Option<*mut c_void> {
+    let hwnd = hwnd(window)?;
+    unsafe {
         // The same two calls the OS makes for a caption press: drop the current
         // mouse capture, then ask for a non-client caption press on our HWND.
-        unsafe {
-            win32::ReleaseCapture();
-            win32::SendMessageW(hwnd, win32::WM_NCLBUTTONDOWN, win32::HTCAPTION, 0);
+        win32::ReleaseCapture();
+        let mut point = win32::POINT { x: 0, y: 0 };
+        // The pointer is on the strip right now: this is the press position.
+        win32::GetCursorPos(&mut point);
+        win32::SendMessageW(
+            hwnd,
+            win32::WM_NCLBUTTONDOWN,
+            win32::HTCAPTION,
+            win32::make_lparam(point.x, point.y),
+        );
+        // This returns when the OS modal move loop ends, so a snap-to-the-top
+        // that maximized the window can be reported to the caller.
+        if win32::IsZoomed(hwnd) != 0 {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether gpui's idea of the window's size is behind the window itself.
+///
+/// gpui learns a new size in its resize callback, and that callback is dropped
+/// when the resize arrives inside the input dispatch the drag ends in, so right
+/// after a gesture that maximized the window this normally says `true`. Compared
+/// in physical pixels (gpui's viewport is logical, the client area is physical).
+#[cfg(target_os = "windows")]
+fn gpui_missed_resize(window: &Window) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let mut client: win32::RECT = unsafe { std::mem::zeroed() };
+    if unsafe { win32::GetClientRect(hwnd, &mut client) } == 0 {
+        return false;
+    }
+    let viewport = window.viewport_size();
+    let scale = window.scale_factor();
+    // One pixel of slack for the logical/physical round trip.
+    (f32::from(viewport.width) * scale - (client.right - client.left) as f32).abs() > 1.0
+        || (f32::from(viewport.height) * scale - (client.bottom - client.top) as f32).abs() > 1.0
+}
+
+/// If `hwnd` is maximized, put it on the work area of the monitor it is on,
+/// outdented by the frame thickness the way Windows sizes a maximized window,
+/// and make gpui re-measure the window.
+///
+/// All values are physical pixels (this process is per-monitor DPI aware), so
+/// the result is right on any monitor at any scaling: the work area and the frame
+/// metrics both come from the window's own DPI.
+///
+/// Needed because a drag that the OS ends by maximizing can leave the window
+/// logically maximized (`IsZoomed`) yet still sized and positioned as its old
+/// windowed rectangle at the work-area origin — the "quarter size in the
+/// top-left quadrant" of issue #30. Windows re-applies the maximized rectangle
+/// when such a window is next activated (which is why Alt-Tab used to "fix" it);
+/// this does the same thing at the end of the gesture.
+///
+/// `gpui_missed_resize` is only consulted when the rectangle is already right:
+/// then the window still has to be resized by a pixel and back, because the
+/// `WM_SIZE` that moved it may have been the one gpui dropped, and a window that
+/// is the right size drawing its old, smaller layout is the same bug.
+#[cfg(target_os = "windows")]
+fn fill_work_area_if_maximized(hwnd: *mut c_void, gpui_missed_resize: bool) {
+    unsafe {
+        if win32::IsZoomed(hwnd) == 0 {
+            return;
+        }
+        let monitor = win32::MonitorFromWindow(hwnd, win32::MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return;
+        }
+        let mut info: win32::MONITORINFO = std::mem::zeroed();
+        info.cb_size = std::mem::size_of::<win32::MONITORINFO>() as u32;
+        if win32::GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let dpi = win32::GetDpiForWindow(hwnd);
+        let padding = win32::GetSystemMetricsForDpi(win32::SM_CXPADDEDBORDER, dpi);
+        let frame_x = win32::GetSystemMetricsForDpi(win32::SM_CXSIZEFRAME, dpi) + padding;
+        let frame_y = win32::GetSystemMetricsForDpi(win32::SM_CYSIZEFRAME, dpi) + padding;
+        // A maximized window is outdented past the work area on all four edges,
+        // so that its client area is exactly the work area.
+        let want = win32::RECT {
+            left: info.rc_work.left - frame_x,
+            top: info.rc_work.top - frame_y,
+            right: info.rc_work.right + frame_x,
+            bottom: info.rc_work.bottom + frame_y,
+        };
+        let width = want.right - want.left;
+        let height = want.bottom - want.top;
+        let flags = win32::SWP_NOZORDER | win32::SWP_NOACTIVATE | win32::SWP_FRAMECHANGED;
+        let mut now: win32::RECT = std::mem::zeroed();
+        if win32::GetWindowRect(hwnd, &mut now) == 0 {
+            return;
+        }
+        // One pixel of slack: the OS rounds its own outdent per DPI.
+        let near = |a: i32, b: i32| (a - b).abs() <= 1;
+        let placed = near(now.left, want.left)
+            && near(now.top, want.top)
+            && near(now.right, want.right)
+            && near(now.bottom, want.bottom);
+        let no_zorder = std::ptr::null_mut();
+        if !placed {
+            win32::SetWindowPos(hwnd, no_zorder, want.left, want.top, width, height, flags);
+        } else if gpui_missed_resize {
+            win32::SetWindowPos(hwnd, no_zorder, want.left, want.top, width - 1, height, flags);
+            win32::SetWindowPos(hwnd, no_zorder, want.left, want.top, width, height, flags);
         }
     }
 }
@@ -134,11 +308,11 @@ pub fn render(
         .gap_2()
         .px_2()
         .when(cfg!(target_os = "macos"), |d| d.pl(rems(MAC_PAD)))
-        // Windows: this hitbox is HTCAPTION in gpui's hit test — harmless when
-        // that path is skipped, since the mouse-down handler below starts the
-        // same native drag itself. No-op on macOS and Linux.
+        // Windows: this hitbox is HTCAPTION in gpui's hit test (measured), but
+        // gpui swallows that caption press on dispatch, so the mouse-down handler
+        // below is what actually starts the native drag. No-op on macOS/Linux.
         .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+        .on_mouse_down(MouseButton::Left, |ev, window, cx| {
             if ev.click_count >= 2 {
                 // Cross-platform fallback (the only maximize gesture on macOS):
                 // double-click the titlebar toggles maximize/restore.
@@ -148,11 +322,27 @@ pub fn render(
                 window.zoom_window();
             } else {
                 // Linux (Wayland/X11): hand the move to the compositor.
-                // Windows: drive the caption drag ourselves (gpui's HTCAPTION
-                // hit test is not applied in this app and `start_window_move`
-                // is a no-op there). No-op on macOS.
+                // Windows: start the caption drag ourselves — gpui's HTCAPTION
+                // press is swallowed by the input dispatch and
+                // `start_window_move` is a no-op there. No-op on macOS.
                 #[cfg(target_os = "windows")]
-                start_drag(window);
+                if let Some(hwnd) = start_drag(window) {
+                    // The gesture ended maximized, so its client area must be the
+                    // work area of the monitor it is on (issue #30: an Aero snap
+                    // to the top could leave it windowed-sized at the top-left).
+                    // Checked and repaired from a spawned task, not here: the
+                    // resize sends `WM_SIZE`, and arriving inside this mouse-down
+                    // dispatch that resize is dropped — gpui's resize callback
+                    // re-enters the window it is already updating — so done here
+                    // the window would end up the right size with the UI still
+                    // laid out at the old one.
+                    let missed_resize = gpui_missed_resize(window);
+                    let hwnd = hwnd as usize;
+                    cx.spawn(async move |_cx| {
+                        fill_work_area_if_maximized(hwnd as *mut c_void, missed_resize);
+                    })
+                    .detach();
+                }
                 #[cfg(not(target_os = "windows"))]
                 window.start_window_move();
             }
@@ -206,9 +396,9 @@ pub fn render(
             rgba(th.text_muted),
             rgba(th.hover),
             |_ev, window, _cx| {
-                // Windows: the HTMAXBUTTON hit box is not reached in this app
-                // and `zoom_window()` never restores there, so the toggle is
-                // Win32 (`IsZoomed` → SW_RESTORE / SW_MAXIMIZE).
+                // Windows: `zoom_window()` there is `SW_MAXIMIZE`-only and never
+                // restores, so the toggle is Win32 (`IsZoomed` → SW_RESTORE /
+                // SW_MAXIMIZE).
                 #[cfg(target_os = "windows")]
                 toggle_zoom(window);
                 // macOS/Linux: gpui's `zoom()` toggles natively.
@@ -252,16 +442,14 @@ fn update_button(
 
 /// One window-control button: square hit area, hover bg, canvas-drawn glyph.
 ///
-/// The `area` hitbox makes the button a native platform control where gpui
-/// applies it — on Windows HTMINBUTTON/HTMAXBUTTON/HTCLOSE in gpui's
-/// `WM_NCHITTEST` handler. That path is not reached in this app, so each
-/// button's `on_click` handler is what actually fires: on Windows
-/// `minimize_window` / a Win32 maximize-restore toggle (gpui's `zoom()` there is
-/// SW_MAXIMIZE-only and never restores) / `remove_window` — all still correct if
-/// the native hit test ever does take over. On macOS and Linux the hit-test
-/// callback is a no-op, the buttons stay client area, and the `on_click`
-/// handlers run (`minimize_window` / `zoom_window`, which do toggle there, /
-/// `remove_window`).
+/// The `area` hitbox makes the button a native platform control — on Windows
+/// HTMINBUTTON/HTMAXBUTTON/HTCLOSE in gpui's `WM_NCHITTEST` handler (measured on
+/// the live window). Each button also carries an `on_click` handler, which is
+/// what actually runs: on Windows `minimize_window` / a Win32 maximize-restore
+/// toggle (gpui's `zoom()` there is SW_MAXIMIZE-only and never restores) /
+/// `remove_window`. On macOS and Linux the hit-test callback is a no-op, the
+/// buttons stay client area, and the `on_click` handlers run
+/// (`minimize_window` / `zoom_window`, which do toggle there, / `remove_window`).
 fn ctrl_button(
     id: &'static str,
     area: WindowControlArea,

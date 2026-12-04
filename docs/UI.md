@@ -63,17 +63,25 @@ client area, no `window_control_area`); clicking it dispatches the `Update` acti
 which prompts to save unsaved files first — if the user doesn't save, the update cancels.
 
 Behavior per OS (gpui 0.2.2 surface, verified against the crate source; on Windows
-the native hit-test path below is **not** applied, so the client handlers are what
-run, and they drive the window through Win32 themselves):
+also measured on the live window, where `WM_NCHITTEST` answers `HTCAPTION` over the
+strip and `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` over the buttons — the native
+hit-test path **is** applied, gpui just consumes the resulting `WM_NCLBUTTONDOWN`,
+so the client handlers below are what drive the window, through Win32):
 
 - **Drag**: the left/middle strip carries a `WindowControlArea::Drag` hitbox
   (`window_control_area`; on Windows that is `HTCAPTION` in gpui's `WM_NCHITTEST`
   handler) **and** its own mouse-down handler. On Windows that handler starts a
-  native caption drag itself — `ReleaseCapture()` then
-  `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)`, with the `HWND` taken from
-  `raw_window_handle::HasWindowHandle` — because gpui's
-  `Window::start_window_move()` is a **no-op** there (default trait impl outside
-  Linux). On Linux, mouse-down on the strip calls `Window::start_window_move()`
+  native caption drag itself — `ReleaseCapture()`, `GetCursorPos()`, then
+  `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(cursor))`, with the
+  `HWND` taken from `raw_window_handle::HasWindowHandle` — because gpui consumes
+  the `HTCAPTION` press in its input dispatch and `Window::start_window_move()` is
+  a **no-op** there (default trait impl outside Linux). The press point goes into
+  `lParam` the way the OS sends it: it is the anchor the move loop drags,
+  snaps and restores against. A gesture that ends with the window maximized is
+  then fitted to the work area of the monitor the window is on, at the window's own
+  DPI (from a spawned task, because a resize inside the mouse-down dispatch is
+  dropped by gpui) — see the 2026-12-04 decision-log entry. On Linux, mouse-down
+  on the strip calls `Window::start_window_move()`
   (implemented for Wayland and X11). On macOS gpui 0.2.2 exposes **no
   programmatic window-move API** (`start_window_move` is a no-op outside Linux),
   so the documented fallback is **double-click the titlebar to toggle maximize**
@@ -82,8 +90,10 @@ run, and they drive the window through Win32 themselves):
 - **Buttons** (work on all three OSes): each button carries its own
   `WindowControlArea` hitbox (`Min` / `Max` / `Close`; on Windows
   `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE` in gpui's hit test) **and** an
-  `on_click` handler, which is what runs because that hit-test path is not
-  applied here. Windows handlers: `Window::minimize_window()`; a Win32
+  `on_click` handler, which is what runs: gpui dispatches the non-client press to
+  the client handlers first, and its own `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`
+  shortcut on button-up only fires when no handler took the press. Windows
+  handlers: `Window::minimize_window()`; a Win32
   maximize-**toggle** — `IsZoomed(hwnd)` → `ShowWindowAsync(hwnd, SW_RESTORE)`
   else `ShowWindowAsync(hwnd, SW_MAXIMIZE)`, then `Window::refresh()` to repaint
   (gpui 0.2.2's `zoom()` on Windows is `SW_MAXIMIZE`-only and **never restores**,
@@ -594,6 +604,34 @@ sidebar.
   spaces and escapes inner quotes as `\"`). **The `desktop-app-feedback` label
   must exist on the repository** or GitHub drops it from the pre-filled form; the
   app reports that, it does not create labels.
+
+- 2026-12-04 — Windows: dragging the custom titlebar to the top of the screen (Aero
+  snap to fullscreen) left the window at a quarter size in the top-left corner
+  instead of filling the screen (issue #30; Alt-Tab then "fixed" it). Two defects,
+  both in the app's own Win32 caption drag. (1) The synthetic press sent
+  `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)` — `lParam = 0` tells the OS
+  the press happened at the top-left corner of the desktop, not at the pointer, and
+  that is the anchor the modal move loop drags, snaps and restores against; it now
+  carries `MAKELPARAM(GetCursorPos())`, the way Windows sends a real caption press.
+  (2) Nothing re-asserted the maximized rectangle once the gesture ended, and the
+  `WM_SIZE` that comes with the OS's own maximize arrives **inside** the mouse-down
+  dispatch, where gpui drops it (its resize callback re-enters the window already
+  being updated) — so a window can stay logically maximized (`IsZoomed`) while still
+  sized as its old windowed rectangle at the work-area origin, or fill the screen
+  while drawing its old, smaller layout. Windows itself re-applies the maximized
+  rectangle when such a window is next activated, which is why Alt-Tab repaired it.
+  Fix: after a gesture that ends maximized, a spawned task — the foreground
+  executor runs outside the input dispatch, so its resize is honoured — puts the
+  window on the work area of `MonitorFromWindow(MONITOR_DEFAULTTONEAREST)` outdented
+  by `SM_CXSIZEFRAME`/`SM_CYSIZEFRAME` + `SM_CXPADDEDBORDER` at
+  `GetDpiForWindow(hwnd)` (all physical pixels, so any monitor at any scaling gets
+  its own work area), and when the rectangle is already right but gpui's viewport
+  lags the client area it resizes one pixel out and back to force the re-measure.
+  `WM_NCHITTEST` was also measured on the live window while investigating — the
+  `WindowControlArea` hitboxes **are** applied (`HTCAPTION` over the strip,
+  `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` over the buttons), gpui only swallows the
+  resulting caption press, so "Titlebar" above was corrected. Windows-gated: macOS
+  and Linux paths are unchanged.
 - 2026-12-03 — custom titlebar replaces the system titlebar (see "Titlebar"): gpui
   0.2.2 API verified from the crate source — `appears_transparent` hides the caption
   on Windows and makes the macOS titlebar transparent (traffic lights kept at
@@ -816,7 +854,8 @@ sidebar.
   "Titlebar"): both reported symptoms ("press-drag on the strip does nothing",
   "maximize works once then a second click does nothing") had **one root cause** —
   the `WM_NCHITTEST` mapping of `WindowControlArea` to
-  HTCAPTION/HTMAXBUTTON is not applied in this app, so the client handlers run,
+  HTCAPTION/HTMAXBUTTON is not applied in this app (measured later: it *is* applied,
+  see 2026-12-04), so the client handlers run,
   and both gpui fallbacks are useless on Windows (`start_window_move()` is the
   default no-op outside Linux; `zoom()` is `ShowWindowAsync(SW_MAXIMIZE)`-only
   and never restores). The titlebar now drives the window itself, **Windows
