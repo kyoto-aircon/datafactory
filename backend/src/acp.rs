@@ -86,7 +86,7 @@ fn resolve_cwd(config: &AgentConfig) -> Result<PathBuf, AgentError> {
         .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::canonicalize(&raw).map_err(|e| {
+    std::path::absolute(&raw).map_err(|e| {
         AgentError::Protocol(format!(
             "cannot resolve agent working directory {}: {e}",
             raw.display()
