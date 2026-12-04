@@ -102,13 +102,14 @@ Adding a screen later: new `Entity` + `Render` impl in `app/src/`, opened via
 
 ## Backend connection
 
-- The UI never touches AI, agents, or credentials. Phase 2 wiring (ACP agent in
-  the GUI) is out of scope for v1.
+- The UI never writes agent identities or credentials into documents. Settings ->
+  Agents manages the app-global agent set; Convert to Factory runs the main agent
+  in the background. Gate stays in the CLI for v1.
 - Compile: `datafactory_compilers::compile(&graph, target)` — pure function of
   the graph, target ∈ {javascript, python, rust}.
 - Run: saves first, then `datafactory_cli::run_command(&["run", path, target, input])`
   — identical code path to the CLI (shells out to node/python3/rustc).
-- Gate: stays in the CLI for v1 (`df gate <file> <id> <target> [--agent-config …]`).
+- Gate: stays in the CLI for v1 (`df gate <file> <id> <target> [--agent <id|mock>] [--agent-config …]`).
   Unverified AI nodes render BLOCKED and block compile; the inspector says so.
 - Validation: `datafactory_format::validate(&graph)` on demand (Validate button,
   status bar).
@@ -122,10 +123,12 @@ Adding a screen later: new `Entity` + `Render` impl in `app/src/`, opened via
   is written as `<name>.dfactory` (an explicit extension is kept). The sidecar
   is interface-local and disposable — positions/prefs NEVER enter the canonical
   graph (invariant 1).
-- Convert to Factory (text docs): runs the ACP agent (config path set in
-  Settings, session-only — agent identity never enters graph or sidecar) and
-  opens the resulting graph as an **unsaved** factory tab; nothing is written
-  to the source file. Backend: `datafactory_backend::convert_source`.
+- Convert to Factory (text docs): runs the **main** named agent from the
+  app-global agent set (Settings → Agents; identity never enters graph or
+  sidecar) and opens the resulting graph as an **unsaved** factory tab; nothing
+  is written to the source file. Backend: `datafactory_backend::convert_source`,
+  configured by `AgentStore` (`agents.json`, or `DATAFACTORY_AGENTS` /
+  legacy `DATAFACTORY_AGENT_CONFIG`).
 
 ## Menus & settings
 
@@ -217,14 +220,16 @@ What we ship:
   About. Holds: theme, UI scale stepper, font-size stepper, font pickers +
   "Theme fonts" switch, natural scrolling, compile target,
   snap-to-grid, tab bar / project tree toggles,
-  agent-config path (session-only), About block. **No panel section** — pane
+  the **Agents** list (set-main / remove / add custom / install from the ACP
+  registry; app-global `agents.json`, never the graph or sidecar), About block. **No panel section** — pane
   visibility and Reset Stage View are View-menu commands, not preferences (see
   "Panels"). Persisted per factory in
   the sidecar (`theme`, `ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
   `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
   `show_inspector`, `right_panel_w`, `output_h`); whether the panel is open, the
-  tab bar/tree toggles, the tree width, the font-editing buffer, and the
-  agent-config path are session state. The `Settings` + Close header is pinned;
+  tab bar/tree toggles, the tree width, and the font-editing buffer are session
+  state. The **agent set is app-global** (`agents.json` in the app data dir), not
+  per-factory and not in the sidecar. The `Settings` + Close header is pinned;
   every section below it lives in one scrolling column (`flex_1` + `min_h_0` +
   `overflow_y_scroll`) so the panel stays usable at UI scales above 100% instead
   of clipping the last rows. Wheel-scrolled like the project tree and the text
@@ -473,7 +478,7 @@ Rules:
 ## Workspace (files, folders, tabs)
 
 Model (all pure, in `model.rs`): `Workspace { root, docs, kinds, active,
-show_tree, show_tabs, tree_w, expanded, agent_config }`; `Doc::Factory(EditorModel) |
+show_tree, show_tabs, tree_w, expanded }`; `Doc::Factory(EditorModel) |
 Doc::Text(TextDoc) | Doc::Active` — the active tab's live state is checked out
 into the view (`FactoryView.model` / `.text`) so all existing editor code keeps
 working; parked tabs hold their full state in `docs`. `scan_tree` builds the
@@ -515,10 +520,12 @@ sidebar.
   char; Save (secondary-s) writes the file back; untitled text gets Save As.
   The text pane header carries a **Convert to Factory** chip (also Factory →
   Convert to Factory): runs the configured ACP agent over the file and opens
-  the resulting graph as an unsaved factory tab — nothing is written to the
-  source file. Agent config path is set in Settings or via the
-  `DATAFACTORY_AGENT_CONFIG` env var, is session-only, and never enters the
-  graph or the sidecar (invariant: no agent identity in the format).
+  the resulting graph as an unsaved factory tab - nothing is written to the
+  source file. The **main** agent comes from the app-global agent set managed in
+  Settings → Agents (custom agents, registry installs, set-main/remove), also
+  overridable with `DATAFACTORY_AGENTS` / legacy `DATAFACTORY_AGENT_CONFIG` for
+  one session. Agent identity never enters the graph or the sidecar (format
+  invariant: no agent identity in the format).
 - Dirty tracking: factories set `dirty` on any mutation (stamp/connect/delete/
   move/word edit), cleared on open/save; text docs set `dirty` on edit, cleared
   on save.
@@ -814,3 +821,17 @@ sidebar.
   pan / move / zoom handlers are untouched. Pane content now autosizes instead of
   clipping: settings rows `flex_wrap`, inspector/output text wraps + scrolls, tree
   rows ellipsize, inner fixed `rem` widths removed.
+
+- 2026-12-04 - **Agents: Zed-style named set + ACP registry (issue #26).** The single
+  session-only `agent_config` path is gone. `backend/src/agents.rs` owns an
+  `AgentStore` (`agents.json`: named entries + exactly one `main`), deterministic
+  fallback (alphabetically first remaining id) and the ACP registry client (cached
+  with a 24h TTL, offline fallback, platform pick, `sha256`-verified binary installs
+  — an entry the registry ships without a digest is refused, never installed blind).
+  Settings -> Agents lists the set with `MAIN` / Set main / Remove, an inline
+  "Add custom" form (lite keystroke editing: click a field, type, Enter advances,
+  Esc cancels), and "Add from registry" (only distributions that resolve for the
+  current platform). `df gate` uses the main agent, `--agent <id|mock>` overrides,
+  and `--agent-config` still accepts the legacy single-agent JSON, a named store,
+  or Zed `agent_servers`. Nothing about agents is written to the graph or the
+  `.view.json` sidecar.

@@ -936,7 +936,8 @@ pub enum CloseTab {
 }
 
 /// The app workspace: open documents (tabs), optional project folder, and
-/// session-only chrome (tree/tab visibility, expanded dirs, agent config).
+/// session-only chrome (tree/tab visibility, expanded dirs). Configured agents
+/// are app-global user config (`agents.json`), never part of the workspace.
 pub struct Workspace {
     /// Project root when opened as a folder.
     pub root: Option<PathBuf>,
@@ -951,8 +952,6 @@ pub struct Workspace {
     pub tree_w: f32,
     /// Expanded directories in the project tree (session-only).
     pub expanded: std::collections::BTreeSet<PathBuf>,
-    /// Path to an ACP agent config JSON (session-only; never in graph/sidecar).
-    pub agent_config: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -966,7 +965,6 @@ impl Workspace {
             show_tabs: true,
             tree_w: default_tree_w(),
             expanded: std::collections::BTreeSet::new(),
-            agent_config: None,
         }
     }
 
@@ -1623,6 +1621,34 @@ mod tests {
             view_path(Path::new("/x/demo.json")),
             PathBuf::from("/x/demo.json.view.json")
         );
+    }
+
+    #[test]
+    fn neither_the_graph_nor_the_sidecar_records_agents() {
+        // Format invariant 1: configured agents are app-global user config and
+        // never reach the canonical graph or the interface-local sidecar.
+        let d = test_dir("no-agents");
+        let f = d.join("factory.dfactory");
+        let mut m = EditorModel::new_empty();
+        m.path = Some(f.clone());
+        m.save().unwrap();
+        let graph = std::fs::read_to_string(&f).unwrap().to_lowercase();
+        assert!(!graph.contains("agent"), "graph mentions agents: {graph}");
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(view_path(&f)).unwrap()).unwrap();
+        let keys: Vec<String> = sidecar
+            .as_object()
+            .expect("sidecar is an object")
+            .keys()
+            .map(|k| k.to_lowercase())
+            .collect();
+        for banned in ["agent", "command", "args", "env", "main"] {
+            assert!(
+                !keys.iter().any(|k| k == banned),
+                "sidecar records '{banned}': {keys:?}"
+            );
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

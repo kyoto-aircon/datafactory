@@ -86,8 +86,8 @@ fn mock_config_timeout(mode: &str, timeout_secs: Option<u64>) -> AgentConfig {
     AgentConfig {
         command: "python3".to_string(),
         args,
-        cwd: None,
         timeout_secs,
+        ..Default::default()
     }
 }
 
@@ -231,9 +231,7 @@ fn acp_agent_times_out() {
 fn acp_agent_reports_missing_binary() {
     let agent = AcpAgent::new(AgentConfig {
         command: "definitely-not-a-real-agent-binary-xyz".to_string(),
-        args: vec![],
-        cwd: None,
-        timeout_secs: None,
+        ..Default::default()
     });
     let err = agent.generate("x", "javascript", &[], &[]).unwrap_err();
     assert!(

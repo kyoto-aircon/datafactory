@@ -68,7 +68,6 @@ actions!(
         // Help
         About,
         // chip-only (Settings panel / titlebar), no menu entry, no keybind
-        PickAgentConfig,
         Update,
     ]
 );

@@ -47,7 +47,7 @@ fn gate_then_validate_passes_and_run_executes() {
     assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
     let out = c(&["validate", &f]);
     assert!(out.is_err());
-    let out = c(&["gate", &f, "ai", "javascript"]).unwrap();
+    let out = c(&["gate", &f, "ai", "javascript", "--agent", "mock"]).unwrap();
     assert!(out.contains("frozen"));
     assert_eq!(c(&["validate", &f]).unwrap(), "valid");
     let out = c(&["run", &f, "javascript", "\"hey\""]).unwrap();
@@ -79,7 +79,7 @@ fn run_rust_target_compiles_and_executes() {
     assert!(c(&["add", &f, "sink", "sink", "write csv"]).is_ok());
     assert!(c(&["connect", &f, "src", "ai"]).is_ok());
     assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
-    let out = c(&["gate", &f, "ai", "rust"]).unwrap();
+    let out = c(&["gate", &f, "ai", "rust", "--agent", "mock"]).unwrap();
     assert!(out.contains("frozen"), "gate output: {out}");
     assert_eq!(c(&["validate", &f]).unwrap(), "valid");
     let out = c(&["run", &f, "rust", "\"hey\""]).unwrap();
@@ -98,6 +98,124 @@ fn gate_with_missing_agent_config_errors_cleanly() {
         "/nonexistent/agent.json".to_string(),
     ]);
     assert!(matches!(out, Err(datafactory_cli::CliError::Backend(_))));
+}
+
+/// A store/agent file in the temp dir (agents never touch the factory file).
+fn write_agent_file(name: &str, json: &str) -> String {
+    let p = tmpfile(name);
+    std::fs::write(&p, json).unwrap();
+    p
+}
+
+/// A store whose one agent cannot be spawned: if the gate reports that command
+/// back, the store's launch spec (not the deterministic mock) was used.
+const UNSPAWNABLE_STORE: &str = r#"{
+  "main": "alpha",
+  "agents": {
+    "alpha": { "name": "Alpha", "command": "definitely-not-a-real-agent-binary-xyz", "args": ["acp"] }
+  }
+}"#;
+
+fn gate_error(f: &str, extra: &[&str]) -> String {
+    let mut args = vec![
+        "gate".to_string(),
+        f.to_string(),
+        "ai".to_string(),
+        "javascript".to_string(),
+    ];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    match run_command(&args) {
+        Err(e) => e.to_string(),
+        Ok(out) => panic!("expected the gate to fail, got: {out}"),
+    }
+}
+
+#[test]
+fn gate_uses_the_store_main_without_an_explicit_agent() {
+    let f = build_sample_factory();
+    let store = write_agent_file("store-main.json", UNSPAWNABLE_STORE);
+    let err = gate_error(&f, &["--agent-config", &store]);
+    assert!(
+        err.contains("definitely-not-a-real-agent-binary-xyz"),
+        "the store's main agent must run: {err}"
+    );
+}
+
+#[test]
+fn gate_uses_the_named_agent_from_the_store() {
+    let f = build_sample_factory();
+    let store = write_agent_file("store-named.json", UNSPAWNABLE_STORE);
+    let err = gate_error(&f, &["--agent", "alpha", "--agent-config", &store]);
+    assert!(
+        err.contains("definitely-not-a-real-agent-binary-xyz"),
+        "--agent <id> must pick that agent out of the store: {err}"
+    );
+}
+
+#[test]
+fn gate_accepts_the_legacy_single_agent_json() {
+    let f = build_sample_factory();
+    let cfg = write_agent_file(
+        "legacy-agent.json",
+        r#"{"command":"definitely-not-a-real-agent-binary-xyz","args":["acp"],"timeout_secs":60}"#,
+    );
+    let err = gate_error(&f, &["--agent-config", &cfg]);
+    assert!(
+        err.contains("definitely-not-a-real-agent-binary-xyz"),
+        "the legacy single-agent JSON must still configure the gate: {err}"
+    );
+}
+
+#[test]
+fn gate_with_an_unknown_named_agent_is_a_usage_error() {
+    let f = build_sample_factory();
+    let store = write_agent_file("store-unknown.json", UNSPAWNABLE_STORE);
+    let out = run_command(&[
+        "gate".to_string(),
+        f,
+        "ai".to_string(),
+        "javascript".to_string(),
+        "--agent".to_string(),
+        "beta".to_string(),
+        "--agent-config".to_string(),
+        store,
+    ]);
+    assert!(
+        matches!(&out, Err(datafactory_cli::CliError::Usage(m)) if m.contains("unknown agent 'beta'")),
+        "got {out:?}"
+    );
+}
+
+#[test]
+fn gate_with_an_empty_or_corrupt_store_errors_cleanly() {
+    let f = build_sample_factory();
+    let empty = write_agent_file("store-empty.json", r#"{"main":null,"agents":{}}"#);
+    let out = run_command(&[
+        "gate".to_string(),
+        f.clone(),
+        "ai".to_string(),
+        "javascript".to_string(),
+        "--agent-config".to_string(),
+        empty,
+    ]);
+    assert!(
+        matches!(&out, Err(datafactory_cli::CliError::Backend(m)) if m.contains("no agent is configured")),
+        "got {out:?}"
+    );
+
+    let corrupt = write_agent_file("store-corrupt.json", "{not json");
+    let out = run_command(&[
+        "gate".to_string(),
+        f,
+        "ai".to_string(),
+        "javascript".to_string(),
+        "--agent-config".to_string(),
+        corrupt,
+    ]);
+    assert!(
+        matches!(&out, Err(datafactory_cli::CliError::Backend(m)) if m.contains("invalid agent config")),
+        "got {out:?}"
+    );
 }
 
 #[test]
