@@ -136,6 +136,14 @@ jobs:
         run: |
           set -e
           sha="$(git rev-parse --short HEAD)"
+          # Scoop orders versions with Compare-Version, which compares
+          # non-numeric parts as plain strings — a bare SHA has no order, so a
+          # NEWER build can sort BELOW the installed one and `scoop update`
+          # answers "latest version" while `scoop info` says an update exists.
+          # The version must therefore be monotonic: an ordered UTC timestamp.
+          # (The app's per-commit updater compares the nightly release NAME, the
+          # SHA — not this field — so it is unaffected.)
+          version="$(date -u +%Y.%m.%d.%H%M)"
           zipf="dist/datafactory-windows-x86_64-${sha}.zip"
           hash="sha256:$(sha256sum "$zipf" | cut -d' ' -f1)"
           url="https://github.com/kyoto-aircon/datafactory/releases/download/nightly/datafactory-windows-x86_64-${sha}.zip"
@@ -150,10 +158,13 @@ jobs:
           if [ "$action" = "update" ]; then
             current=$(curl -fsSL -H "PRIVATE-TOKEN: $GITLAB_TOKEN" "$base/repository/files/$enc?ref=main" | jq -r .content | base64 -d)
           fi
-          updated=$(printf '%s' "$current" | jq --arg v "$sha" --arg u "$url" --arg h "$hash" \
-            '.version=$v | .architecture["64bit"].url=$u | .architecture["64bit"].hash=$h')
-          payload=$(jq -n --arg c "$updated" --arg a "$action" --arg m "datafactory-nightly: nightly $sha" \
+          # `del(.checkver)`: the manifest is written by this workflow, never
+          # derived from the release page. A sha-matching checkver would silently
+          # put an unordered version back if any bucket tooling ran.
+          updated=$(printf '%s' "$current" | jq --arg v "$version" --arg u "$url" --arg h "$hash" \
+            '.version=$v | .architecture["64bit"].url=$u | .architecture["64bit"].hash=$h | del(.checkver)')
+          payload=$(jq -n --arg c "$updated" --arg a "$action" --arg m "datafactory-nightly: $version ($sha)" \
             '{branch:"main", commit_message:$m, actions:[{action:$a, file_path:"bucket/datafactory-nightly.json", content:$c}]}')
           curl -fsSL -X POST -H "PRIVATE-TOKEN: $GITLAB_TOKEN" -H "Content-Type: application/json" \
             -d "$payload" "$base/repository/commits" >/dev/null
-          echo "nightly scoop manifest bumped to $sha"
+          echo "nightly scoop manifest bumped to $version ($sha)"

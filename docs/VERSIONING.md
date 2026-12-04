@@ -68,12 +68,24 @@ release) with nightlies on top as `nightly (<sha>)`.
    they are updated AUTOMATICALLY: `release.yml` commits a bump of
    `bucket/datafactory.json` (version, url, sha256 of the zip) after each
    release, and `nightly.yml` commits `bucket/datafactory-nightly.json`
-   (version = short SHA, url, sha256) after every push to main. Both steps use
+   (version = UTC build timestamp `YYYY.MM.DD.HHMM`, url, sha256) after every
+   push to main. Both steps use
    the GitLab API with the `GITLAB_BUCKET_TOKEN` repo secret — a GitLab
    personal access token with `write_repository` on `npid-ultimate/scoop-bucket`,
    added under Settings → Secrets and variables → Actions. Without the secret
    the steps skip, and `nightly.yml` raises a workflow warning so the drift is
    visible instead of silent; bump the manifests by hand in that case.
+   The nightly manifest's version is a **timestamp, not the commit SHA**:
+   scoop decides whether to update with `Compare-Version`, which compares
+   non-numeric parts as plain strings, and a SHA has no order — `a5b636d` sorts
+   *below* `e8c7f8f`, so `scoop update` answered "latest version installed"
+   while `scoop info` correctly said "Update to a5b636d available". A monotonic
+   timestamp removes the ambiguity and needs no per-user `scoop config`;
+   the SHA still lives in the asset name and URL, and the in-app per-commit
+   channel compares the nightly release **name** (the SHA), not this field.
+   The manifest carries no `checkver` for the same reason: it is written by
+   `nightly.yml`, and a sha-matching `checkver` would reintroduce an unordered
+   version if bucket tooling ever ran.
    If `scoop install`/`scoop update` fails with "Hash check failed", the local
    bucket copy is stale (it pins the hash of a build that has since been
    clobbered): run `scoop update` to refresh the bucket from GitLab, then
