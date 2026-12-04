@@ -27,6 +27,7 @@ actions!(
         Open,
         OpenFolder,
         Save,
+        SaveAs,
         // Edit
         DeleteSelected,
         Cancel,
@@ -51,6 +52,7 @@ actions!(
         SnapToGridOff,
         // Factory
         ConvertToFactory,
+        Gate,
         Validate,
         Compile,
         Run,
@@ -112,6 +114,7 @@ pub fn menu_specs() -> Vec<MenuSpec> {
                 item!("Open…", Some("secondary-o"), Open),
                 item!("Open Folder…", None, OpenFolder),
                 item!("Save", Some("secondary-s"), Save),
+                item!("Save As…", Some("secondary-shift-s"), SaveAs),
             ],
         },
         MenuSpec {
@@ -157,6 +160,7 @@ pub fn menu_specs() -> Vec<MenuSpec> {
             name: "Factory",
             items: vec![
                 item!("Convert to Factory", None, ConvertToFactory),
+                item!("Gate Selected Machine", None, Gate),
                 SpecItem::Sep,
                 item!("Validate", None, Validate),
                 item!("Compile", None, Compile),
@@ -226,6 +230,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-n", New, None),
         KeyBinding::new("secondary-o", Open, None),
         KeyBinding::new("secondary-s", Save, None),
+        KeyBinding::new("secondary-shift-s", SaveAs, None),
         KeyBinding::new("secondary-,", Settings, None),
         KeyBinding::new("delete", DeleteSelected, None),
         KeyBinding::new("escape", Cancel, None),
@@ -277,7 +282,7 @@ mod tests {
                     assert!(
                         matches!(
                             leaf,
-                            SpecItem::Item { label: "Open…" | "Open Folder…" | "Settings…", .. }
+                            SpecItem::Item { label: "Open…" | "Open Folder…" | "Save As…" | "Settings…", .. }
                         ),
                         "only dialog-opening items take an ellipsis: {label}"
                     );
@@ -296,7 +301,7 @@ mod tests {
                 })
                 .unwrap_or(false)
         };
-        assert!(find("File", "New") && find("File", "Save") && find("File", "Open…") && find("File", "Open Folder…"));
+        assert!(find("File", "New") && find("File", "Save") && find("File", "Save As…") && find("File", "Open…") && find("File", "Open Folder…"));
         assert!(find("Edit", "Settings…"));
         assert!(find("View", "UI Zoom In"));
         assert!(find("View", "Project Tree") && find("View", "Tab Bar"));
