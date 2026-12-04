@@ -819,6 +819,7 @@ sidebar.
   pan / move / zoom handlers are untouched. Pane content now autosizes instead of
   clipping: settings rows `flex_wrap`, inspector/output text wraps + scrolls, tree
   rows ellipsize, inner fixed `rem` widths removed.
+
 - 2026-12-04 - **Agents: Zed-style named set + ACP registry (issue #26).** The single
   session-only `agent_config` path is gone. `backend/src/agents.rs` owns an
   `AgentStore` (`agents.json`: named entries + exactly one `main`), deterministic
@@ -845,3 +846,16 @@ sidebar.
   `theme.rs`, the `dot_bright` / `ramp_cool` / `ramp_warm` theme fields, and their
   unit tests. Every other pixel-theme flourish stays: square ports, stepped
   belts, the hard offset machine shadow and the vivid per-kind colours.
+=======
+- 2026-12-04 — an open top-bar dropdown follows the mouse (native menu-bar
+  behaviour). Menu buttons reacted to clicks only, so switching menus meant two
+  clicks. Each button now also has an `on_mouse_move` gated on `menu_open`: with a
+  dropdown open, moving onto another menu button switches `menu_open` to it and
+  clears `sub_open`; with nothing open, hover does nothing (only a click opens),
+  and hovering the already-open menu is a no-op, so an open submenu survives the
+  mouse crossing its own top-level button. The decision is a pure helper
+  (`menu_follow_hover`, unit-tested) so `cx.notify()` runs on a real switch only,
+  never on every mouse move. The panel cannot swallow the move: it is painted
+  after the bar but its top is `(BAR_H + 2.25) * rem + 1px`, below the menu row,
+  and gpui hit-tests `occlude()` only for hitboxes that actually contain the
+  pointer. Hover highlight styling unchanged.

@@ -1722,6 +1722,7 @@ impl Render for FactoryView {
             for (i, spec) in specs.iter().enumerate() {
                 let open = self.menu_open == Some(i);
                 let this_mb = this.clone();
+                let this_mv = this.clone();
                 topbar = topbar.child(
                     div()
                         .id(ElementId::Name(format!("menu-{i}").into()))
@@ -1741,6 +1742,20 @@ impl Render for FactoryView {
                                 v.menu_open = if v.menu_open == Some(i) { None } else { Some(i) };
                                 v.sub_open = None;
                                 cx.notify();
+                            });
+                        })
+                        // Native menu-bar feel: while a dropdown is open, moving
+                        // onto another menu button switches to it (closing any
+                        // open submenu) without a click. With no menu open,
+                        // hover does nothing — only a click opens one. Repaints
+                        // only on a real switch, never on every mouse move.
+                        .on_mouse_move(move |_, _, cx| {
+                            this_mv.update(cx, |v, cx| {
+                                if let Some(next) = menu_follow_hover(v.menu_open, i) {
+                                    v.menu_open = Some(next);
+                                    v.sub_open = None;
+                                    cx.notify();
+                                }
                             });
                         })
                         .child(spec.name.to_string()),
@@ -2560,6 +2575,19 @@ fn tool_hint(t: &Tool) -> &'static str {
         Tool::Stamp(_) => "click the grid to stamp a machine — returns to Select",
         Tool::Connect => "click an out-port (or machine), then an in-port — returns to Select after wiring",
         Tool::Delete => "click a machine to delete it",
+    }
+}
+
+/// Native menu-bar behaviour for an OPEN top-bar dropdown (docs/UI.md "Menus &
+/// settings"): moving the mouse onto a menu button switches the open menu to it;
+/// with no menu open, hovering does nothing (only a click opens one). Returns the
+/// menu to open, or `None` when a move changes nothing (bar closed, or already on
+/// that menu) so the caller repaints only on a real switch.
+fn menu_follow_hover(open: Option<usize>, hovered: usize) -> Option<usize> {
+    match open {
+        Some(cur) if cur == hovered => None,
+        Some(_) => Some(hovered),
+        None => None,
     }
 }
 
@@ -3635,7 +3663,38 @@ impl FactoryView {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_env, split_words, AgentDraft};
+    use super::{menu_follow_hover, parse_env, split_words, AgentDraft};
+
+    /// With no dropdown open, hovering a menu button must not open one.
+    #[test]
+    fn hover_with_no_menu_open_does_nothing() {
+        for hovered in 0..5 {
+            assert_eq!(menu_follow_hover(None, hovered), None);
+        }
+    }
+
+    /// Hovering the menu that is already open is not a change (no repaint, and
+    /// an open submenu survives).
+    #[test]
+    fn hover_on_the_open_menu_is_not_a_switch() {
+        for open in 0..5 {
+            assert_eq!(menu_follow_hover(Some(open), open), None);
+        }
+    }
+
+    /// Hovering any other menu button switches the open dropdown to it.
+    #[test]
+    fn hover_on_another_menu_switches_to_it() {
+        assert_eq!(menu_follow_hover(Some(0), 1), Some(1));
+        assert_eq!(menu_follow_hover(Some(4), 0), Some(0));
+        for open in 0..5 {
+            for hovered in 0..5 {
+                if hovered != open {
+                    assert_eq!(menu_follow_hover(Some(open), hovered), Some(hovered));
+                }
+            }
+        }
+    }
 
     #[test]
     fn split_words_honors_simple_quotes() {
