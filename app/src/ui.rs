@@ -79,9 +79,12 @@ pub struct FactoryView {
     edit_font: Option<(FontSlot, String)>,
     /// Splitter drag in progress (pane edge being resized by the mouse).
     resize: Option<PaneResize>,
-    /// App-global config (update-check toggle) — persisted in the app data dir,
+    /// App-global config (update check + theme) — persisted in the app data dir,
     /// never in a sidecar or the graph.
     app_config: updates::AppConfig,
+    /// `config.json` already pins a theme. `false` on the first run after the
+    /// theme left the sidecar, which enables the one-time migration seed.
+    theme_pinned: bool,
     /// Newer release found (drives the titlebar Update button).
     update_available: Option<updates::UpdateInfo>,
     /// One-line result of the last update check (Settings panel).
@@ -305,6 +308,8 @@ impl FactoryView {
                 status_err = Some(format!("could not open {f}: {e}"));
             }
         }
+        let app_config = updates::load_config();
+        let theme_pinned = updates::config_pins_theme();
         if status_err.is_none() {
             status_err = agents_err;
         }
@@ -316,7 +321,8 @@ impl FactoryView {
             confirm_close: None,
             edit_font: None,
             resize: None,
-            app_config: updates::load_config(),
+            app_config,
+            theme_pinned,
             update_available: None,
             update_status: String::new(),
             confirm_update: false,
@@ -342,6 +348,7 @@ impl FactoryView {
             v.model.status = e;
         }
         v.sync_active();
+        v.sync_theme();
         v
     }
 
@@ -376,6 +383,27 @@ impl FactoryView {
         self.drag = None;
         self.confirm_close = None;
         self.edit_font = None;
+        self.sync_theme();
+    }
+
+    /// The theme is an app-global preference (docs/UI.md decision log
+    /// 2026-12-04): mirror it into the checked-out document's `EditorModel`
+    /// (which every render reads) and, while `config.json` pins no theme yet,
+    /// adopt the theme a legacy sidecar still carries — once — and persist it.
+    fn sync_theme(&mut self) {
+        let sidecar = if self.active_is_factory() {
+            self.model.path.as_deref().and_then(sidecar_theme)
+        } else {
+            None
+        };
+        let (theme, seeded) =
+            updates::theme_after_seed(self.app_config.theme, self.theme_pinned, sidecar);
+        if seeded {
+            self.app_config.theme = theme;
+            self.theme_pinned = true;
+            let _ = updates::save_config(&self.app_config);
+        }
+        self.model.theme = theme;
     }
 
     fn active_is_factory(&self) -> bool {
@@ -1174,9 +1202,17 @@ impl FactoryView {
         self.settings_open = true;
     }
 
+    /// Settings theme chips and View → Theme ▸: the theme is app-global, so the
+    /// change is persisted in `config.json` and mirrored into the open document
+    /// (every other tab re-mirrors when it is checked out).
     fn do_set_theme(&mut self, t: ThemeId) {
+        self.app_config.theme = t;
+        self.theme_pinned = true;
         self.model.theme = t;
-        self.model.status = format!("theme: {}", t.name());
+        self.model.status = match updates::save_config(&self.app_config) {
+            Ok(()) => format!("theme: {}", t.name()),
+            Err(e) => format!("could not save config: {e}"),
+        };
     }
 
     fn do_set_natural_scroll(&mut self, v: Option<bool>) {
@@ -3070,7 +3106,8 @@ impl FactoryView {
             .gap_2()
             .overflow_y_scroll();
 
-        // theme (persisted in the sidecar on Save; default is pixel)
+        // theme (app-global `config.json` preference, applied to every open
+        // document; default is pixel)
         let theme_chips: Vec<AnyElement> = themes::ALL_THEMES
             .iter()
             .map(|t| {

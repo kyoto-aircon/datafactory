@@ -102,9 +102,12 @@ pub struct ViewState {
     /// default).
     #[serde(default = "default_output_h")]
     pub output_h: f32,
-    /// UI theme (see `theme.rs`). Sidecars written before themes existed
-    /// default to the default theme (pixel).
-    #[serde(default = "default_theme")]
+    /// UI theme (see `theme.rs`). App-global now (`updates::AppConfig::theme`,
+    /// docs/UI.md decision log 2026-12-04), so the sidecar **never writes** it:
+    /// the field stays readable because a sidecar written before that move
+    /// still carries a theme, and `sidecar_theme` seeds the global setting from
+    /// it. Sidecars with no theme field default to pixel.
+    #[serde(default = "default_theme", skip_serializing)]
     pub theme: ThemeId,
     /// Natural scrolling: `None` = follow the system, `Some(true/false)` =
     /// on/off. Sidecars written before this field existed get `None` (system).
@@ -159,6 +162,20 @@ pub fn view_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Theme a `<file>.view.json` sidecar still pins, if any. Theme is app-global
+/// now (docs/UI.md decision log 2026-12-04), so this is the one-time migration
+/// read: `ViewState` no longer writes `theme`, but a sidecar that contains it
+/// still deserializes and its theme seeds the global setting once.
+pub fn sidecar_theme(path: &Path) -> Option<ThemeId> {
+    #[derive(Deserialize)]
+    struct LegacyTheme {
+        #[serde(default)]
+        theme: Option<ThemeId>,
+    }
+    let text = std::fs::read_to_string(view_path(path)).ok()?;
+    serde_json::from_str::<LegacyTheme>(&text).ok()?.theme
+}
+
 pub fn kind_label(kind: &NodeKind) -> &'static str {
     match kind {
         NodeKind::Source => "Source",
@@ -207,6 +224,9 @@ pub struct EditorModel {
     /// Pane sizes in rem (drag-to-resize splitters; sidecar-persisted).
     pub right_panel_w: f32,
     pub output_h: f32,
+    /// UI theme — a mirror of the app-global `AppConfig::theme` (the view syncs
+    /// it on load, on theme change, and on document switch), kept because every
+    /// render reads `model.theme`. Never persisted per file.
     pub theme: ThemeId,
     pub natural_scroll: Option<bool>,
     pub snap_to_grid: bool,
@@ -269,6 +289,9 @@ impl EditorModel {
         // never leave a pane unusable (docs/UI.md "Panels")
         m.right_panel_w = clamp_panel_w(v.right_panel_w);
         m.output_h = clamp_output_h(v.output_h);
+        // the sidecar's legacy per-file theme: the view mirrors the app-global
+        // theme over this right after checkout (`FactoryView::sync_theme`), so
+        // it only matters for the one-time migration seed.
         m.theme = v.theme;
         m.natural_scroll = v.natural_scroll;
         m.snap_to_grid = v.snap_to_grid;
@@ -1373,6 +1396,10 @@ mod tests {
         assert!(raw.contains("format_version"));
         // sidecar holds them
         assert!(view_path(&f).exists());
+        let sidecar = std::fs::read_to_string(view_path(&f)).unwrap();
+        assert!(!sidecar.contains("\"theme\""), "theme is app-global, never in the sidecar");
+        assert!(sidecar.contains("ui_scale"));
+        assert_eq!(sidecar_theme(&f), None, "saving drops the legacy theme key");
         let mut m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
         assert!((m2.ui_scale - 1.5).abs() < 1e-6);
@@ -1380,7 +1407,7 @@ mod tests {
         assert!(!m2.show_output && !m2.show_inspector);
         assert!((m2.right_panel_w - 22.5).abs() < 1e-6, "pane width round-trips");
         assert!((m2.output_h - 16.0).abs() < 1e-6, "output height round-trips");
-        assert_eq!(m2.theme, ThemeId::Base);
+        assert_eq!(m2.theme, ThemeId::Pixel, "theme does not round-trip through the sidecar");
         assert_eq!(m2.natural_scroll, Some(true));
         assert!(m2.snap_to_grid);
         assert!(!m2.theme_fonts, "theme_fonts round-trips through the sidecar");
@@ -1394,6 +1421,48 @@ mod tests {
         m2.set_user_font(FontSlot::Machine, None);
         assert_eq!(m2.user_font(FontSlot::Machine), None);
         assert_eq!(m2.graph.nodes.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_sidecar_theme_is_read_for_migration_and_never_written() {
+        let dir = std::env::temp_dir().join(format!("df-app-theme-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("factory.dfactory");
+        let mut g = EditorModel::new_empty();
+        g.path = Some(f.clone());
+        g.save().unwrap();
+        // a sidecar written before the theme moved into the app-global config
+        std::fs::write(
+            view_path(&f),
+            r#"{"positions":{},"ui_scale":1.25,"theme":"blueprint"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar_theme(&f),
+            Some(ThemeId::Blueprint),
+            "a sidecar that still contains theme deserializes"
+        );
+        // the model reads it only so the view can seed the global theme from it
+        let mut m = EditorModel::open(&f).unwrap();
+        assert_eq!(m.theme, ThemeId::Blueprint);
+        assert!((m.ui_scale - 1.25).abs() < 1e-6);
+        // saving keeps positions + UI scale and drops the theme key
+        m.save().unwrap();
+        assert_eq!(sidecar_theme(&f), None, "saving drops the legacy theme key");
+        let sidecar = std::fs::read_to_string(view_path(&f)).unwrap();
+        assert!(sidecar.contains("ui_scale"));
+        assert!(sidecar.contains("positions"));
+        assert!(!sidecar.contains("\"theme\""));
+        // serialising view state never emits a theme either (theme_fonts stays)
+        let raw = serde_json::to_string(&ViewState { theme: ThemeId::Base, ..ViewState::default() })
+            .unwrap();
+        assert!(!raw.contains("\"theme\":"));
+        assert!(raw.contains("\"theme_fonts\":"));
+        // nothing to seed: a sidecar without a theme, and no sidecar at all
+        std::fs::write(view_path(&f), r#"{"positions":{}}"#).unwrap();
+        assert_eq!(sidecar_theme(&f), None);
+        assert_eq!(sidecar_theme(&dir.join("never-saved.dfactory")), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

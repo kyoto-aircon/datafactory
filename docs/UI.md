@@ -22,7 +22,7 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/main.rs` | Entry: `Application::new().run(...)`, registers menus + keymap, one window, optional file-or-folder CLI arg |
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
-| `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the view sidecar |
+| `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the app-global `config.json` |
 | `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / main row (tree \| stage \| right panel, with drag splitters) / output panel / status bar. Every pane has a header with an `x` close control and is resizable by its splitter (see "Panels"). Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 | `app/src/titlebar.rs` | Custom titlebar (see "Titlebar"): app name + active doc left, minimize/maximize/close right, per-OS drag. Colors from `theme.rs` only; glyphs drawn in code on a canvas (no emoji, no new assets) |
 
@@ -224,9 +224,10 @@ What we ship:
   registry; app-global `agents.json`, never the graph or sidecar), About block. **No panel section** — pane
   visibility and Reset Stage View are View-menu commands, not preferences (see
   "Panels"). Persisted per factory in
-  the sidecar (`theme`, `ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
+  the sidecar (`ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
   `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
-  `show_inspector`, `right_panel_w`, `output_h`); whether the panel is open, the
+  `show_inspector`, `right_panel_w`, `output_h`); the theme is app-global
+  instead (`config.json`, see "Themes"); whether the panel is open, the
   tab bar/tree toggles, the tree width, and the font-editing buffer are session
   state. The **agent set is app-global** (`agents.json` in the app data dir), not
   per-factory and not in the sidecar. The `Settings` + Close header is pinned;
@@ -265,9 +266,11 @@ What we ship:
   relaunch immediately), and the app quits.
 - **No bottom hint bar.** The status bar carries a short contextual mouse hint
   for the active tool; all keybinds are visible in the menus.
-- **Theme** is view state like `ui_scale`: chosen in Settings (Theme chips) or
-  View → Theme ▸, persisted in the sidecar as `theme`, default **pixel**; it never
-  enters the canonical graph file. Themes: Base, Pixel (default), Blueprint.
+- **Theme** is an **app-global** preference, not per file: chosen in Settings (Theme
+  chips) or View → Theme ▸, persisted in `config.json` as `theme` beside the update
+  settings (app data dir), default **pixel**, and applied to every open document; it
+  never enters a sidecar or the canonical graph file. Themes: Base, Pixel (default),
+  Blueprint.
 - **UI scale / font size live only in Settings** (never as top-bar chips): the UI
   scale stepper drives `ui_scale` (window rem size — scales all chrome), and the
   font-size stepper drives `font_scale` (sidecar, default 1.0, ×1.25 steps clamped
@@ -359,9 +362,12 @@ Themes are **pure data** in `app/src/theme.rs` (`ThemeId` + `Theme`: color token
   Settings theme chips and View → Theme ▸.
 
 - Selection: Settings panel → Theme chips, or View → Theme ▸ (menu only, no keybind —
-  plain keys type into words). Persisted per factory in the sidecar as `theme`
-  (`"base"`/`"pixel"`/`"blueprint"`); sidecars written before themes existed
-  default to **pixel**.
+  plain keys type into words). App-global: persisted in `config.json` as `theme`
+  (`"base"`/`"pixel"`/`"blueprint"`) next to the update settings and applied to every
+  open document, so a factory file carries no theme. A missing key (fresh install, or
+  a config written before the move) means **pixel**; sidecars written before the move
+  still deserialize their old per-file `theme`, which seeds the global setting once
+  (see the decision log, 2026-12-04).
 
 ## Design system (base theme tokens)
 
@@ -819,7 +825,6 @@ sidebar.
   pan / move / zoom handlers are untouched. Pane content now autosizes instead of
   clipping: settings rows `flex_wrap`, inspector/output text wraps + scrolls, tree
   rows ellipsize, inner fixed `rem` widths removed.
-
 - 2026-12-04 - **Agents: Zed-style named set + ACP registry (issue #26).** The single
   session-only `agent_config` path is gone. `backend/src/agents.rs` owns an
   `AgentStore` (`agents.json`: named entries + exactly one `main`), deterministic
@@ -846,7 +851,7 @@ sidebar.
   `theme.rs`, the `dot_bright` / `ramp_cool` / `ramp_warm` theme fields, and their
   unit tests. Every other pixel-theme flourish stays: square ports, stepped
   belts, the hard offset machine shadow and the vivid per-kind colours.
-=======
+
 - 2026-12-04 — an open top-bar dropdown follows the mouse (native menu-bar
   behaviour). Menu buttons reacted to clicks only, so switching menus meant two
   clicks. Each button now also has an `on_mouse_move` gated on `menu_open`: with a
@@ -859,3 +864,21 @@ sidebar.
   after the bar but its top is `(BAR_H + 2.25) * rem + 1px`, below the menu row,
   and gpui hit-tests `occlude()` only for hitboxes that actually contain the
   pointer. Hover highlight styling unchanged.
+
+- 2026-12-04 — **the theme is app-global, not per file.** It used to live in each
+  factory's `<file>.view.json` sidecar (`theme`), so the app re-skinned itself whenever
+  you switched tabs. It now sits in the app-global `config.json`
+  (`updates::AppConfig::theme`, serde-defaulted to **pixel**) next to the update
+  settings and applies to every open document; both entry points — the Settings theme
+  chips and View → Theme ▸ (`SetThemeBase` / `SetThemePixel` / `SetThemeBlueprint`) —
+  go through one `do_set_theme` that saves the config immediately, like the update
+  toggles. `EditorModel::theme` keeps its name (every render reads `model.theme`) but
+  is a **mirror** of the global setting from now on, re-synced on load, on theme
+  change and on every document switch (`FactoryView::sync_theme`). Sidecar
+  serialisation no longer emits `theme` (the field stays on `ViewState` with
+  `skip_serializing`, so a sidecar that still contains it deserializes); positions, UI
+  scale, font scale, theme fonts, user fonts, natural scrolling, snap, pane sizes and
+  pane visibility stay per file. Migration: while `config.json` pins no theme yet, the
+  first sidecar that still carries one seeds the global setting and is persisted once
+  (`updates::theme_after_seed`), so an existing factory comes back in the theme it was
+  drawn in; after that a stale sidecar theme never overrides the user's choice.

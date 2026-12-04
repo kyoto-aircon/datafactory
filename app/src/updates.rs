@@ -1,8 +1,9 @@
 //! In-app update checking and applying (std-only, no new dependencies).
 //!
-//! The "check for updates on start-up" toggle is app-global config stored in
-//! `config.json` inside the app data dir (next to the log — see logging.rs);
-//! it never enters a per-file sidecar or the canonical graph.
+//! The "check for updates on start-up" toggle and the UI theme are app-global
+//! config stored in `config.json` inside the app data dir (next to the log —
+//! see logging.rs); neither ever enters a per-file sidecar or the canonical
+//! graph.
 //!
 //! Two installation methods are supported (docs/UI.md "Updates"):
 //! - **Scoop** (Windows): the running exe lives under a `scoop` directory —
@@ -16,6 +17,7 @@
 //! Linux) for the GitHub releases API and the asset download; responses are
 //! parsed with serde_json.
 
+use crate::theme::{ThemeId, default_theme};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,6 +83,11 @@ pub struct AppConfig {
     pub check_for_updates_on_startup: bool,
     #[serde(default)]
     pub update_channel: UpdateChannel,
+    /// UI theme (docs/UI.md "Themes"). App-global: one theme for every open
+    /// document, never per file. Serde default = pixel, so a `config.json`
+    /// written before themes were app-global keeps loading.
+    #[serde(default = "crate::theme::default_theme")]
+    pub theme: ThemeId,
 }
 
 impl Default for AppConfig {
@@ -88,6 +95,7 @@ impl Default for AppConfig {
         AppConfig {
             check_for_updates_on_startup: true,
             update_channel: UpdateChannel::default(),
+            theme: default_theme(),
         }
     }
 }
@@ -121,11 +129,52 @@ pub fn config_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
-pub fn load_config() -> AppConfig {
-    std::fs::read_to_string(config_path())
+/// Parse `config.json` text into the config plus whether the file already
+/// **pins** a theme. `false` = the file predates the app-global theme (or is
+/// unreadable): the view then may seed the theme from a legacy sidecar once
+/// (see `theme_after_seed` and docs/UI.md "Themes").
+pub fn parse_config(text: &str) -> (AppConfig, bool) {
+    let theme_pinned = serde_json::from_str::<serde_json::Value>(text)
         .ok()
-        .and_then(|t| serde_json::from_str::<AppConfig>(&t).ok())
-        .unwrap_or_default()
+        .and_then(|v| v.get("theme").map(|t| !t.is_null()))
+        .unwrap_or(false);
+    let cfg = serde_json::from_str::<AppConfig>(text).unwrap_or_default();
+    (cfg, theme_pinned)
+}
+
+/// Load the app-global config. A missing or unreadable `config.json` loads the
+/// defaults (check on start-up on, releases channel, pixel theme).
+pub fn load_config() -> AppConfig {
+    match std::fs::read_to_string(config_path()) {
+        Ok(text) => parse_config(&text).0,
+        Err(_) => AppConfig::default(),
+    }
+}
+
+/// Whether `config.json` already pins a theme. `false` for a missing file or one
+/// written before themes were app-global — the view then seeds the theme from a
+/// legacy sidecar once (see `theme_after_seed`).
+pub fn config_pins_theme() -> bool {
+    std::fs::read_to_string(config_path())
+        .map(|text| parse_config(&text).1)
+        .unwrap_or(false)
+}
+
+/// The theme to use, plus whether it was just seeded from a legacy sidecar.
+///
+/// Theme used to be a per-file sidecar pref; it is app-global now (docs/UI.md
+/// decision log 2026-12-04). So a sidecar's stale theme wins exactly once —
+/// while `config.json` pins none — and never again after the user's choice has
+/// been persisted.
+pub fn theme_after_seed(
+    configured: ThemeId,
+    theme_pinned: bool,
+    sidecar: Option<ThemeId>,
+) -> (ThemeId, bool) {
+    match (theme_pinned, sidecar) {
+        (false, Some(t)) => (t, true),
+        _ => (configured, false),
+    }
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
@@ -639,6 +688,51 @@ mod tests {
         let old = serde_json::from_str::<AppConfig>("{}").unwrap();
         assert!(old.check_for_updates_on_startup);
         assert_eq!(old.update_channel, UpdateChannel::Release);
+    }
+
+    #[test]
+    fn app_config_roundtrip_carries_the_global_theme() {
+        let cfg = AppConfig {
+            theme: ThemeId::Blueprint,
+            ..AppConfig::default()
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"theme\":\"blueprint\""));
+        let (back, theme_pinned) = parse_config(&text);
+        assert_eq!(back.theme, ThemeId::Blueprint);
+        assert!(theme_pinned, "a config carrying a theme pins it");
+        // config.json written before themes were app-global still loads (pixel)
+        let (old, theme_pinned) = parse_config(
+            "{\"check_for_updates_on_startup\":false,\"update_channel\":\"nightly\"}",
+        );
+        assert_eq!(old.theme, ThemeId::Pixel, "old configs default to pixel");
+        assert!(!old.check_for_updates_on_startup);
+        assert_eq!(old.update_channel, UpdateChannel::Nightly);
+        assert!(!theme_pinned, "no theme key = not pinned yet");
+        let (empty, theme_pinned) = parse_config("{}");
+        assert_eq!(empty.theme, ThemeId::Pixel);
+        assert!(!theme_pinned);
+        let (garbage, theme_pinned) = parse_config("not json");
+        assert_eq!(garbage.theme, ThemeId::Pixel);
+        assert!(!theme_pinned);
+    }
+
+    #[test]
+    fn theme_seeds_from_a_legacy_sidecar_exactly_once() {
+        // first run after the move: config.json pins no theme -> adopt the
+        // sidecar's theme (and persist it)
+        assert_eq!(
+            theme_after_seed(ThemeId::Pixel, false, Some(ThemeId::Blueprint)),
+            (ThemeId::Blueprint, true)
+        );
+        // nothing to adopt: keep the configured theme, nothing to save
+        assert_eq!(theme_after_seed(ThemeId::Pixel, false, None), (ThemeId::Pixel, false));
+        // already pinned: a sidecar's stale theme never overrides the choice
+        assert_eq!(
+            theme_after_seed(ThemeId::Base, true, Some(ThemeId::Blueprint)),
+            (ThemeId::Base, false)
+        );
+        assert_eq!(theme_after_seed(ThemeId::Base, true, None), (ThemeId::Base, false));
     }
 
     #[test]
