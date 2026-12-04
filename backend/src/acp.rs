@@ -10,7 +10,7 @@
 use crate::agent::{Agent, AgentError};
 use agent_client_protocol as acp;
 use datafactory_format::{Example, Implementation, TestCase};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,11 +19,15 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Runtime config for the agent subprocess. Lives beside the app (e.g. next to
 /// the factory file or in a config dir), never inside the graph.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgentConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Extra environment variables for the agent process. Values are passed to
+    /// the child only; they are never written to the graph.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -115,6 +119,7 @@ fn run_with_agent(config: &AgentConfig, prompt_text: &str) -> Result<String, Age
     let timeout = Duration::from_secs(config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
     let command = config.command.clone();
     let args = config.args.clone();
+    let env = config.env.clone();
     let cwd = resolve_cwd(config)?;
     let prompt_text = prompt_text.to_string();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -125,7 +130,7 @@ fn run_with_agent(config: &AgentConfig, prompt_text: &str) -> Result<String, Age
         tokio::time::timeout(timeout, async move {
             let local = tokio::task::LocalSet::new();
             local
-                .run_until(run_client(command, args, cwd, prompt_text))
+                .run_until(run_client(command, args, env, cwd, prompt_text))
                 .await
         })
         .await
@@ -143,6 +148,7 @@ fn run_with_agent(config: &AgentConfig, prompt_text: &str) -> Result<String, Age
 async fn run_client(
     command: String,
     args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
     cwd: PathBuf,
     prompt_text: String,
 ) -> Result<String, acp::Error> {
@@ -153,7 +159,11 @@ async fn run_client(
     };
     use acp::schema::ProtocolVersion;
 
-    let agent = acp::AcpAgent::new(acp::AcpAgentConfig::new(command).args(args));
+    let agent = acp::AcpAgent::new(
+        acp::AcpAgentConfig::new(command)
+            .args(args)
+            .envs(env),
+    );
     acp::Client
         .builder()
         .name("datafactory")

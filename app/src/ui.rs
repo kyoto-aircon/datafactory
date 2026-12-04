@@ -88,6 +88,170 @@ pub struct FactoryView {
     update_status: String,
     /// Update clicked with unsaved files — inline confirm strip, never a modal.
     confirm_update: bool,
+    /// Configured agents (Zed-style set + one main). App-global user config:
+    /// never written to the graph or the `.view.json` sidecar.
+    agents: datafactory_backend::AgentStore,
+    agents_path: PathBuf,
+    /// True when the set came from `DATAFACTORY_AGENT_CONFIG` (legacy,
+    /// session-only) and must not be persisted.
+    agents_session_only: bool,
+    /// Inline "Add custom agent" form (Settings panel).
+    agent_draft: Option<AgentDraft>,
+    agent_field: Option<AgentField>,
+    /// ACP registry snapshot (Settings "Add from registry" list).
+    registry: Option<datafactory_backend::Registry>,
+    registry_status: String,
+    registry_open: bool,
+}
+
+/// Settings "Add custom agent" draft. Values are edited in place by the lite
+/// keystroke editor (gpui 0.2.2 has no text input widget).
+#[derive(Clone, Default)]
+struct AgentDraft {
+    id: String,
+    name: String,
+    command: String,
+    args: String,
+    env: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentField {
+    Id,
+    Name,
+    Command,
+    Args,
+    Env,
+}
+
+impl AgentField {
+    fn label(self) -> &'static str {
+        match self {
+            AgentField::Id => "id",
+            AgentField::Name => "name",
+            AgentField::Command => "command",
+            AgentField::Args => "args",
+            AgentField::Env => "env",
+        }
+    }
+
+    fn next(self) -> Option<AgentField> {
+        match self {
+            AgentField::Id => Some(AgentField::Name),
+            AgentField::Name => Some(AgentField::Command),
+            AgentField::Command => Some(AgentField::Args),
+            AgentField::Args => Some(AgentField::Env),
+            AgentField::Env => None,
+        }
+    }
+}
+
+/// Load the configured agent store at startup. `DATAFACTORY_AGENT_CONFIG`
+/// (legacy single-agent file) is session-only; `DATAFACTORY_AGENTS` names a
+/// store file to persist to; otherwise the app-global `agents.json` is used.
+fn load_agents() -> (datafactory_backend::AgentStore, PathBuf, bool) {
+    if let Ok(p) = std::env::var("DATAFACTORY_AGENT_CONFIG") {
+        if !p.is_empty() {
+            let path = PathBuf::from(p);
+            let store =
+                datafactory_backend::AgentStore::load_compatible(&path).unwrap_or_default();
+            return (store, path, true);
+        }
+    }
+    let path = std::env::var_os("DATAFACTORY_AGENTS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(datafactory_backend::default_store_path);
+    let store = datafactory_backend::AgentStore::load_or_default(&path);
+    (store, path, false)
+}
+
+impl AgentDraft {
+    fn field_mut(&mut self, field: AgentField) -> &mut String {
+        match field {
+            AgentField::Id => &mut self.id,
+            AgentField::Name => &mut self.name,
+            AgentField::Command => &mut self.command,
+            AgentField::Args => &mut self.args,
+            AgentField::Env => &mut self.env,
+        }
+    }
+
+    fn field(&self, field: AgentField) -> &str {
+        match field {
+            AgentField::Id => &self.id,
+            AgentField::Name => &self.name,
+            AgentField::Command => &self.command,
+            AgentField::Args => &self.args,
+            AgentField::Env => &self.env,
+        }
+    }
+
+    fn entry(&self) -> Result<(String, datafactory_backend::AgentEntry), String> {
+        let id = self.id.trim().to_string();
+        if id.is_empty() {
+            return Err("agent id is required".to_string());
+        }
+        let command = self.command.trim().to_string();
+        if command.is_empty() {
+            return Err("agent command is required".to_string());
+        }
+        let entry = datafactory_backend::AgentEntry {
+            name: if self.name.trim().is_empty() {
+                id.clone()
+            } else {
+                self.name.trim().to_string()
+            },
+            command,
+            args: split_words(&self.args),
+            env: parse_env(&self.env)?,
+            ..Default::default()
+        };
+        Ok((id, entry))
+    }
+}
+
+/// Split a one-line args field on whitespace, honoring simple quotes.
+fn split_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Parse a one-line env field: `KEY=VALUE;KEY2=VALUE2` (commas also separate).
+fn parse_env(text: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut env = std::collections::BTreeMap::new();
+    for part in text.split([';', ',']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part
+            .split_once('=')
+            .ok_or_else(|| format!("env entry '{part}' must be KEY=VALUE"))?;
+        if k.trim().is_empty() {
+            return Err(format!("env entry '{part}' has an empty key"));
+        }
+        env.insert(k.trim().to_string(), v.trim().to_string());
+    }
+    Ok(env)
 }
 
 /// Which pane edge a splitter drag resizes (docs/UI.md "Panels").
@@ -117,13 +281,7 @@ enum Drag {
 impl FactoryView {
     pub fn new(file: Option<String>, focus: FocusHandle) -> Self {
         let mut ws = Workspace::new();
-        // session-only agent config can also come from the environment
-        // (DATAFACTORY_AGENT_CONFIG=path/to/agent.json) — never persisted.
-        if let Ok(c) = std::env::var("DATAFACTORY_AGENT_CONFIG") {
-            if !c.is_empty() {
-                ws.agent_config = Some(PathBuf::from(c));
-            }
-        }
+        let (agents, agents_path, agents_session_only) = load_agents();
         let mut status_err = None;
         if let Some(f) = file {
             if let Err(e) = ws.open_path(std::path::Path::new(&f)) {
@@ -142,6 +300,14 @@ impl FactoryView {
             update_available: None,
             update_status: String::new(),
             confirm_update: false,
+            agents,
+            agents_path,
+            agents_session_only,
+            agent_draft: None,
+            agent_field: None,
+            registry: None,
+            registry_status: String::new(),
+            registry_open: false,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -587,24 +753,155 @@ impl FactoryView {
         .detach();
     }
 
-    fn pick_agent_config_dialog(this: &Entity<Self>, cx: &mut App) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        let this = this.clone();
-        cx.spawn(async move |cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.into_iter().next() {
-                    let _ = this.update(cx, |v, cx| {
-                        v.ws.agent_config = Some(p.clone());
-                        v.model.status = format!("agent config: {} (session-only)", p.display());
-                        cx.notify();
-                    });
-                }
+    fn save_agents(&mut self) {
+        if self.agents_session_only {
+            return;
+        }
+        if let Err(e) = self.agents.save(&self.agents_path) {
+            self.model.status = format!("agents: save failed: {e}");
+        }
+    }
+
+    fn set_main_agent(&mut self, id: &str) {
+        self.model.status = match self.agents.set_main(id) {
+            Ok(()) => {
+                self.save_agents();
+                format!("main agent: {}", self.agents.display_name(id))
             }
+            Err(e) => format!("agents: {e}"),
+        };
+    }
+
+    fn remove_agent(&mut self, id: &str) {
+        let removed = self.agents.display_name(id).to_string();
+        if self.agents.remove(id).is_some() {
+            self.save_agents();
+            self.model.status = match self.agents.main_id() {
+                Some(main) => format!("removed {removed}; main agent is now {main}"),
+                None => format!("removed {removed}; no agents configured"),
+            };
+        }
+    }
+
+    fn start_agent_draft(&mut self) {
+        self.agent_draft = Some(AgentDraft::default());
+        self.agent_field = Some(AgentField::Id);
+        self.registry_open = false;
+        self.model.status =
+            "new agent: type the id, Enter to continue; Esc cancels".to_string();
+    }
+
+    fn start_agent_field(&mut self, field: AgentField) {
+        self.agent_field = Some(field);
+        self.model.status = format!(
+            "agent {}: type a value — Enter moves on, Esc cancels the form",
+            field.label()
+        );
+    }
+
+    fn save_agent_draft(&mut self) {
+        let Some(draft) = self.agent_draft.clone() else {
+            return;
+        };
+        match draft.entry() {
+            Ok((id, entry)) => {
+                if let Err(e) = self.agents.add(&id, entry) {
+                    self.model.status = format!("agents: {e}");
+                    return;
+                }
+                self.agent_draft = None;
+                self.agent_field = None;
+                self.save_agents();
+                self.model.status = format!("added agent '{id}'");
+            }
+            Err(e) => self.model.status = format!("agents: {e}"),
+        }
+    }
+
+    /// Load the ACP registry in the background (cached with offline fallback).
+    fn load_registry(&mut self, cx: &mut Context<Self>) {
+        if self.registry.is_some() {
+            self.registry_open = !self.registry_open;
+            return;
+        }
+        self.registry_open = true;
+        self.registry_status = "loading ACP registry…".to_string();
+        let cache = datafactory_backend::registry_cache_path();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    datafactory_backend::load_registry_cached(
+                        &cache,
+                        datafactory_backend::REGISTRY_TTL,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(registry) => {
+                        v.registry_status = format!(
+                            "{} agents in the registry ({} for {})",
+                            registry.agents.len(),
+                            registry
+                                .agents
+                                .iter()
+                                .filter(|a| a
+                                    .plan(&datafactory_backend::current_platform())
+                                    .is_some())
+                                .count(),
+                            datafactory_backend::current_platform()
+                        );
+                        v.registry = Some(registry);
+                    }
+                    Err(e) => v.registry_status = format!("registry: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Install one registry agent in the background, then store it.
+    fn install_registry(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(agent) = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.agents.iter().find(|a| a.id == id))
+            .cloned()
+        else {
+            return;
+        };
+        let agent_id = agent.id.clone();
+        self.registry_status = format!("installing {agent_id}…");
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let platform = datafactory_backend::current_platform();
+                    datafactory_backend::install_registry_agent(
+                        &agent,
+                        &platform,
+                        &datafactory_backend::install_root(),
+                    )
+                    .map(|entry| (platform, entry))
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok((_platform, entry)) => {
+                        v.agents.upsert(&agent_id, entry);
+                        if v.agents.main_id().is_none() {
+                            v.agents.main = Some(agent_id.clone());
+                        }
+                        v.save_agents();
+                        v.registry_status = format!("installed {agent_id}");
+                        v.model.status = format!("agent installed: {agent_id}");
+                    }
+                    Err(e) => v.registry_status = format!("install failed: {e}"),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -631,16 +928,14 @@ impl FactoryView {
     }
 
     /// Inputs for Convert to Factory; Err carries a status-bar message.
-    fn convert_inputs(&self) -> Result<(String, String, PathBuf), String> {
+    fn convert_inputs(&self) -> Result<(String, String, datafactory_backend::AgentConfig), String> {
         if !self.active_is_text() {
             return Err("convert to factory works on a text document — open a file first".to_string());
         }
         let name = self.active_doc_name();
         let source = self.text.content.clone();
-        match &self.ws.agent_config {
-            Some(c) => Ok((name, source, c.clone())),
-            None => Err("no agent config — set one in Settings (session-only)".to_string()),
-        }
+        let (_, entry) = self.agents.resolve_main()?;
+        Ok((name, source, entry.to_config()))
     }
 
     fn on_convert_result(
@@ -706,6 +1001,11 @@ impl FactoryView {
     }
 
     fn do_cancel(&mut self) {
+        if self.agent_draft.take().is_some() {
+            self.agent_field = None;
+            self.model.status = "new agent cancelled".to_string();
+            return;
+        }
         if self.edit_font.take().is_some() {
             self.model.status = "font edit cancelled".to_string();
             return;
@@ -724,6 +1024,10 @@ impl FactoryView {
     }
 
     fn do_backspace(&mut self) {
+        if let (Some(draft), Some(field)) = (self.agent_draft.as_mut(), self.agent_field) {
+            draft.field_mut(field).pop();
+            return;
+        }
         if let Some((_, buf)) = self.edit_font.as_mut() {
             buf.pop();
             return;
@@ -1057,6 +1361,33 @@ impl FactoryView {
     /// see `actions.rs` and the `bind!` block in `render`.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        // Settings "Add custom agent" form: Enter advances (and saves on the
+        // last field), Esc/Backspace via do_cancel / do_backspace.
+        if self.agent_draft.is_some() {
+            if let Some(field) = self.agent_field {
+                if ks.key == "enter" {
+                    if let Some(next) = field.next() {
+                        self.start_agent_field(next);
+                    } else {
+                        self.save_agent_draft();
+                    }
+                    cx.notify();
+                    return;
+                }
+                if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
+                    return;
+                }
+                if let Some(ch) = &ks.key_char {
+                    if ch.chars().count() == 1 {
+                        if let Some(draft) = self.agent_draft.as_mut() {
+                            draft.field_mut(field).push(ch.chars().next().unwrap());
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         // While a Settings font field is being edited, keystrokes go into its
         // buffer; Enter applies (apply_font_edit), Esc/Backspace via do_cancel /
         // do_backspace.
@@ -2037,12 +2368,6 @@ impl Render for FactoryView {
         };
         let root = {
             let this = this.clone();
-            root.on_action::<PickAgentConfig>(move |_, _, cx| {
-                FactoryView::pick_agent_config_dialog(&this, cx);
-            })
-        };
-        let root = {
-            let this = this.clone();
             root.on_action::<Update>(move |_, _, cx| {
                 this.update(cx, |v, cx| {
                     v.do_update(cx);
@@ -2062,7 +2387,7 @@ impl Render for FactoryView {
                             cx.notify();
                         });
                     }
-                    Ok((name, source, config_path)) => {
+                    Ok((name, source, config)) => {
                         let this2 = this.clone();
                         let name_task = name.clone();
                         cx.spawn(async move |cx| {
@@ -2070,13 +2395,6 @@ impl Render for FactoryView {
                             let result = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    let cfg_text = std::fs::read_to_string(&config_path).map_err(|e| {
-                                        datafactory_backend::AgentError::Failed(format!(
-                                            "read agent config: {e}"
-                                        ))
-                                    })?;
-                                    let config =
-                                        datafactory_backend::AgentConfig::from_json(&cfg_text)?;
                                     let agent = datafactory_backend::AcpAgent::new(config);
                                     datafactory_backend::convert_source(&agent, &name_task, &source, &spec)
                                 })
@@ -2897,43 +3215,242 @@ impl FactoryView {
                 .into_any_element(),
             ]));
 
-        // agent config for Convert to Factory (session-only; never in graph/sidecar)
-        let agent_txt = self
-            .ws
-            .agent_config
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "none".to_string());
-        body = body
-            .child(Self::section_label(
-                th, fs,
-                "Agent config (Convert to Factory; session-only)",
-            ))
-            .child(Self::row(vec![
+        // agents: app-global user config (Zed-style set + one main). Never in
+        // the graph or the .view.json sidecar (format invariant 1).
+        body = body.child(Self::section_label(
+            th,
+            fs,
+            "Agents (Convert to Factory + df gate)",
+        ));
+        let main_label = match self.agents.main_id() {
+            Some(id) => format!("main: {}", self.agents.display_name(id)),
+            None => "no agents configured — add a custom agent or install one from the registry"
+                .to_string(),
+        };
+        body = body.child(Self::row(vec![div()
+            .t_xs(fs)
+            .text_color(rgba(th.text_muted))
+            .child(main_label)
+            .into_any_element()]));
+        let agent_rows: Vec<(String, String, String, bool)> = self
+            .agents
+            .agents
+            .iter()
+            .map(|(id, entry)| {
+                let name = if entry.name.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{} ({id})", entry.name)
+                };
+                let meta = match &entry.version {
+                    Some(v) => format!("{} — {v}", entry.command),
+                    None => entry.command.clone(),
+                };
+                let is_main = self.agents.main_id() == Some(id.as_str());
+                (id.clone(), name, meta, is_main)
+            })
+            .collect();
+        for (id, name, meta, is_main) in agent_rows {
+            let main_id = id.clone();
+            let remove_id = id.clone();
+            let main_badge: AnyElement = if is_main {
                 div()
-                    .id(ElementId::Name("chip-set-agent".into()))
-                    .px_2()
-                    .py_1()
-                    .rounded(rad(th, 0.375))
-                    .bg(rgba(th.chip_bg))
-                    .border_1()
-                    .border_color(rgba(th.border_strong))
+                    .t_xs(fs)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(th.accent_bright))
+                    .child("MAIN")
+                    .into_any_element()
+            } else {
+                Self::chip(
+                    this,
+                    th,
+                    fs,
+                    &format!("agent-main-{id}"),
+                    "Set main",
+                    false,
+                    move |v, _| v.set_main_agent(&main_id),
+                )
+                .into_any_element()
+            };
+            body = body.child(Self::row(vec![
+                div()
                     .t_xs(fs)
                     .text_color(rgba(th.text_body))
-                    .cursor_pointer()
-                    .hover(|st| st.bg(rgba(th.hover)))
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(Box::new(PickAgentConfig), cx);
-                    })
-                    .child("Set…")
+                    .child(name)
                     .into_any_element(),
                 div()
                     .t_xs(fs)
                     .text_color(rgba(th.text_muted))
-                    .overflow_hidden()
-                    .child(agent_txt)
+                    .child(meta)
                     .into_any_element(),
+                main_badge,
+                Self::chip(
+                    this,
+                    th,
+                    fs,
+                    &format!("agent-remove-{id}"),
+                    "Remove",
+                    false,
+                    move |v, _| v.remove_agent(&remove_id),
+                )
+                .into_any_element(),
             ]));
+        }
+        let registry_label = if self.registry_open {
+            "Registry open"
+        } else {
+            "Add from registry…"
+        };
+        body = body.child(Self::row(vec![
+            Self::chip(
+                this,
+                th,
+                fs,
+                "agent-add-custom",
+                "Add custom…",
+                self.agent_draft.is_some(),
+                |v, _| v.start_agent_draft(),
+            )
+            .into_any_element(),
+            Self::chip(
+                this,
+                th,
+                fs,
+                "agent-registry",
+                registry_label,
+                self.registry_open,
+                |v, cx| v.load_registry(cx),
+            )
+            .into_any_element(),
+        ]));
+        if let Some(draft) = self.agent_draft.clone() {
+            body = body.child(
+                div()
+                    .t_xs(fs)
+                    .text_color(rgba(th.text_muted))
+                    .child("New custom agent — click a field, type, Enter advances:")
+                    .into_any_element(),
+            );
+            for field in [
+                AgentField::Id,
+                AgentField::Name,
+                AgentField::Command,
+                AgentField::Args,
+                AgentField::Env,
+            ] {
+                let active = self.agent_field == Some(field);
+                let value = draft.field(field);
+                let shown = if value.is_empty() {
+                    "—".to_string()
+                } else {
+                    value.to_string()
+                };
+                let shown = if active {
+                    format!("{shown}_")
+                } else {
+                    shown
+                };
+                let this_f = this.clone();
+                body = body.child(
+                    div()
+                        .id(ElementId::Name(format!("agent-field-{}", field.label()).into()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgba(th.hover)))
+                        .on_click(move |_, _, cx| {
+                            this_f.update(cx, |v, cx| {
+                                v.start_agent_field(field);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .t_xs(fs)
+                                .text_color(rgba(th.text_muted))
+                                .child(field.label().to_string()),
+                        )
+                        .child(
+                            div()
+                                .t_xs(fs)
+                                .text_color(rgba(th.text_body))
+                                .child(shown),
+                        ),
+                );
+            }
+            body = body.child(Self::row(vec![
+                Self::chip(this, th, fs, "agent-save", "Save agent", false, |v, _| {
+                    v.save_agent_draft();
+                })
+                .into_any_element(),
+                Self::chip(this, th, fs, "agent-cancel", "Cancel", false, |v, _| {
+                    v.do_cancel();
+                })
+                .into_any_element(),
+            ]));
+            body = body.child(
+                div()
+                    .t_xs(fs)
+                    .text_color(rgba(th.text_muted))
+                    .child("Args: space-separated. Env: KEY=VALUE;KEY2=VALUE2.")
+                    .into_any_element(),
+            );
+        }
+        if self.registry_open {
+            body = body.child(
+                div()
+                    .t_xs(fs)
+                    .text_color(rgba(th.text_muted))
+                    .child(self.registry_status.clone())
+                    .into_any_element(),
+            );
+            if let Some(registry) = &self.registry {
+                let platform = datafactory_backend::current_platform();
+                let available: Vec<(String, String, String, String)> = registry
+                    .agents
+                    .iter()
+                    .filter_map(|a| {
+                        a.plan(&platform).map(|_| {
+                            (
+                                a.id.clone(),
+                                a.name.clone(),
+                                a.version.clone(),
+                                a.description.clone(),
+                            )
+                        })
+                    })
+                    .collect();
+                for (id, name, version, description) in available {
+                    let install_id = id.clone();
+                    let label = format!("Install {name}");
+                    body = body.child(Self::row(vec![
+                        div()
+                            .t_xs(fs)
+                            .text_color(rgba(th.text_body))
+                            .child(format!("{name} ({id})"))
+                            .into_any_element(),
+                        div()
+                            .t_xs(fs)
+                            .text_color(rgba(th.text_muted))
+                            .child(format!("{version} — {description}"))
+                            .into_any_element(),
+                        Self::chip(
+                            this,
+                            th,
+                            fs,
+                            &format!("agent-install-{id}"),
+                            &label,
+                            false,
+                            move |v, cx| v.install_registry(install_id.clone(), cx),
+                        )
+                        .into_any_element(),
+                    ]));
+                }
+            }
+        }
 
         // updates: app-global config (app data dir, never a sidecar). The titlebar
         // shows an Update button when a newer release was found.

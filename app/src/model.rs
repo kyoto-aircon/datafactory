@@ -951,8 +951,6 @@ pub struct Workspace {
     pub tree_w: f32,
     /// Expanded directories in the project tree (session-only).
     pub expanded: std::collections::BTreeSet<PathBuf>,
-    /// Path to an ACP agent config JSON (session-only; never in graph/sidecar).
-    pub agent_config: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -966,7 +964,6 @@ impl Workspace {
             show_tabs: true,
             tree_w: default_tree_w(),
             expanded: std::collections::BTreeSet::new(),
-            agent_config: None,
         }
     }
 

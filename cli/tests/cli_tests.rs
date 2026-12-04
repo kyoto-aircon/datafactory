@@ -47,7 +47,7 @@ fn gate_then_validate_passes_and_run_executes() {
     assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
     let out = c(&["validate", &f]);
     assert!(out.is_err());
-    let out = c(&["gate", &f, "ai", "javascript"]).unwrap();
+    let out = c(&["gate", &f, "ai", "javascript", "--agent", "mock"]).unwrap();
     assert!(out.contains("frozen"));
     assert_eq!(c(&["validate", &f]).unwrap(), "valid");
     let out = c(&["run", &f, "javascript", "\"hey\""]).unwrap();
@@ -79,7 +79,7 @@ fn run_rust_target_compiles_and_executes() {
     assert!(c(&["add", &f, "sink", "sink", "write csv"]).is_ok());
     assert!(c(&["connect", &f, "src", "ai"]).is_ok());
     assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
-    let out = c(&["gate", &f, "ai", "rust"]).unwrap();
+    let out = c(&["gate", &f, "ai", "rust", "--agent", "mock"]).unwrap();
     assert!(out.contains("frozen"), "gate output: {out}");
     assert_eq!(c(&["validate", &f]).unwrap(), "valid");
     let out = c(&["run", &f, "rust", "\"hey\""]).unwrap();

@@ -1,10 +1,17 @@
 mod acp;
 mod agent;
+mod agents;
 mod convert;
 mod gate;
 
 pub use acp::{extract_implementation, extract_json_object, AcpAgent, AgentConfig};
 pub use agent::{Agent, AgentError, MockAgent};
+pub use agents::{
+    archive_kind, current_platform, default_store_path, discover_store_path, install_binary,
+    install_registry_agent, install_root, load_registry_cached, registry_cache_path, AgentEntry,
+    AgentStore, ArchiveKind, BinaryTarget, Distribution, InstallPlan, InstallSource,
+    PackageDistribution, Registry, RegistryAgent, REGISTRY_TTL, REGISTRY_URL,
+};
 pub use convert::{build_convert_prompt, convert_source, parse_graph_reply};
 pub use gate::{freeze_node, run_gate, GateError, GateReport};
 

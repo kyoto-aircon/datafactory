@@ -120,19 +120,47 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
             let path = arg(args, 1)?;
             let node = arg(args, 2)?;
             let target = arg(args, 3)?;
+            let agent_flag = optional_flag(args, "--agent")?;
             let agent_config = optional_flag(args, "--agent-config")?;
             let mut g = load(Path::new(&path))?;
-            let report = match &agent_config {
-                Some(cfg) => {
-                    let config = datafactory_backend::AgentConfig::load(Path::new(cfg))
-                        .map_err(|e| CliError::Backend(e.to_string()))?;
-                    let agent = datafactory_backend::AcpAgent::new(config);
-                    fulfill_and_gate(&agent, &mut g, &node, &target)
-                        .map_err(|e| CliError::Backend(e.to_string()))?
+            let agent: Box<dyn datafactory_backend::Agent> = match agent_flag.as_deref() {
+                Some("mock") => Box::new(MockAgent),
+                Some(id) => {
+                    let store_path = datafactory_backend::discover_store_path().ok_or_else(|| {
+                        CliError::Usage(format!(
+                            "agent '{id}' requested but no agent store exists (set DATAFACTORY_AGENTS)"
+                        ))
+                    })?;
+                    let store = datafactory_backend::AgentStore::load_compatible(&store_path)
+                        .map_err(CliError::Backend)?;
+                    let entry = store
+                        .agents
+                        .get(id)
+                        .ok_or_else(|| CliError::Usage(format!("unknown agent '{id}'")))?;
+                    Box::new(datafactory_backend::AcpAgent::new(entry.to_config()))
                 }
-                None => fulfill_and_gate(&MockAgent, &mut g, &node, &target)
-                    .map_err(|e| CliError::Backend(e.to_string()))?,
+                None => {
+                    // Explicit --agent-config (single agent JSON, legacy format,
+                    // store, or Zed agent_servers) wins over the default store.
+                    let store_path = agent_config
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .or_else(datafactory_backend::discover_store_path);
+                    match store_path {
+                        Some(p) => {
+                            let store = datafactory_backend::AgentStore::load_compatible(&p)
+                                .map_err(CliError::Backend)?;
+                            let (_, entry) = store.resolve_main().map_err(CliError::Backend)?;
+                            Box::new(datafactory_backend::AcpAgent::new(entry.to_config()))
+                        }
+                        // No configured agents: keep the deterministic mock for
+                        // scripts and tests.
+                        None => Box::new(MockAgent),
+                    }
+                }
             };
+            let report = fulfill_and_gate(agent.as_ref(), &mut g, &node, &target)
+                .map_err(|e| CliError::Backend(e.to_string()))?;
             save(Path::new(&path), &g)?;
             if report.passed {
                 Ok(format!("node '{node}' passed the gate and is frozen"))
@@ -269,7 +297,7 @@ fn usage() -> String {
      \x20 connect <file> <from-id> <to-id>\n\
      \x20 validate <file>\n\
      \x20 compile <file> <javascript|python|rust>\n\
-     \x20 gate <file> <node-id> <target> [--agent-config <path.json>]\n\
+     \x20 gate <file> <node-id> <target> [--agent <id|mock>] [--agent-config <path.json>]\n\
      \x20 run <file> <target> <input-json>\n\
      \x20 doc <file>\n\
      \x20 diagram <file>"
