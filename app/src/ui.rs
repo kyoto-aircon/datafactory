@@ -11,7 +11,7 @@ use crate::updates;
 use datafactory_format::{Graph, NodeId, NodeKind};
 use gpui::prelude::*;
 use gpui::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -109,6 +109,15 @@ pub struct FactoryView {
     /// Help → Send Feedback: the message being typed into the inline strip
     /// (`Some` while composing). Enter hands it to `feedback::open_issue`.
     feedback_draft: Option<String>,
+    /// Inspector word field: the selected node's word plus its caret/selection
+    /// (`None` when nothing is selected). Rebuilt from the graph, never a second
+    /// copy of the document — see `sync_word_edit`.
+    word_edit: Option<WordEdit>,
+    /// Where the word field painted its text (bounds, shaped line, scroll) —
+    /// the hit-testing side of the field, filled by `WordElement::paint`.
+    word_hit: Rc<RefCell<WordHit>>,
+    /// Left button is down inside the word field (drag-select in progress).
+    word_selecting: bool,
 }
 
 /// Settings "Add custom agent" draft. Values are edited in place by the lite
@@ -278,6 +287,149 @@ fn parse_env(text: &str) -> Result<std::collections::BTreeMap<String, String>, S
     Ok(env)
 }
 
+/// The character a keystroke types, or `None` for discrete keys (delete/escape/
+/// arrows) and modifier combos. gpui 0.2.2 maps the space bar to the immutable
+/// key `"space"` with **no** `key_char` on Windows (`platform/windows/events.rs`,
+/// `parse_immutable` short-circuits before `generate_key_char`), so space has to
+/// be rebuilt here — reading `key_char` alone silently dropped every space.
+fn typed_char(ks: &Keystroke) -> Option<char> {
+    if let Some(ch) = &ks.key_char {
+        let mut chars = ch.chars();
+        return match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        };
+    }
+    (ks.key == "space").then_some(' ')
+}
+
+/// Snap a byte offset into `text` onto a char boundary (and inside the text).
+fn clamp_boundary(text: &str, mut i: usize) -> usize {
+    if i > text.len() {
+        i = text.len();
+    }
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The selected node's word as a one-line edit buffer: the text, the caret and
+/// the selection anchor, all as byte offsets on char boundaries.
+///
+/// The graph stays the source of truth — every edit is written back through
+/// `EditorModel::set_word` (see `FactoryView::word_apply`) and the buffer is
+/// rebuilt from the graph whenever the word or the selection changes underneath
+/// it (`FactoryView::sync_word_edit`). That keeps a caret without giving the
+/// view a second copy of the document.
+struct WordEdit {
+    id: NodeId,
+    text: String,
+    caret: usize,
+    anchor: usize,
+}
+
+impl WordEdit {
+    /// Fresh buffer for `id`: caret at the end, nothing selected, so typing
+    /// appends exactly as it did before there was a caret.
+    fn at_end(id: NodeId, text: String) -> Self {
+        let end = text.len();
+        WordEdit {
+            id,
+            text,
+            caret: end,
+            anchor: end,
+        }
+    }
+
+    /// The selected byte range, sorted, or `None` when the caret has no
+    /// selection (anchor and caret on the same offset).
+    fn selection(&self) -> Option<(usize, usize)> {
+        let (a, b) = (self.anchor.min(self.caret), self.anchor.max(self.caret));
+        (a != b).then_some((a, b))
+    }
+
+    /// Replace the selection (or nothing) with `s` and park the caret after it.
+    fn replace_selection(&mut self, s: &str) {
+        let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
+        self.text.replace_range(a..b, s);
+        self.caret = a + s.len();
+        self.anchor = self.caret;
+    }
+
+    fn insert(&mut self, c: char) {
+        self.replace_selection("");
+        self.text.insert(self.caret, c);
+        self.caret += c.len_utf8();
+        self.anchor = self.caret;
+    }
+
+    /// Backspace: delete the selection, else the char before the caret.
+    fn backspace(&mut self) {
+        if self.selection().is_some() {
+            self.replace_selection("");
+            return;
+        }
+        if let Some(prev) = self.text[..self.caret].char_indices().next_back().map(|(i, _)| i) {
+            self.text.replace_range(prev..self.caret, "");
+            self.caret = prev;
+            self.anchor = prev;
+        }
+    }
+
+    /// Move the caret to `offset` (snapped to a char boundary). `extend` keeps
+    /// the anchor where it is (Shift+arrow / drag); otherwise the selection
+    /// collapses to the caret.
+    fn move_to(&mut self, offset: usize, extend: bool) {
+        self.caret = clamp_boundary(&self.text, offset);
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    /// One character left (`step < 0`) or right. A plain arrow collapses a
+    /// selection to the edge it is heading for, like any text field.
+    fn move_step(&mut self, step: i32, extend: bool) {
+        if !extend {
+            if let Some((a, b)) = self.selection() {
+                self.move_to(if step < 0 { a } else { b }, false);
+                return;
+            }
+        }
+        let target = if step < 0 {
+            self.text[..self.caret]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        } else {
+            match self.text[self.caret..].chars().next() {
+                Some(c) => self.caret + c.len_utf8(),
+                None => self.text.len(),
+            }
+        };
+        self.move_to(target, extend);
+    }
+
+    /// Ctrl/Cmd+A: anchor at the start, caret at the end (defined direction).
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.len();
+    }
+}
+
+/// Where the word field's text sat on screen last paint: its bounds, the shaped
+/// line and the horizontal scroll used to keep the caret in view. Click and drag
+/// hit-testing reads this, so the caret lands on the glyphs it was drawn against;
+/// it is an `Rc<RefCell<_>>` written by the paint pass exactly like the stage's
+/// origin cell, which keeps painting out of the view's state.
+#[derive(Default)]
+struct WordHit {
+    bounds: Option<Bounds<Pixels>>,
+    line: Option<ShapedLine>,
+    scroll: Pixels,
+}
+
 /// Which pane edge a splitter drag resizes (docs/UI.md "Panels").
 #[derive(Clone, Copy)]
 enum Pane {
@@ -339,6 +491,9 @@ impl FactoryView {
             registry_status: String::new(),
             registry_open: false,
             feedback_draft: None,
+            word_edit: None,
+            word_hit: Rc::new(RefCell::new(WordHit::default())),
+            word_selecting: false,
             focus,
             pan: (24.0, 24.0),
             zoom: 1.0,
@@ -1128,13 +1283,97 @@ impl FactoryView {
             self.text.backspace();
             return;
         }
-        if let Some(id) = self.model.selected.clone() {
-            let mut w = self.model.graph.nodes[&id].word.clone();
-            w.pop();
-            self.model.set_word(&id, w);
+        if self.word_field_active() {
+            self.word_apply(|e| e.backspace());
         } else {
             self.model.input.pop();
         }
+    }
+
+    /// The word field is live whenever a factory node is selected: selecting a
+    /// node focuses its word, so there is no click-to-focus step to lose.
+    fn word_field_active(&self) -> bool {
+        !self.active_is_text() && self.model.selected.is_some()
+    }
+
+    /// Point the word buffer at the selected node's word. Runs once per render:
+    /// it (re)builds the buffer when the selection moves or the word changed
+    /// elsewhere, and drops it when nothing is selected, so the caret offsets
+    /// always belong to the text on screen.
+    fn sync_word_edit(&mut self) {
+        let node = self
+            .model
+            .selected
+            .clone()
+            .and_then(|id| self.model.graph.nodes.get(&id).map(|n| (id, n.word.clone())));
+        let Some((id, word)) = node else {
+            self.word_edit = None;
+            self.word_selecting = false;
+            return;
+        };
+        let stale = match &self.word_edit {
+            Some(e) => e.id != id || e.text != word,
+            None => true,
+        };
+        if stale {
+            self.word_edit = Some(WordEdit::at_end(id, word));
+        }
+    }
+
+    /// Run an edit on the word buffer, then write the text back into the graph
+    /// (the format owns the word; the buffer only carries the caret). Writing
+    /// only when the text actually changed keeps caret moves — arrows, clicks,
+    /// drags — from dirtying the document.
+    fn word_apply(&mut self, f: impl FnOnce(&mut WordEdit)) {
+        self.sync_word_edit();
+        let before = self.word_edit.as_ref().map(|e| e.text.clone());
+        if let Some(e) = self.word_edit.as_mut() {
+            f(e);
+        }
+        if let Some(e) = self.word_edit.as_ref() {
+            let (id, text) = (e.id.clone(), e.text.clone());
+            if before.as_deref() != Some(text.as_str()) {
+                self.model.set_word(&id, text);
+            }
+        }
+    }
+
+    /// Press in the word field: put the caret where the click landed (Shift
+    /// extends from the anchor) and start a drag-select.
+    fn start_word_drag(&mut self, position: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+        self.word_selecting = true;
+        self.word_caret_at(position, shift);
+        cx.notify();
+    }
+
+    /// Mouse moved inside the word field: while a press that started in the
+    /// field is still held, extend the selection to the pointer.
+    fn drag_word(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.word_selecting || ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        self.word_caret_at(ev.position, true);
+        cx.notify();
+    }
+
+    /// Map a window-space point onto a caret offset, using the line the field
+    /// last painted (same shaping, same scroll), so clicking between two glyphs
+    /// puts the caret between those glyphs.
+    fn word_caret_at(&mut self, position: Point<Pixels>, extend: bool) {
+        let index = {
+            let hit = self.word_hit.borrow();
+            let (Some(bounds), Some(line)) = (hit.bounds.clone(), hit.line.clone()) else {
+                return;
+            };
+            if position.y < bounds.top() {
+                0
+            } else if position.y > bounds.bottom() {
+                usize::MAX
+            } else {
+                line.closest_index_for_x(position.x - bounds.left() + hit.scroll)
+            }
+        };
+        self.word_apply(|e| e.move_to(index, extend));
     }
 
     fn do_settings(&mut self) {
@@ -1456,9 +1695,9 @@ impl FactoryView {
         cx.notify();
     }
 
-    /// Printable characters only. Discrete keys (delete/escape/backspace) and
-    /// all modifier combos are keymap actions handled on the root element —
-    /// see `actions.rs` and the `bind!` block in `render`.
+    /// Printable characters and caret movement. Discrete keys (delete/escape/
+    /// backspace) and all other modifier combos are keymap actions handled on
+    /// the root element — see `actions.rs` and the `bind!` block in `render`.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         // Settings "Add custom agent" form: Enter advances (and saves on the
@@ -1477,13 +1716,11 @@ impl FactoryView {
                 if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
                     return;
                 }
-                if let Some(ch) = &ks.key_char {
-                    if ch.chars().count() == 1 {
-                        if let Some(draft) = self.agent_draft.as_mut() {
-                            draft.field_mut(field).push(ch.chars().next().unwrap());
-                        }
-                        cx.notify();
+                if let Some(c) = typed_char(ks) {
+                    if let Some(draft) = self.agent_draft.as_mut() {
+                        draft.field_mut(field).push(c);
                     }
+                    cx.notify();
                 }
             }
             return;
@@ -1500,13 +1737,11 @@ impl FactoryView {
             if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
                 return;
             }
-            if let Some(ch) = &ks.key_char {
-                if ch.chars().count() == 1 {
-                    if let Some(buf) = self.feedback_draft.as_mut() {
-                        buf.push(ch.chars().next().unwrap());
-                    }
-                    cx.notify();
+            if let Some(c) = typed_char(ks) {
+                if let Some(buf) = self.feedback_draft.as_mut() {
+                    buf.push(c);
                 }
+                cx.notify();
             }
             return;
         }
@@ -1523,36 +1758,56 @@ impl FactoryView {
             if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
                 return;
             }
-            if let Some(ch) = &ks.key_char {
-                if ch.chars().count() == 1 {
-                    if let Some((_, b)) = self.edit_font.as_mut() {
-                        b.push(ch.chars().next().unwrap());
-                    }
-                    cx.notify();
+            if let Some(c) = typed_char(ks) {
+                if let Some((_, b)) = self.edit_font.as_mut() {
+                    b.push(c);
                 }
+                cx.notify();
             }
             return;
+        }
+        // Caret + selection in the selected node's word field: Ctrl/Cmd+A
+        // selects the whole word, arrows and Home/End move the caret, Shift
+        // extends the selection (drag does the same with the mouse). Delete
+        // stays a keymap action — it deletes the selected node.
+        if self.word_field_active() {
+            let secondary = ks.modifiers.control || ks.modifiers.platform;
+            if secondary && ks.key == "a" {
+                self.word_apply(|e| e.select_all());
+                cx.notify();
+                return;
+            }
+            let extend = ks.modifiers.shift;
+            if !secondary
+                && !ks.modifiers.alt
+                && matches!(ks.key.as_str(), "left" | "right" | "home" | "end")
+            {
+                let key = ks.key.clone();
+                self.word_apply(|e| match key.as_str() {
+                    "left" => e.move_step(-1, extend),
+                    "right" => e.move_step(1, extend),
+                    "home" => e.move_to(0, extend),
+                    _ => e.move_to(e.text.len(), extend),
+                });
+                cx.notify();
+                return;
+            }
         }
         if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
         }
-        if let Some(ch) = &ks.key_char {
-            if ch.chars().count() == 1 {
-                let c = ch.chars().next().unwrap();
-                if self.active_is_text() {
-                    self.text.type_char(c);
-                    cx.notify();
-                    return;
-                }
-                if let Some(id) = self.model.selected.clone() {
-                    let mut w = self.model.graph.nodes[&id].word.clone();
-                    w.push(c);
-                    self.model.set_word(&id, w);
-                } else {
-                    self.model.input.push(c);
-                }
+        if let Some(c) = typed_char(ks) {
+            if self.active_is_text() {
+                self.text.type_char(c);
                 cx.notify();
+                return;
             }
+            if self.word_field_active() {
+                self.word_apply(|e| e.insert(c));
+            } else {
+                self.model.input.push(c);
+            }
+            cx.notify();
         }
     }
 
@@ -1782,6 +2037,9 @@ impl Render for FactoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().clone();
         let stage_origin = Rc::new(Cell::new(point(px(0.0), px(0.0))));
+        // the word field follows the selection: rebuild its caret buffer here so
+        // the panel below renders text and caret from the same state
+        self.sync_word_edit();
 
         // UI scale = window rem size. gpui's shorthands are all rem-based, so
         // this scales the chrome (top bar/inspector/status); the stage keeps its
@@ -3729,6 +3987,58 @@ impl FactoryView {
         p.child(body)
     }
 
+    /// The selected node's word as a one-line field: a bordered, recessed box
+    /// that reads as an input, holding the text, its selection highlight and the
+    /// caret. gpui 0.2.2 ships no text input element, so the run is a custom
+    /// element (`WordElement`) and the box supplies the chrome and the mouse
+    /// affordances: I-beam cursor, accent border on hover, click to place the
+    /// caret, drag to select.
+    fn word_field(&self, this: &Entity<Self>, th: &Theme, fs: f32) -> Stateful<Div> {
+        let (text, caret, selection) = match &self.word_edit {
+            Some(e) => (e.text.clone(), e.caret, e.selection()),
+            None => (String::new(), 0, None),
+        };
+        let this_down = this.clone();
+        let this_move = this.clone();
+        let this_up = this.clone();
+        let this_up_out = this.clone();
+        div()
+            .id(ElementId::Name("word-field".into()))
+            .w_full()
+            .px_1()
+            .py_1()
+            .rounded(rad(th, 0.125))
+            .bg(rgba(th.panel_deep))
+            .border_1()
+            .border_color(rgba(th.border_strong))
+            .hover(|s| s.border_color(rgba(th.accent)))
+            .cursor_text()
+            .overflow_hidden()
+            .t_xs(fs)
+            .text_color(rgba(th.text_word))
+            .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
+                let (pos, shift) = (ev.position, ev.modifiers.shift);
+                this_down.update(cx, |v, cx| v.start_word_drag(pos, shift, cx));
+            })
+            .on_mouse_move(move |ev, _window, cx| {
+                this_move.update(cx, |v, cx| v.drag_word(ev, cx));
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                this_up.update(cx, |v, _| v.word_selecting = false);
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                this_up_out.update(cx, |v, _| v.word_selecting = false);
+            })
+            .child(WordElement {
+                hit: self.word_hit.clone(),
+                text: text.into(),
+                caret,
+                selection,
+                selection_color: Hsla::from(rgba(th.accent)).opacity(0.4),
+                caret_color: rgba(th.accent_bright).into(),
+            })
+    }
+
     fn inspector_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
         let fs = self.model.font_scale;
         let th = themes::theme(self.model.theme);
@@ -3765,14 +4075,9 @@ impl FactoryView {
                             div()
                                 .t_xs(fs)
                                 .text_color(rgba(th.text_dim))
-                                .child("word (select + type to edit):"),
+                                .child("word:"),
                         )
-                        .child(
-                            div()
-                                .t_xs(fs)
-                                .text_color(rgba(th.text_word))
-                                .child(node.word.clone()),
-                        )
+                        .child(self.word_field(this, th, fs))
                         .child(
                             div()
                                 .t_xs(fs)
@@ -3811,9 +4116,277 @@ impl FactoryView {
     }
 }
 
+/// The word field's text run: one shaped line, its selection highlight and the
+/// caret. gpui 0.2.2 has no text input element, so this is the smallest one that
+/// behaves like a field — it takes the inherited text style (family, size, color)
+/// from the box around it, and parks its shaped line, bounds and horizontal
+/// scroll on the view so a click can be mapped back to a caret offset (see
+/// `FactoryView::word_caret_at`). Edits themselves stay in `FactoryView`, driven
+/// by `on_key` and the box's mouse handlers.
+struct WordElement {
+    hit: Rc<RefCell<WordHit>>,
+    text: SharedString,
+    caret: usize,
+    /// Selected byte range, sorted (start < end) or `None` for a bare caret.
+    selection: Option<(usize, usize)>,
+    selection_color: Hsla,
+    caret_color: Hsla,
+}
+
+/// What the paint pass needs: the shaped line plus the quads to draw behind and
+/// over it. `scroll` is how far the text is shifted left to keep the caret in
+/// view on a word wider than the field.
+struct WordPrepaint {
+    line: ShapedLine,
+    scroll: Pixels,
+    selection: Option<PaintQuad>,
+    caret: Option<PaintQuad>,
+}
+
+impl IntoElement for WordElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for WordElement {
+    type RequestLayoutState = ();
+    type PrepaintState = WordPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        // one line, as wide as the field: the box owns width and padding
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = window.line_height().into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> WordPrepaint {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        // a word carrying a newline would panic the single-line shaper; one
+        // byte-for-byte replacement keeps the caret offsets valid
+        let text = self.text.replace(['\n', '\r'], " ");
+        let run = TextRun {
+            len: text.len(),
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(text.into(), font_size, &[run], None);
+        // keep the caret visible on a word wider than the field
+        let caret_x = line.x_for_index(self.caret);
+        let scroll = if caret_x > bounds.size.width {
+            caret_x - bounds.size.width
+        } else {
+            px(0.0)
+        };
+        let (top, bottom) = (bounds.top(), bounds.bottom());
+        let (selection, caret) = match self.selection {
+            Some((a, b)) => (
+                Some(fill(
+                    Bounds::from_corners(
+                        point(bounds.left() + line.x_for_index(a) - scroll, top),
+                        point(bounds.left() + line.x_for_index(b) - scroll, bottom),
+                    ),
+                    self.selection_color,
+                )),
+                None,
+            ),
+            None => (
+                None,
+                Some(fill(
+                    Bounds::new(
+                        point(bounds.left() + caret_x - scroll, top),
+                        size(px(1.5), bottom - top),
+                    ),
+                    self.caret_color,
+                )),
+            ),
+        };
+        WordPrepaint {
+            line,
+            scroll,
+            selection,
+            caret,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        prepaint: &mut WordPrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(quad) = prepaint.selection.take() {
+            window.paint_quad(quad);
+        }
+        let origin = point(bounds.left() - prepaint.scroll, bounds.top());
+        let _ = prepaint.line.paint(origin, bounds.size.height, window, cx);
+        if let Some(quad) = prepaint.caret.take() {
+            window.paint_quad(quad);
+        }
+        let mut hit = self.hit.borrow_mut();
+        hit.bounds = Some(bounds);
+        hit.line = Some(prepaint.line.clone());
+        hit.scroll = prepaint.scroll;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{menu_follow_hover, parse_env, split_words, AgentDraft};
+    use super::{
+        clamp_boundary, menu_follow_hover, parse_env, split_words, typed_char, AgentDraft, WordEdit,
+    };
+    use gpui::{Keystroke, Modifiers};
+
+    fn keystroke(key: &str, key_char: Option<&str>) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers::default(),
+            key: key.to_string(),
+            key_char: key_char.map(|s| s.to_string()),
+        }
+    }
+
+    /// The space bar reaches the app as the immutable key "space" with no
+    /// `key_char` (gpui 0.2.2, Windows), which used to type nothing at all.
+    #[test]
+    fn space_types_a_space_character() {
+        assert_eq!(typed_char(&keystroke("space", None)), Some(' '));
+        assert_eq!(typed_char(&keystroke("space", Some(" "))), Some(' '));
+        assert_eq!(typed_char(&keystroke("a", Some("a"))), Some('a'));
+        // discrete keys and IME payloads type nothing
+        assert_eq!(typed_char(&keystroke("left", None)), None);
+        assert_eq!(typed_char(&keystroke("backspace", None)), None);
+        assert_eq!(typed_char(&keystroke("enter", None)), None);
+        assert_eq!(typed_char(&keystroke("x", Some("xy"))), None);
+    }
+
+    fn word(text: &str) -> WordEdit {
+        WordEdit::at_end("n1".to_string(), text.to_string())
+    }
+
+    /// A fresh buffer puts the caret at the end and selects nothing, so typing
+    /// still appends like it did before the field had a caret.
+    #[test]
+    fn a_fresh_word_buffer_appends() {
+        let mut w = word("read rows");
+        assert_eq!((w.caret, w.anchor), (9, 9));
+        assert_eq!(w.selection(), None);
+        w.insert('!');
+        assert_eq!(w.text, "read rows!");
+        assert_eq!(w.caret, 10);
+    }
+
+    #[test]
+    fn typing_replaces_the_selection() {
+        let mut w = word("read rows");
+        w.move_to(0, false);
+        w.move_to(4, true);
+        assert_eq!(w.selection(), Some((0, 4)));
+        w.insert('w');
+        assert_eq!(w.text, "w rows");
+        assert_eq!((w.caret, w.anchor), (1, 1));
+    }
+
+    #[test]
+    fn backspace_deletes_the_selection_or_the_previous_char() {
+        let mut w = word("abc");
+        w.backspace();
+        assert_eq!((w.text.as_str(), w.caret), ("ab", 2));
+        w.backspace();
+        w.backspace();
+        assert_eq!((w.text.as_str(), w.caret), ("", 0));
+        // nothing left to delete: a no-op, not a panic or an underflow
+        w.backspace();
+        assert_eq!(w.text, "");
+
+        let mut w = word("abcdef");
+        w.move_to(2, false);
+        w.move_to(5, true);
+        w.backspace();
+        assert_eq!(w.text, "abf");
+        assert_eq!(w.caret, 2);
+    }
+
+    #[test]
+    fn arrows_move_the_caret_and_shift_extends_it() {
+        let mut w = word("abc");
+        w.move_step(-1, false);
+        assert_eq!(w.caret, 2);
+        w.move_step(1, false);
+        assert_eq!(w.caret, 3);
+        // at the end: no further movement
+        w.move_step(1, false);
+        assert_eq!(w.caret, 3);
+        // shift+left selects the character it crossed
+        w.move_step(-1, true);
+        assert_eq!(w.selection(), Some((2, 3)));
+        w.move_step(-1, true);
+        assert_eq!(w.selection(), Some((1, 3)));
+        // a plain arrow collapses the selection to the edge of travel
+        w.move_step(1, false);
+        assert_eq!((w.caret, w.anchor), (3, 3));
+        assert_eq!(w.selection(), None);
+    }
+
+    #[test]
+    fn home_end_and_select_all() {
+        let mut w = word("read rows");
+        w.move_to(0, false);
+        assert_eq!(w.caret, 0);
+        w.select_all();
+        assert_eq!(w.selection(), Some((0, 9)));
+        w.insert('x');
+        assert_eq!(w.text, "x");
+    }
+
+    /// Offsets from the pointer can land mid-glyph or past the text; they are
+    /// snapped onto a char boundary inside the word.
+    #[test]
+    fn caret_offsets_are_clamped_to_the_text() {
+        assert_eq!(clamp_boundary("abc", 99), 3);
+        assert_eq!(clamp_boundary("abc", 1), 1);
+        // "é" is two bytes: an offset inside it snaps back to its start
+        assert_eq!(clamp_boundary("aéb", 2), 1);
+        let mut w = word("é");
+        w.move_to(usize::MAX, false);
+        assert_eq!(w.caret, 2);
+        w.move_step(-1, false);
+        assert_eq!(w.caret, 0);
+    }
 
     /// With no dropdown open, hovering a menu button must not open one.
     #[test]
