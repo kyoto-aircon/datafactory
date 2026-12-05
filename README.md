@@ -6,7 +6,7 @@
 
 Build programs the way you build factories. A Factorio-like visual environment where machines process data on belts, you never write a language, and AI is the compiler.
 
-Status: prototype plus a working Rust core. The CLI (`df`), canonical format v2, deterministic JavaScript/Python compilers, test gate, and doc/diagram projections are tested crates in this workspace (`cargo test --workspace`, 151 tests). The full plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
+Status: prototype plus a working Rust core. The CLI (`df`), canonical format v2, deterministic JavaScript/Python compilers, test gate, and doc/diagram projections are tested crates in this workspace (`cargo test --workspace`, 208 tests). The full plan is in docs/PLAN.md. The prototype is one self-contained HTML file, prototype/index.html — open it in any browser, works on a phone.
 
 ## Preview
 

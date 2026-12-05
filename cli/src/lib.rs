@@ -106,6 +106,25 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
             save(Path::new(&path), &g)?;
             Ok(format!("wired {from} -> {to}"))
         }
+        "disconnect" => {
+            let path = arg(args, 1)?;
+            let from = arg(args, 2)?;
+            let to = arg(args, 3)?;
+            let mut g = load(Path::new(&path))?;
+            g.disconnect(
+                PortRef {
+                    node: from.clone(),
+                    port: "out".to_string(),
+                },
+                PortRef {
+                    node: to.clone(),
+                    port: "in".to_string(),
+                },
+            )
+            .map_err(|_| CliError::Format(format!("no belt {from} -> {to}")))?;
+            save(Path::new(&path), &g)?;
+            Ok(format!("unwired {from} -> {to}"))
+        }
         "validate" => {
             let path = arg(args, 1)?;
             let g = load(Path::new(&path))?;
@@ -398,6 +417,7 @@ fn usage() -> String {
      \x20 new <file[.dfactory]>\n\
      \x20 add <file> <id> <source|filter|transform|ai|sink> <word...>\n\
      \x20 connect <file> <from-id> <to-id>\n\
+     \x20 disconnect <file> <from-id> <to-id>\n\
      \x20 validate <file>\n\
      \x20 compile <file> <javascript|python|rust|installed extension>\n\
      \x20 gate <file> <node-id> <target> [--agent <id|mock>] [--agent-config <path.json>]\n\

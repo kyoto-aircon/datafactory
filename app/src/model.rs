@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CELL_W: f32 = 120.0;
-pub const CELL_H: f32 = 88.0;
+/// Square cells (issue #40): a grid square is as tall as it is wide, so the
+/// stage grid reads as squares at any zoom and a "cell centre" snap target is
+/// one point, not two different offsets.
+pub const CELL_H: f32 = CELL_W;
 pub const MACHINE_W: f32 = 76.0;
 pub const MACHINE_H: f32 = 52.0;
 pub const PORT_R: f32 = 10.0;
@@ -21,6 +24,11 @@ pub const BELT_W: f32 = 6.0;
 /// UI scale (chrome only — the stage keeps its own wheel zoom). Applied as the
 /// gpui window rem size; all gpui shorthands (`px_*`, `p_*`, `gap_*`, `text_*`)
 /// are rem-based, so this scales the whole UI like zooming a web page.
+///
+/// App-global since issue #42: it lives in `config.json` next to the theme, so
+/// every document renders at the same scale and it survives a restart (it used
+/// to ride in the per-file sidecar, so each tab had its own and unsaved tabs
+/// forgot it).
 pub const REM_BASE: f32 = 16.0;
 pub const MIN_UI_SCALE: f32 = 0.5;
 pub const MAX_UI_SCALE: f32 = 2.5;
@@ -78,16 +86,15 @@ fn default_tree_w() -> f32 {
 }
 
 /// Sidecar view state. Never written into the canonical graph file.
+///
+/// Document-local only: how a *particular* file is laid out and paned. Anything
+/// that describes the app rather than the file (theme, UI scale, font size)
+/// lives in the app-global `config.json` — a sidecar written before that move
+/// still loads, its dropped keys are simply ignored by serde.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewState {
     #[serde(default)]
     pub positions: BTreeMap<NodeId, Pos>,
-    #[serde(default = "default_ui_scale")]
-    pub ui_scale: f32,
-    /// Font-size scale multiplier applied to all text sizes (chrome AND machine
-    /// labels). Default 1.0; old sidecars without the field load as 1.0.
-    #[serde(default = "default_font_scale")]
-    pub font_scale: f32,
     #[serde(default = "default_true")]
     pub show_output: bool,
     #[serde(default = "default_true")]
@@ -109,10 +116,6 @@ pub struct ViewState {
     /// it. Sidecars with no theme field default to pixel.
     #[serde(default = "default_theme", skip_serializing)]
     pub theme: ThemeId,
-    /// Natural scrolling: `None` = follow the system, `Some(true/false)` =
-    /// on/off. Sidecars written before this field existed get `None` (system).
-    #[serde(default)]
-    pub natural_scroll: Option<bool>,
     /// Snap machine placement to the grid. Off by default (free placement);
     /// sidecars written before this field existed get `false`.
     #[serde(default)]
@@ -137,14 +140,11 @@ impl Default for ViewState {
     fn default() -> Self {
         ViewState {
             positions: BTreeMap::new(),
-            ui_scale: default_ui_scale(),
-            font_scale: default_font_scale(),
             show_output: true,
             show_inspector: true,
             right_panel_w: default_right_panel_w(),
             output_h: default_output_h(),
             theme: default_theme(),
-            natural_scroll: None,
             snap_to_grid: false,
             theme_fonts: true,
             ui_font: None,
@@ -196,6 +196,42 @@ pub fn kind_prefix(kind: &NodeKind) -> &'static str {
     }
 }
 
+/// One-line "what this stamp does", shown in the Inspector and in
+/// Help → Getting Started. New users had no way to learn the kinds from inside
+/// the app (issue #37); the words live here (pure, unit-tested) so the help text
+/// cannot drift from the kinds it describes.
+pub fn kind_help(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Source => {
+            "Source — where data enters. It has no input port; its word says what to read (\"read rows of the orders table\")."
+        }
+        NodeKind::Filter => {
+            "Filter — keeps the rows that match. One input, one output; its word is the condition (\"keep rows where total > 100\")."
+        }
+        NodeKind::Transform => {
+            "Transform — maps each row to a new shape. One input, one output; its word is the mapping (\"sum quantity per customer\")."
+        }
+        NodeKind::Ai => {
+            "AI Node — anything the other kinds do not cover. It stays BLOCKED until an agent fulfils it behind a test gate (Factory → Gate Selected Machine)."
+        }
+        NodeKind::Sink => {
+            "Sink — where data leaves. It has no output port; its word says what to write (\"write results.csv\")."
+        }
+    }
+}
+
+/// Example word to type into a freshly stamped machine of this kind: the first
+/// thing the Inspector asks for, so it may as well suggest an answer (issue #37).
+pub fn kind_word_hint(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Source => "read rows of orders.csv",
+        NodeKind::Filter => "keep rows where total > 100",
+        NodeKind::Transform => "sum quantity per customer",
+        NodeKind::Ai => "normalise the customer name to title case",
+        NodeKind::Sink => "write results.csv",
+    }
+}
+
 fn default_word(kind: &NodeKind) -> String {
     match kind {
         NodeKind::Source => "emit raw rows".to_string(),
@@ -217,6 +253,10 @@ pub struct EditorModel {
     pub target: String,
     pub input: String,
     pub output: String,
+    /// Mirrors of the app-global `AppConfig` values every render reads
+    /// (`ui_scale`, `font_scale`, `theme`): the view syncs them from
+    /// `config.json` on load, on change and on document switch. They are never
+    /// persisted per file — a per-tab UI scale reset on restart was issue #42.
     pub ui_scale: f32,
     pub font_scale: f32,
     pub show_output: bool,
@@ -228,7 +268,6 @@ pub struct EditorModel {
     /// it on load, on theme change, and on document switch), kept because every
     /// render reads `model.theme`. Never persisted per file.
     pub theme: ThemeId,
-    pub natural_scroll: Option<bool>,
     pub snap_to_grid: bool,
     pub theme_fonts: bool,
     pub ui_font: Option<String>,
@@ -258,7 +297,6 @@ impl EditorModel {
             right_panel_w: default_right_panel_w(),
             output_h: default_output_h(),
             theme: default_theme(),
-            natural_scroll: None,
             snap_to_grid: false,
             theme_fonts: true,
             ui_font: None,
@@ -281,8 +319,6 @@ impl EditorModel {
         let mut m = Self::new_empty();
         m.graph = graph;
         m.positions = positions;
-        m.ui_scale = v.ui_scale;
-        m.font_scale = v.font_scale;
         m.show_output = v.show_output;
         m.show_inspector = v.show_inspector;
         // pane sizes are clamped on load so a stale/hand-edited sidecar can
@@ -293,7 +329,6 @@ impl EditorModel {
         // theme over this right after checkout (`FactoryView::sync_theme`), so
         // it only matters for the one-time migration seed.
         m.theme = v.theme;
-        m.natural_scroll = v.natural_scroll;
         m.snap_to_grid = v.snap_to_grid;
         m.theme_fonts = v.theme_fonts;
         m.ui_font = v.ui_font;
@@ -316,14 +351,11 @@ impl EditorModel {
         self.dirty = false;
         let vs = ViewState {
             positions: self.positions.clone(),
-            ui_scale: self.ui_scale,
-            font_scale: self.font_scale,
             show_output: self.show_output,
             show_inspector: self.show_inspector,
             right_panel_w: self.right_panel_w,
             output_h: self.output_h,
             theme: self.theme,
-            natural_scroll: self.natural_scroll,
             snap_to_grid: self.snap_to_grid,
             theme_fonts: self.theme_fonts,
             ui_font: self.ui_font.clone(),
@@ -419,11 +451,40 @@ impl EditorModel {
         Ok(())
     }
 
-    pub fn delete_node(&mut self, id: &NodeId) {
-        self.graph.nodes.remove(id);
+    /// Remove a machine and every belt touching it. The format owns connectivity
+    /// (`Graph::remove_node`), so the platforms a host drops stay in one place.
+    /// Separate two machines: drop the belt `from -> to` and keep both nodes.
+    /// The inverse of `connect`, and the reason Connect can toggle (issue #43).
+    pub fn disconnect(&mut self, from: &NodeId, to: &NodeId) -> Result<(), String> {
         self.graph
-            .belts
-            .retain(|b| b.from.node != *id && b.to.node != *id);
+            .disconnect(
+                PortRef {
+                    node: from.clone(),
+                    port: "out".to_string(),
+                },
+                PortRef {
+                    node: to.clone(),
+                    port: "in".to_string(),
+                },
+            )
+            .map_err(|_| format!("no belt {from} -> {to}"))?;
+        self.dirty = true;
+        self.status = format!("unwired {from} -> {to}");
+        Ok(())
+    }
+
+    /// Remove the belt under a world point (Delete tool / "cut a belt" click).
+    /// Returns the belt's `from -> to` label when one was removed.
+    pub fn delete_belt_at(&mut self, wx: f32, wy: f32, slack: f32) -> Option<String> {
+        let i = hit_belt(&self.graph, &self.positions, wx, wy, slack)?;
+        let belt = self.graph.belts.remove(i);
+        self.dirty = true;
+        self.status = format!("unwired {} -> {}", belt.from.node, belt.to.node);
+        Some(format!("{} -> {}", belt.from.node, belt.to.node))
+    }
+
+    pub fn delete_node(&mut self, id: &NodeId) {
+        self.graph.remove_node(id);
         self.positions.remove(id);
         if self.selected.as_deref() == Some(id.as_str()) {
             self.selected = None;
@@ -575,56 +636,25 @@ pub fn step_font_scale(s: f32, up: bool) -> f32 {
     step_ui_scale(s, up)
 }
 
-/// The OS-level "natural scrolling" preference, resolved once and cached.
-/// macOS: `defaults read -g com.apple.swipescrolldirection` (1 = natural; the key
-/// is absent by default and macOS ships with natural ON, so a missing key = true).
-/// Windows/Linux have no user-facing wheel-direction preference → false.
-pub fn system_natural_scroll() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("defaults")
-                .args(["read", "-g", "com.apple.swipescrolldirection"])
-                .output()
-                .ok()
-                .map(|o| {
-                    let txt = String::from_utf8_lossy(&o.stdout);
-                    if o.status.success() {
-                        !txt.trim().ends_with('0')
-                    } else {
-                        true // key absent: macOS default is natural on
-                    }
-                })
-                .unwrap_or(true)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    })
+/// Stage zoom after a wheel event, in whole wheel units (`delta_y` > 0 means
+/// the wheel turned down). Scrolling **up zooms in**, scrolling down zooms out,
+/// always: there is no direction setting and no system-preference sniffing
+/// (issue #41 — "keep mouse wheels simple"). The step is exponential in the
+/// wheel delta, so a fast flick and a slow turn both feel linear to the hand.
+pub fn wheel_zoom(zoom: f32, delta_y: f32) -> f32 {
+    (zoom * (1.0 - delta_y * 0.0015)).clamp(0.3, 2.5)
 }
 
-/// Resolve the tri-state setting: `None` = follow the system.
-pub fn effective_natural_scroll(setting: Option<bool>) -> bool {
-    setting.unwrap_or_else(system_natural_scroll)
-}
-
-/// Stage zoom after a wheel event. `delta_y` > 0 = scroll down. Traditional
-/// direction: scroll up zooms in; natural inverts that (see docs/UI.md).
-pub fn wheel_zoom(zoom: f32, delta_y: f32, natural_scroll: Option<bool>) -> f32 {
-    let dy = if effective_natural_scroll(natural_scroll) {
-        -delta_y
-    } else {
-        delta_y
-    };
-    (zoom * (1.0 - dy * 0.0015)).clamp(0.3, 2.5)
-}
-
+/// Snap a machine's top-left corner to the CENTRE of the grid cell it sits in
+/// (issue #40: stamps used to land on the cell's top-left corner). Cells are
+/// square and every tile is centred inside its cell, so a snapped machine reads
+/// as "in a square", not "on a lattice point".
 pub fn snap(p: Pos) -> Pos {
+    let cx = ((p.x + MACHINE_W / 2.0) / CELL_W).round();
+    let cy = ((p.y + MACHINE_H / 2.0) / CELL_H).round();
     Pos {
-        x: (p.x / CELL_W).round() * CELL_W,
-        y: (p.y / CELL_H).round() * CELL_H,
+        x: cx * CELL_W + (CELL_W - MACHINE_W) / 2.0,
+        y: cy * CELL_H + (CELL_H - MACHINE_H) / 2.0,
     }
 }
 
@@ -643,12 +673,17 @@ pub fn grid_step(cell_world: f32, zoom: f32) -> i64 {
     step
 }
 
-/// Max word characters that fit on a tile at the given screen px size, for a
-/// text span of `span` (fraction of MACHINE_W). Char width is approximated at
-/// 0.56 x font px; 8px side padding. Zoom-scaled text therefore truncates less
-/// aggressively when zoomed in (node text scales with the tile, UI.md item 1).
-pub fn word_max_chars(span: f32, word_px: f32) -> usize {
-    (((MACHINE_W * span - 8.0) / (word_px * 0.56)).floor() as usize).max(4)
+/// Max word characters that fit on a tile, given the tile's **on-screen** width
+/// (`tile_px`, i.e. `MACHINE_W x zoom`) and the **on-screen** font size
+/// (`word_px`). Both arguments are screen pixels, so the answer depends on the
+/// shape of the tile, not on the zoom level: text scales WITH the tile, so a
+/// machine shows the same words at 40% as at 200% (issue #38 — the arguments
+/// used to be world width against screen font, which is why zooming out showed
+/// more letters in a font too small to fit them). Char width is approximated at
+/// 0.56 x font px; 8px side padding, both scaled with the tile.
+pub fn word_max_chars(span: f32, tile_px: f32, word_px: f32) -> usize {
+    let usable = (tile_px * span - 8.0 * tile_px / MACHINE_W).max(1.0);
+    ((usable / (word_px * 0.56)).floor() as usize).max(4)
 }
 
 /// Truncate a word to `max_chars` with an ellipsis (same rule as the tile label).
@@ -776,6 +811,49 @@ pub fn hit_port(positions: &BTreeMap<NodeId, Pos>, wx: f32, wy: f32) -> Option<(
         }
     }
     None
+}
+
+/// Distance from `p` to the segment `a -> b` (world units): the belt hit test.
+pub fn point_seg_dist(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f32::EPSILON {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
+    (p.0 - cx).hypot(p.1 - cy)
+}
+
+/// Index into `graph.belts` of the belt under a world point, or `None`.
+///
+/// The same `belt_points` polyline the belts canvas paints is hit-tested, so a
+/// click lands on the belt it looks like it landed on. `slack` is in world units
+/// (the caller passes the belt's painted half-width plus a screen-pixel
+/// tolerance divided by the zoom), and the *nearest* belt wins when two pass
+/// under the cursor — belts used to be undismissable (issue #43).
+pub fn hit_belt(
+    graph: &Graph,
+    positions: &BTreeMap<NodeId, Pos>,
+    wx: f32,
+    wy: f32,
+    slack: f32,
+) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, belt) in graph.belts.iter().enumerate() {
+        let (Some(p1), Some(p2)) = (positions.get(&belt.from.node), positions.get(&belt.to.node))
+        else {
+            continue;
+        };
+        let pts = belt_points(out_port(*p1), in_port(*p2));
+        for w in pts.windows(2) {
+            let d = point_seg_dist(w[0], w[1], (wx, wy));
+            if d <= slack && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, i));
+            }
+        }
+    }
+    best.map(|(_, i)| i)
 }
 
 pub fn screen_to_world(sx: f32, sy: f32, pan: (f32, f32), zoom: f32) -> (f32, f32) {
@@ -1259,20 +1337,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snap_rounds_to_grid() {
-        assert_eq!(snap(Pos { x: 130.0, y: 90.0 }), Pos { x: 120.0, y: 88.0 });
-        assert_eq!(snap(Pos { x: 0.0, y: 0.0 }), Pos { x: 0.0, y: 0.0 });
+    fn snap_centres_the_machine_in_a_square_cell() {
+        // issue #40: a snapped machine sits in the MIDDLE of its cell, not on
+        // the cell's top-left corner
+        assert_eq!(CELL_W, CELL_H, "grid cells are square");
+        let mid = Pos {
+            x: (CELL_W - MACHINE_W) / 2.0,
+            y: (CELL_H - MACHINE_H) / 2.0,
+        };
+        assert_eq!(snap(Pos { x: 0.0, y: 0.0 }), mid);
+        // a point anywhere inside cell (1,1) snaps to that cell's centre
+        assert_eq!(
+            snap(Pos {
+                x: CELL_W + 3.0,
+                y: CELL_H + 3.0,
+            }),
+            Pos {
+                x: CELL_W + mid.x,
+                y: CELL_H + mid.y,
+            }
+        );
+        // the snapped position puts the machine dead centre in its cell
+        let c = snap(Pos { x: 130.0, y: 90.0 });
+        assert_eq!(c.x + MACHINE_W / 2.0, CELL_W * 1.5, "cell (1,1) centre x");
+        assert_eq!(c.y + MACHINE_H / 2.0, CELL_H * 1.5, "cell (1,1) centre y");
     }
 
     #[test]
     fn word_truncation_is_width_aware() {
-        // wider span / smaller px => more chars fit
-        let wide = word_max_chars(0.92, 8.0);
-        let narrow = word_max_chars(0.55, 8.0);
+        // wider span => more chars fit (tile + font in screen px)
+        let wide = word_max_chars(0.92, MACHINE_W, 8.0);
+        let narrow = word_max_chars(0.55, MACHINE_W, 8.0);
         assert!(wide > narrow);
         assert!(wide >= 4, "always at least a few chars");
-        // zoomed-in text (bigger px) fits fewer chars
-        assert!(word_max_chars(0.92, 13.0) < wide);
+        // a bigger font on the same tile fits fewer chars
+        assert!(word_max_chars(0.92, MACHINE_W, 13.0) < wide);
+        // issue #38: text and tile scale together, so the word a machine shows
+        // is the SAME at every zoom level (it used to change with zoom)
+        for zoom in [0.3, 0.5, 1.0, 2.5] {
+            assert_eq!(
+                word_max_chars(0.92, MACHINE_W * zoom, 8.0 * zoom),
+                wide,
+                "zoom {zoom} must not change how much label fits"
+            );
+        }
         assert_eq!(truncate_word("short", 10), "short");
         assert_eq!(truncate_word("a very long word indeed", 8), "a very …");
         assert_eq!(truncate_word("abcde", 5), "abcde");
@@ -1426,6 +1534,64 @@ mod tests {
     }
 
     #[test]
+    fn nodes_can_be_separated_again_without_deleting_them() {
+        // issue #43: wiring was one-way — this is the missing inverse
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 300.0, 44.0);
+        m.connect(&a, &b).unwrap();
+        assert_eq!(m.graph.belts.len(), 1);
+        m.disconnect(&a, &b).expect("belt exists");
+        assert!(m.graph.belts.is_empty());
+        assert_eq!(m.graph.nodes.len(), 2, "separating keeps both machines");
+        assert!(m.status.contains("unwired"));
+        // disconnecting what is not wired is an error, not a silent success
+        assert!(m.disconnect(&a, &b).is_err());
+        // ... and the belt can be made again
+        m.connect(&a, &b).unwrap();
+        assert_eq!(m.graph.belts.len(), 1);
+    }
+
+    #[test]
+    fn a_belt_can_be_clicked_and_cut_where_it_is_painted() {
+        let mut m = EditorModel::new_empty();
+        let a = m.stamp(NodeKind::Source, 60.0, 44.0);
+        let b = m.stamp(NodeKind::Sink, 420.0, 44.0);
+        m.connect(&a, &b).unwrap();
+        // the middle of the painted curve, in world coords
+        let p1 = out_port(m.positions[&a]);
+        let p2 = in_port(m.positions[&b]);
+        let pts = belt_points(p1, p2);
+        let mid = pts[pts.len() / 2];
+        // a click far off the belt hits nothing
+        assert!(hit_belt(&m.graph, &m.positions, mid.0, mid.1 + 200.0, 9.0).is_none());
+        assert_eq!(hit_belt(&m.graph, &m.positions, mid.0, mid.1, 9.0), Some(0));
+        let cut = m.delete_belt_at(mid.0, mid.1, 9.0).expect("belt cut");
+        assert_eq!(cut, format!("{a} -> {b}"));
+        assert!(m.graph.belts.is_empty());
+        assert!(m.dirty);
+        // nothing left to cut
+        assert!(m.delete_belt_at(mid.0, mid.1, 9.0).is_none());
+    }
+
+    #[test]
+    fn every_kind_explains_itself_and_suggests_a_word() {
+        // issue #37: the help text exists for every kind and names it
+        for kind in [
+            NodeKind::Source,
+            NodeKind::Filter,
+            NodeKind::Transform,
+            NodeKind::Ai,
+            NodeKind::Sink,
+        ] {
+            let help = kind_help(&kind);
+            assert!(help.starts_with(kind_label(&kind)), "{help}");
+            assert!(help.len() > 40, "one useful sentence per kind");
+            assert!(!kind_word_hint(&kind).is_empty());
+        }
+    }
+
+    #[test]
     fn unverified_ai_node_blocks_validation() {
         let mut m = EditorModel::new_empty();
         let a = m.stamp(NodeKind::Source, 60.0, 44.0);
@@ -1539,7 +1705,6 @@ mod tests {
         m.right_panel_w = 22.5;
         m.output_h = 16.0;
         m.theme = ThemeId::Base;
-        m.natural_scroll = Some(true);
         m.snap_to_grid = true;
         m.theme_fonts = false;
         m.ui_font = Some("Comic Sans MS".to_string());
@@ -1564,17 +1729,19 @@ mod tests {
         assert!(view_path(&f).exists());
         let sidecar = std::fs::read_to_string(view_path(&f)).unwrap();
         assert!(!sidecar.contains("\"theme\""), "theme is app-global, never in the sidecar");
-        assert!(sidecar.contains("ui_scale"));
+        assert!(
+            !sidecar.contains("ui_scale") && !sidecar.contains("font_scale"),
+            "UI scale + font size are app-global (issue #42), never per file"
+        );
         assert_eq!(sidecar_theme(&f), None, "saving drops the legacy theme key");
         let mut m2 = EditorModel::open(&f).unwrap();
         assert_eq!(m2.positions.get(&a), m.positions.get(&a));
-        assert!((m2.ui_scale - 1.5).abs() < 1e-6);
-        assert!((m2.font_scale - 1.25).abs() < 1e-6);
+        assert_eq!(m2.ui_scale, 1.0, "reopening does not resurrect a per-file scale");
+        assert_eq!(m2.font_scale, 1.0);
         assert!(!m2.show_output && !m2.show_inspector);
         assert!((m2.right_panel_w - 22.5).abs() < 1e-6, "pane width round-trips");
         assert!((m2.output_h - 16.0).abs() < 1e-6, "output height round-trips");
         assert_eq!(m2.theme, ThemeId::Pixel, "theme does not round-trip through the sidecar");
-        assert_eq!(m2.natural_scroll, Some(true));
         assert!(m2.snap_to_grid);
         assert!(!m2.theme_fonts, "theme_fonts round-trips through the sidecar");
         assert_eq!(m2.ui_font.as_deref(), Some("Comic Sans MS"));
@@ -1612,12 +1779,11 @@ mod tests {
         // the model reads it only so the view can seed the global theme from it
         let mut m = EditorModel::open(&f).unwrap();
         assert_eq!(m.theme, ThemeId::Blueprint);
-        assert!((m.ui_scale - 1.25).abs() < 1e-6);
-        // saving keeps positions + UI scale and drops the theme key
+        // saving keeps positions and drops the theme key (and the old per-file
+        // scales, which moved to `config.json`)
         m.save().unwrap();
         assert_eq!(sidecar_theme(&f), None, "saving drops the legacy theme key");
         let sidecar = std::fs::read_to_string(view_path(&f)).unwrap();
-        assert!(sidecar.contains("ui_scale"));
         assert!(sidecar.contains("positions"));
         assert!(!sidecar.contains("\"theme\""));
         // serialising view state never emits a theme either (theme_fonts stays)
@@ -1643,8 +1809,6 @@ mod tests {
         assert!((rem_px(2.0) - 32.0).abs() < 1e-6);
         // sidecars written before these fields existed get defaults
         let old: ViewState = serde_json::from_str(r#"{"positions":{}}"#).unwrap();
-        assert_eq!(old.ui_scale, 1.0);
-        assert_eq!(old.font_scale, 1.0, "old sidecars default font_scale to 1.0");
         assert!((step_font_scale(1.0, true) - 1.25).abs() < 1e-6);
         assert_eq!(step_font_scale(MAX_UI_SCALE, true), MAX_UI_SCALE);
         assert_eq!(step_font_scale(MIN_UI_SCALE, false), MIN_UI_SCALE);
@@ -1652,20 +1816,18 @@ mod tests {
         assert_eq!(old.right_panel_w, 18.75, "old sidecars default the right panel");
         assert_eq!(old.output_h, 11.25, "old sidecars default the output panel");
         assert_eq!(old.theme, ThemeId::Pixel, "old sidecars default to pixel");
-        assert_eq!(old.natural_scroll, None, "old sidecars default to system");
         assert!(!old.snap_to_grid, "old sidecars default to free placement");
         assert!(old.theme_fonts, "old sidecars default theme_fonts to ON");
         assert_eq!(old.ui_font, None, "old sidecars default fonts to unset");
         assert_eq!(old.machine_font, None);
         assert_eq!(old.mono_font, None);
-        assert_eq!(ViewState::default().ui_scale, 1.0);
-        assert_eq!(ViewState::default().font_scale, 1.0);
+        // the model's scales are mirrors of the app-global config, so a fresh
+        // model starts at 100% and the view overrides it from `config.json`
+        assert_eq!(EditorModel::new_empty().ui_scale, 1.0);
         assert_eq!(EditorModel::new_empty().font_scale, 1.0);
         assert_eq!(ViewState::default().theme, ThemeId::Pixel);
-        assert_eq!(ViewState::default().natural_scroll, None);
         assert!(!ViewState::default().snap_to_grid);
         assert_eq!(EditorModel::new_empty().theme, ThemeId::Pixel);
-        assert_eq!(EditorModel::new_empty().natural_scroll, None);
         assert!(!EditorModel::new_empty().snap_to_grid);
         assert!(ViewState::default().theme_fonts);
         assert_eq!(ViewState::default().ui_font, None);
@@ -1730,57 +1892,45 @@ mod tests {
         let p = m.positions[&a];
         assert!((p.x - (130.0 - MACHINE_W / 2.0)).abs() < 1e-4);
         assert!((p.y - (90.0 - MACHINE_H / 2.0)).abs() < 1e-4);
-        // snap on: rounds to the cell corner
+        // snap on: lands in the CENTRE of the cell under the cursor (issue #40)
         m.snap_to_grid = true;
         let b = m.stamp(NodeKind::Sink, 130.0, 90.0);
-        assert_eq!(m.positions[&b], snap(Pos { x: 130.0 - MACHINE_W / 2.0, y: 90.0 - MACHINE_H / 2.0 }));
-        assert_eq!(m.positions[&b], Pos { x: 120.0, y: 88.0 });
+        assert_eq!(
+            m.positions[&b],
+            snap(Pos {
+                x: 130.0 - MACHINE_W / 2.0,
+                y: 90.0 - MACHINE_H / 2.0,
+            })
+        );
+        let p = m.positions[&b];
+        // cell (1, 1) is 120..240 on both axes, so its centre is 180, 180
+        assert_eq!(p.x + MACHINE_W / 2.0, CELL_W * 1.5);
+        assert_eq!(p.y + MACHINE_H / 2.0, CELL_H * 1.5);
     }
 
     #[test]
     fn cell_of_anchors_at_origin() {
         assert_eq!(cell_of(0.0, 0.0), (0, 0));
-        assert_eq!(cell_of(119.9, 87.9), (0, 0));
-        assert_eq!(cell_of(120.0, 88.0), (1, 1));
+        assert_eq!(cell_of(CELL_W - 0.1, CELL_H - 0.1), (0, 0));
+        assert_eq!(cell_of(CELL_W, CELL_H), (1, 1));
         assert_eq!(cell_of(-1.0, -1.0), (-1, -1));
     }
 
     #[test]
-    fn natural_scroll_tri_state_resolves() {
-        // explicit on/off always win
-        assert!(effective_natural_scroll(Some(true)));
-        assert!(!effective_natural_scroll(Some(false)));
-        // None follows the system (cached; on this CI host: false, on macOS: the pref)
-        assert_eq!(effective_natural_scroll(None), system_natural_scroll());
-        // serialization: null = system
-        assert_eq!(
-            serde_json::to_string(&None::<bool>).unwrap(),
-            "null"
-        );
-        let v: ViewState = serde_json::from_str(r#"{"natural_scroll":null}"#).unwrap();
-        assert_eq!(v.natural_scroll, None);
-        let v: ViewState = serde_json::from_str(r#"{"natural_scroll":false}"#).unwrap();
-        assert_eq!(v.natural_scroll, Some(false));
-    }
-
-    #[test]
-    fn wheel_zoom_direction_follows_the_setting() {
-        // scroll up = delta_y < 0: traditional zooms in, natural zooms out
+    fn wheel_zoom_is_one_way_and_clamped() {
+        // issue #41: no direction setting — the wheel up always zooms in
         let up = -72.0;
         let down = 72.0;
-        assert!(wheel_zoom(1.0, up, Some(false)) > 1.0, "traditional: up = in");
-        assert!(wheel_zoom(1.0, up, Some(true)) < 1.0, "natural: up = out");
-        assert!(wheel_zoom(1.0, down, Some(false)) < 1.0, "traditional: down = out");
-        assert!(wheel_zoom(1.0, down, Some(true)) > 1.0, "natural: down = in");
-        // None resolves through the system pref (on this host: off/traditional)
-        assert_eq!(
-            wheel_zoom(1.0, up, None) > 1.0,
-            !system_natural_scroll(),
-            "system None must match the OS pref"
-        );
-        // clamped
-        assert_eq!(wheel_zoom(2.5, up, Some(false)), 2.5);
-        assert_eq!(wheel_zoom(0.3, down, Some(false)), 0.3);
+        assert!(wheel_zoom(1.0, up) > 1.0, "scroll up zooms in");
+        assert!(wheel_zoom(1.0, down) < 1.0, "scroll down zooms out");
+        // a click back up brings it back, and a bigger wheel delta zooms further
+        assert!((wheel_zoom(wheel_zoom(1.0, down), up) - 1.0).abs() < 0.02);
+        assert!(wheel_zoom(1.0, up * 2.0) > wheel_zoom(1.0, up));
+        // clamped at both ends
+        assert_eq!(wheel_zoom(2.5, up), 2.5);
+        assert_eq!(wheel_zoom(0.3, down), 0.3);
+        // nothing to do at the limits: the handler compares before repainting
+        assert_eq!(wheel_zoom(2.5, 0.0), 2.5);
     }
 
     #[test]

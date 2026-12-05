@@ -360,3 +360,21 @@ fn compile_with_extension_target_reaches_wasm_runtime() {
     let _ = std::env::remove_var("DATAFACTORY_EXTENSION_DIR");
     let _ = std::env::remove_var("DATAFACTORY_REGISTRY");
 }
+
+#[test]
+fn disconnect_unwires_a_belt_and_reports_a_missing_one() {
+    let f = build_sample_factory();
+    let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    // the wire exists: it comes out, the nodes stay
+    assert_eq!(
+        c(&["disconnect", &f, "src", "ai"]),
+        Ok("unwired src -> ai".to_string())
+    );
+    let graph = datafactory_cli::load(std::path::Path::new(&f)).unwrap();
+    assert_eq!(graph.belts.len(), 1, "only the ai -> sink belt is left");
+    assert!(graph.nodes.contains_key("src") && graph.nodes.contains_key("ai"));
+    // unwiring it again is an error, not a silent success
+    assert!(c(&["disconnect", &f, "src", "ai"]).is_err());
+    // and the belt can be made again
+    assert!(c(&["connect", &f, "src", "ai"]).is_ok());
+}

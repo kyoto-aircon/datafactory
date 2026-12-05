@@ -45,9 +45,6 @@ actions!(
         SetThemeBase,
         SetThemePixel,
         SetThemeBlueprint,
-        NaturalScrollSystem,
-        NaturalScrollOn,
-        NaturalScrollOff,
         SnapToGridOn,
         SnapToGridOff,
         // Factory
@@ -68,6 +65,7 @@ actions!(
         ToolConnect,
         ToolDelete,
         // Help
+        GettingStarted,
         About,
         Feedback,
         // chip-only (Settings panel / titlebar), no menu entry, no keybind
@@ -192,6 +190,9 @@ pub fn menu_specs() -> Vec<MenuSpec> {
         MenuSpec {
             name: "Help",
             items: vec![
+                // first-run guidance inside the app (issue #37); F1 anywhere
+                item!("Getting Started", Some("f1"), GettingStarted),
+                SpecItem::Sep,
                 item!("Send Feedback", None, Feedback),
                 item!("About DataFactory", None, About),
             ],
@@ -242,6 +243,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-1", TargetJavaScript, None),
         KeyBinding::new("secondary-2", TargetPython, None),
         KeyBinding::new("secondary-3", TargetRust, None),
+        KeyBinding::new("f1", GettingStarted, None),
     ]
 }
 
@@ -307,6 +309,8 @@ mod tests {
         assert!(find("View", "Project Tree") && find("View", "Tab Bar"));
         assert!(find("Factory", "Run") && find("Factory", "Convert to Factory"));
         assert!(find("Help", "About DataFactory"));
+        // issue #37: the in-app guide is reachable from Help and from F1
+        assert!(find("Help", "Getting Started"));
         // feedback opens the browser on GitHub's own form: no in-app dialog, so
         // no ellipsis (and no keybind — it is a menu command, not a frequent one)
         assert!(find("Help", "Send Feedback"));
