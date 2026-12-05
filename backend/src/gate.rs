@@ -14,6 +14,11 @@ pub enum GateError {
     MissingRunner(String),
     #[error("gate runner failed: {0}")]
     RunnerFailed(String),
+    #[error(
+        "no tests: the gate checks a recipe against its tests, so with none it would pass \
+         vacuously — add one with `df test <file> <node> <input-json> <expected-json>`"
+    )]
+    NoTests,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +29,13 @@ pub struct GateReport {
 }
 
 pub fn run_gate(contract: &NodeContract, target: &str) -> Result<GateReport, GateError> {
+    // The gate's whole claim is "this recipe behaves as the tests say". With no
+    // tests there is nothing to check, and `passed: failures.is_empty()` below
+    // would report a vacuous pass that `fulfill_and_gate` then freezes. Refuse
+    // instead, so "verified" always means at least one case was checked.
+    if contract.tests.is_empty() {
+        return Err(GateError::NoTests);
+    }
     let implementation = contract
         .implementations
         .iter()

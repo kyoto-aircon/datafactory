@@ -97,6 +97,11 @@ The view sidecar is interface-local, not part of the format: `<file>.view.json`
   new compiler target does not change identity and never re-freezes the node.
   A frozen record whose hash does not match the current prompt/tests/examples is
   invalid. A frozen node must have at least one implementation.
+  A node with no `tests` cannot be gated at all: the gate checks a recipe against
+  its tests, so with none there is nothing to check and it reports `NoTests`
+  instead of a vacuous pass. Author cases with `df test <file> <id> <input-json>
+  <expected-json>`; because `tests` are part of the identity above, adding one
+  drops the node's frozen record until it is gated again.
 
 ## Validation rules
 

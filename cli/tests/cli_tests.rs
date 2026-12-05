@@ -47,11 +47,41 @@ fn gate_then_validate_passes_and_run_executes() {
     assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
     let out = c(&["validate", &f]);
     assert!(out.is_err());
+    // A gate with nothing to check would pass vacuously, so it refuses ...
+    assert!(c(&["gate", &f, "ai", "javascript", "--agent", "mock"]).is_err());
+    // ... until the node has a case to be checked against.
+    assert!(c(&["test", &f, "ai", "\"hey\"", "\"hey!\""]).is_ok());
     let out = c(&["gate", &f, "ai", "javascript", "--agent", "mock"]).unwrap();
     assert!(out.contains("frozen"));
     assert_eq!(c(&["validate", &f]).unwrap(), "valid");
     let out = c(&["run", &f, "javascript", "\"hey\""]).unwrap();
     assert_eq!(out, "\"hey!\"");
+}
+
+#[test]
+fn adding_a_test_drops_the_frozen_record() {
+    let f = tmpfile("retest.json");
+    let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(c(&["new", &f]).is_ok());
+    assert!(c(&["add", &f, "ai", "ai", "shout the value"]).is_ok());
+    assert!(c(&["test", &f, "ai", "\"hey\"", "\"hey!\""]).is_ok());
+    assert!(c(&["gate", &f, "ai", "javascript", "--agent", "mock"]).is_ok());
+    assert!(c(&["validate", &f]).is_ok());
+
+    // tests are part of the contract identity, so a new case un-freezes the node
+    let out = c(&["test", &f, "ai", "\"yo\"", "\"yo!\""]).unwrap();
+    assert!(out.contains("test 2"), "output: {out}");
+    let g = datafactory_cli::load(std::path::Path::new(&f)).unwrap();
+    let contract = g.node("ai").unwrap().contract.as_ref().unwrap();
+    assert_eq!(contract.tests.len(), 2);
+    assert!(!contract.is_frozen(), "a changed contract cannot stay frozen");
+    // and the graph is blocked until it is gated again
+    assert!(matches!(
+        c(&["validate", &f]),
+        Err(datafactory_cli::CliError::Format(_))
+    ));
+    assert!(c(&["gate", &f, "ai", "javascript", "--agent", "mock"]).is_ok());
+    assert!(c(&["validate", &f]).is_ok());
 }
 
 #[test]
@@ -79,6 +109,7 @@ fn run_rust_target_compiles_and_executes() {
     assert!(c(&["add", &f, "sink", "sink", "write csv"]).is_ok());
     assert!(c(&["connect", &f, "src", "ai"]).is_ok());
     assert!(c(&["connect", &f, "ai", "sink"]).is_ok());
+    assert!(c(&["test", &f, "ai", "\"hey\"", "\"hey!\""]).is_ok());
     let out = c(&["gate", &f, "ai", "rust", "--agent", "mock"]).unwrap();
     assert!(out.contains("frozen"), "gate output: {out}");
     assert_eq!(c(&["validate", &f]).unwrap(), "valid");
@@ -343,6 +374,7 @@ fn compile_with_extension_target_reaches_wasm_runtime() {
     let c = |args: &[&str]| run_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert!(c(&["extension", "install", "go"]).is_ok());
     let f = build_sample_factory();
+    assert!(c(&["test", &f, "ai", "\"hey\"", "\"hey!\""]).is_ok());
     assert!(c(&["gate", &f, "ai", "javascript"]).is_ok());
     // The installed artifact is not a real wasm component, so the runtime
     // must reject it through the extension error path, not UnsupportedTarget.

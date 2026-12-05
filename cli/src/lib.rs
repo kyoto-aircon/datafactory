@@ -106,6 +106,37 @@ pub fn run_command(args: &[String]) -> Result<String, CliError> {
             save(Path::new(&path), &g)?;
             Ok(format!("wired {from} -> {to}"))
         }
+        // A node is only as verifiable as its tests, and the format has no other
+        // authoring path for them: without this verb `df gate` could never see a
+        // case, and the gate would only ever pass vacuously.
+        "test" => {
+            let path = arg(args, 1)?;
+            let id = arg(args, 2)?;
+            let input = json_arg(&arg(args, 3)?)?;
+            let expected = json_arg(&arg(args, 4)?)?;
+            let mut g = load(Path::new(&path))?;
+            let node = g
+                .nodes
+                .get_mut(&id)
+                .ok_or_else(|| CliError::Usage(format!("unknown node '{id}'")))?;
+            let word = node.word.clone();
+            let contract = node
+                .contract
+                .get_or_insert_with(|| datafactory_format::NodeContract {
+                    prompt: word,
+                    tests: Vec::new(),
+                    examples: Vec::new(),
+                    implementations: Vec::new(),
+                    frozen: None,
+                });
+            contract.tests.push(datafactory_format::TestCase { input, expected });
+            // tests are part of the contract identity, so the frozen record no
+            // longer describes this node: drop it and gate again.
+            contract.frozen = None;
+            let count = contract.tests.len();
+            save(Path::new(&path), &g)?;
+            Ok(format!("added test {count} to '{id}' (not frozen — gate it again)"))
+        }
         "validate" => {
             let path = arg(args, 1)?;
             let g = load(Path::new(&path))?;
@@ -392,12 +423,17 @@ fn arg(args: &[String], i: usize) -> Result<String, CliError> {
         .ok_or_else(|| CliError::Usage(usage()))
 }
 
+fn json_arg(s: &str) -> Result<serde_json::Value, CliError> {
+    serde_json::from_str(s).map_err(|e| CliError::Usage(format!("invalid JSON '{s}': {e}")))
+}
+
 fn usage() -> String {
     "df <command> [args]\n\
      commands:\n\
      \x20 new <file[.dfactory]>\n\
      \x20 add <file> <id> <source|filter|transform|ai|sink> <word...>\n\
      \x20 connect <file> <from-id> <to-id>\n\
+     \x20 test <file> <id> <input-json> <expected-json>\n\
      \x20 validate <file>\n\
      \x20 compile <file> <javascript|python|rust|installed extension>\n\
      \x20 gate <file> <node-id> <target> [--agent <id|mock>] [--agent-config <path.json>]\n\
