@@ -57,3 +57,18 @@ pub fn plan(graph: &Graph, target: &str) -> Result<Vec<Step>, CompileError> {
     }
     Ok(steps)
 }
+
+/// Machines that nothing flows out of. A factory with no sink ends here, and
+/// those outputs are what `run` must hand back: the work was done, so returning
+/// the untouched input instead would silently throw it away.
+pub fn terminals<'a>(graph: &Graph, steps: &'a [Step]) -> Vec<&'a Step> {
+    let has_outgoing: std::collections::HashSet<&str> = graph
+        .belts
+        .iter()
+        .map(|b| b.from.node.as_str())
+        .collect();
+    steps
+        .iter()
+        .filter(|s| !has_outgoing.contains(s.id.as_str()))
+        .collect()
+}

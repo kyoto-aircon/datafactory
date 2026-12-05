@@ -500,6 +500,14 @@ impl EditorModel {
         if let Some(n) = self.graph.nodes.get_mut(id) {
             n.word = word;
             self.dirty = true;
+            // A contract's prompt is the node's word at gate time (`fulfill_and_gate`
+            // copies it), so a word that no longer matches means the frozen record
+            // describes a different machine. Drop it rather than show it verified.
+            if n.contract.as_ref().is_some_and(|c| c.prompt != n.word) {
+                if let Some(c) = n.contract.as_mut() {
+                    c.frozen = None;
+                }
+            }
         }
     }
 
@@ -1659,6 +1667,59 @@ mod tests {
 
         // an unknown machine is refused too
         assert!(m.apply_gated_contract(&"nope".to_string(), &word, &gated).is_err());
+    }
+
+    #[test]
+    fn retyping_a_word_drops_the_frozen_record() {
+        let mut m = EditorModel::new_empty();
+        let f = m.stamp(NodeKind::Filter, 300.0, 44.0);
+        m.graph.nodes.get_mut(&f).unwrap().contract = Some(datafactory_format::NodeContract {
+            prompt: "keep .asc files".to_string(),
+            tests: vec![],
+            examples: vec![],
+            implementations: vec![datafactory_format::Implementation {
+                target: "python".to_string(),
+                function: "lambda xs: xs".to_string(),
+            }],
+            frozen: None,
+        });
+        let contract = m
+            .graph
+            .nodes
+            .get_mut(&f)
+            .unwrap()
+            .contract
+            .as_mut()
+            .unwrap();
+        datafactory_backend::freeze_node(contract);
+        assert!(m
+            .graph
+            .nodes
+            .get(&f)
+            .unwrap()
+            .contract
+            .as_ref()
+            .unwrap()
+            .is_frozen());
+
+        // the same word leaves the verification alone
+        m.set_word(&f, "keep .asc files".to_string());
+        assert!(m
+            .graph
+            .nodes
+            .get(&f)
+            .unwrap()
+            .contract
+            .as_ref()
+            .unwrap()
+            .is_frozen());
+
+        // a new word describes a different machine, so the stamp must go
+        m.set_word(&f, "keep .png files".to_string());
+        let c = m.graph.nodes.get(&f).unwrap().contract.as_ref().unwrap();
+        assert!(c.frozen.is_none(), "retyping the word must not stay verified");
+        assert!(!c.is_frozen());
+        assert!(m.dirty);
     }
 
     #[test]

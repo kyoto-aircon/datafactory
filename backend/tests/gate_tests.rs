@@ -219,3 +219,33 @@ fn fulfill_and_gate_leaves_node_unfrozen_on_gate_failure() {
         Err(ValidationError::UnverifiedAiNode(_))
     ));
 }
+
+#[test]
+fn gate_refuses_a_contract_with_no_tests() {
+    // With no cases there is nothing to check, so a "pass" would be vacuous.
+    let c = contract("javascript", "(x) => String(x).toUpperCase()", vec![]);
+    assert!(matches!(
+        run_gate(&c, "javascript"),
+        Err(GateError::NoTests)
+    ));
+}
+
+#[test]
+fn fulfill_and_gate_does_not_freeze_a_node_with_no_tests() {
+    let mut g = Graph::new();
+    g.add_node(Node {
+        id: "ai".to_string(),
+        kind: NodeKind::Ai,
+        word: "shout the value".to_string(),
+        contract: None,
+    })
+    .unwrap();
+    let err = fulfill_and_gate(&MockAgent, &mut g, &"ai".to_string(), "javascript");
+    assert!(matches!(err, Err(BackendError::Gate(GateError::NoTests))));
+    // nothing was frozen, and the AI node still blocks the graph
+    assert!(g.node("ai").unwrap().contract.is_none());
+    assert!(matches!(
+        validate(&g),
+        Err(ValidationError::UnverifiedAiNode(_))
+    ));
+}
