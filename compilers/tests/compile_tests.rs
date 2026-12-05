@@ -258,6 +258,59 @@ fn compiled_rust_actually_runs() {
 }
 
 #[test]
+fn compiled_rust_reads_object_fields() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return; // no rust toolchain on this host
+    }
+    // The generated program embeds the same json::Value the gate compiles
+    // against, so a recipe written to that surface must build and run here too.
+    let mut g = Graph::new();
+    g.add_node(node("src", NodeKind::Source, "read rows")).unwrap();
+    g.add_node(with_impl(
+        node("pick", NodeKind::Transform, "uppercase the name field"),
+        "rust",
+        "|x: Value| Value::from(x.get(\"name\").and_then(|n| n.as_str()).unwrap_or(\"\").to_uppercase())",
+    ))
+    .unwrap();
+    g.add_node(node("sink", NodeKind::Sink, "write csv")).unwrap();
+    g.connect(port("src", "out"), port("pick", "in")).unwrap();
+    g.connect(port("pick", "out"), port("sink", "in")).unwrap();
+    let code = compile(&g, "rust").unwrap();
+    let dir = std::env::temp_dir().join(format!("df-rs-obj-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("factory.rs");
+    let bin = dir.join(if cfg!(windows) { "factory.exe" } else { "factory" });
+    std::fs::write(&src, code).unwrap();
+    let compiled = std::process::Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut child = std::process::Command::new(&bin)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"name": "ada"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"ADA\"");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn compiled_javascript_actually_runs() {
     let code = compile(&sample_graph(), "javascript").unwrap();
     let dir = std::env::temp_dir().join(format!("df-js-test-{}", std::process::id()));

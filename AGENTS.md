@@ -9,7 +9,7 @@ machines (nodes) wired by belts, stored in one canonical graph format. AI fulfil
 nodes behind a test gate; compilers turn the graph into real code. The graph is the
 source of truth; code and docs are disposable projections.
 
-## Workspace layout (Rust workspace, `cargo test --workspace` — 197 tests)
+## Workspace layout (Rust workspace, `cargo test --workspace` — 203 tests)
 
 | Crate | Layer | Role |
 |---|---|---|
@@ -24,7 +24,7 @@ source of truth; code and docs are disposable projections.
 
 ## Commands
 
-- `cargo test --workspace` — all tests (197)
+- `cargo test --workspace` — all tests (203)
 - `cargo build` — binaries at `target/debug/df`, `target/debug/df-mcp`, and `target/debug/datafactory` (GUI, needs a display)
 - Smoke: `df new /tmp/f.json && df add /tmp/f.json src source "read rows" && df add /tmp/f.json sink sink "write csv" && df connect /tmp/f.json src sink && df validate /tmp/f.json`
 - Extensions (from the repo root, so `./extensions/registry.json` resolves): `df extension list && df extension install go && df compile examples/demo-factory.json go`; rebuild the sample guest with `cd extensions/go && cargo build --release --target wasm32-wasip2 --locked` (needs `rustup target add wasm32-wasip2`; see `extensions/README.md`)

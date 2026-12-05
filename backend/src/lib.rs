@@ -4,7 +4,7 @@ mod agents;
 mod convert;
 mod gate;
 
-pub use acp::{extract_implementation, extract_json_object, AcpAgent, AgentConfig};
+pub use acp::{build_prompt, extract_implementation, extract_json_object, AcpAgent, AgentConfig};
 pub use agent::{Agent, AgentError, MockAgent};
 pub use agents::{
     archive_kind, current_platform, default_store_path, discover_store_path, install_binary,

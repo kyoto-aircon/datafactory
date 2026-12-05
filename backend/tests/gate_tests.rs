@@ -125,10 +125,31 @@ fn gate_fails_when_rust_implementation_does_not_compile() {
             expected: json!(1),
         }],
     );
-    assert!(matches!(
-        run_gate(&c, "rust"),
-        Err(GateError::RunnerFailed(_))
-    ));
+    let err = run_gate(&c, "rust").unwrap_err();
+    assert!(matches!(err, GateError::RunnerFailed(_)));
+    // The message names what the recipe is compiled against, then rustc's output.
+    assert!(err.to_string().contains("json::Value"), "{err}");
+}
+
+#[test]
+fn gate_passes_for_rust_recipe_reading_object_fields() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return;
+    }
+    // A recipe shaped the way an agent writes one: object field access by name,
+    // Option-returning accessors, and a Value::from constructor.
+    let c = contract(
+        "rust",
+        "|x: Value| { let name = x.get(\"name\").and_then(|n| n.as_str()).unwrap_or(\"\"); \
+         let qty = x[\"qty\"].as_i64().unwrap_or(0); \
+         Value::from(format!(\"{}{}\", name.to_uppercase(), qty)) }",
+        vec![TestCase {
+            input: json!({ "name": "ada", "qty": 3 }),
+            expected: json!("ADA3"),
+        }],
+    );
+    let report = run_gate(&c, "rust").unwrap();
+    assert!(report.passed, "failures: {:?}", report.failures);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use datafactory_backend::{extract_implementation, AcpAgent, Agent, AgentConfig};
+use datafactory_backend::{build_prompt, extract_implementation, AcpAgent, Agent, AgentConfig};
 use datafactory_format::{Example, TestCase};
 use serde_json::json;
 
@@ -119,6 +119,25 @@ fn extract_implementation_rejects_garbage_and_wrong_target() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn build_prompt_names_the_rust_value_api() {
+    let tests = vec![TestCase {
+        input: json!({ "name": "ada" }),
+        expected: json!("ADA"),
+    }];
+    let rust = build_prompt("uppercase the name", "rust", &tests, &[]);
+    // The surface an agent must code against, not serde_json's.
+    assert!(rust.contains("json::Value"), "{rust}");
+    assert!(rust.contains("as_str"), "{rust}");
+    assert!(rust.contains("as_object"), "{rust}");
+    assert!(rust.contains("get(\"field\")"), "{rust}");
+    assert!(rust.contains("no external crates"), "{rust}");
+    // Other targets stay free of rust noise.
+    let js = build_prompt("uppercase the name", "javascript", &tests, &[]);
+    assert!(!js.contains("json::Value"), "{js}");
+    assert!(!js.contains("as_str"), "{js}");
 }
 
 #[test]

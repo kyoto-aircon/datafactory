@@ -244,12 +244,29 @@ pub fn build_prompt(
         }
         other => other,
     };
+    // The rust target compiles the closure against a small embedded value type,
+    // not serde_json: name its surface, or an agent writes `as_str`/`get` on
+    // `Value` and `rustc` answers E0599.
+    let api = match target {
+        "rust" => concat!(
+            "\n- The rust target builds with plain rustc against an embedded `json::Value` ",
+            "(no external crates, no `use serde_json`). Its surface:\n",
+            "  `Value::{Null, Bool(bool), Number(f64), String(String), Array(Vec<Value>), Object(BTreeMap<String, Value>)}`;\n",
+            "  constructors `Value::from(\"text\" | String | bool | i64 | u64 | f64 | Vec<Value>)`;\n",
+            "  reading `as_str() -> Option<&str>`, `as_string() -> String`, `as_f64() -> f64`,\n",
+            "  `as_i64()/as_u64() -> Option<_>`, `as_bool() -> Option<bool>`,\n",
+            "  `as_array() -> &Vec<Value>`, `as_object() -> Option<&BTreeMap<String, Value>>`,\n",
+            "  `get(\"field\") -> Option<&Value>`, `at(i) -> Option<&Value>`, `is_null/is_bool/is_number/is_string/is_array/is_object`;\n",
+            "  indexing `x[\"field\"]` (a missing field is null) and `x[i]`; `Display` prints JSON."
+        ),
+        _ => "",
+    };
     format!(
         "Fulfill this DataFactory node. Reply with exactly one JSON object, optionally inside a ```json fence, and nothing else:\n\
          {{\"target\": \"{target}\", \"function\": \"<code>\"}}\n\
          - \"target\" must be exactly: {target}\n\
          - \"function\" is a single expression for that target: {shape}\n\
-         - It must satisfy every test case and example below (input maps to expected/output).\n\n\
+         - It must satisfy every test case and example below (input maps to expected/output).{api}\n\n\
          Node prompt: {prompt}\n\n\
          Tests (input -> expected): {tests_json}\n\
          Examples (input -> output): {examples_json}\n"

@@ -126,7 +126,14 @@ fn run_cases_rust(function: &str, cases: &[(Value, Value)]) -> Result<Vec<String
     if !compiled.status.success() {
         let stderr = String::from_utf8_lossy(&compiled.stderr).trim().to_string();
         std::fs::remove_dir_all(&dir).ok();
-        return Err(GateError::RunnerFailed(stderr));
+        // Say what the recipe is compiled against before the compiler's own
+        // output: an E0599 here is a method missing from the embedded value
+        // type, not a broken toolchain.
+        return Err(GateError::RunnerFailed(format!(
+            "the rust recipe does not compile against the embedded json::Value \
+             (as_str/as_string, as_i64/as_u64/as_f64, as_bool, as_array, as_object, \
+             get/at, is_*, Value::from) — rustc says:\n{stderr}"
+        )));
     }
     let result = run_cases(&bin.to_string_lossy(), &[], cases);
     std::fs::remove_dir_all(&dir).ok();
