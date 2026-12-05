@@ -88,7 +88,10 @@ The view sidecar is interface-local, not part of the format: `<file>.view.json`
   means, pinned by visible tests and examples.
 - `implementations` — one or more `{ target, function }` entries. `target` is the
   language of `function` (`javascript` → arrow function, `python` → lambda,
-  `rust` → closure over the generated program's embedded `json::Value`); each
+  `rust` → closure over the generated program's embedded `json::Value`, whose
+  surface is `as_str`/`as_string`, `as_i64`/`as_u64`/`as_f64`, `as_bool`,
+  `as_array`, `as_object`, `get`/`at`, `is_*`, `x["key"]`/`x[i]`, `Display` and
+  `Value::from` — not serde_json); each
   target appears at most once per node. Every implementation is gated by the
   same `tests`.
 - `frozen` — present only once the node passed its test gate. `contract_hash` is

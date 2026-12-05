@@ -4,6 +4,11 @@
 //!
 //! The backend's rust gate harness embeds the same module, so gating a rust
 //! implementation needs nothing but `rustc` as well.
+//!
+//! `json::Value` is the whole data model a node recipe sees: `as_str`/`as_string`,
+//! `as_i64`/`as_u64`/`as_f64`, `as_bool`, `as_array`, `as_object`, `get`/`at`,
+//! `is_*`, indexing by key or position, `Display` (JSON), and `Value::from`.
+//! Recipes are written against this surface, not serde_json's.
 
 pub const RUST_JSON_MODULE: &str = r##"pub mod json {
     use std::collections::BTreeMap;
@@ -20,11 +25,21 @@ pub const RUST_JSON_MODULE: &str = r##"pub mod json {
         Object(BTreeMap<String, Value>),
     }
 
+    /// Returned by `Index<&str>` for a key that is not in the object: reading a
+    /// missing field is not an error, it is `null`.
+    static NULL_VALUE: Value = Value::Null;
+
     impl Value {
         pub fn as_string(&self) -> String {
             match self {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
+            }
+        }
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Value::String(s) => Some(s),
+                _ => None,
             }
         }
         pub fn as_f64(&self) -> f64 {
@@ -33,11 +48,63 @@ pub const RUST_JSON_MODULE: &str = r##"pub mod json {
                 _ => f64::NAN,
             }
         }
+        pub fn as_i64(&self) -> Option<i64> {
+            match self {
+                Value::Number(n) => Some(*n as i64),
+                _ => None,
+            }
+        }
+        pub fn as_u64(&self) -> Option<u64> {
+            match self {
+                Value::Number(n) if *n >= 0.0 => Some(*n as u64),
+                _ => None,
+            }
+        }
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
         pub fn as_array(&self) -> &Vec<Value> {
             match self {
                 Value::Array(a) => a,
-                other => panic!("not an array: {other}"),
+                // `panic!` only formats when it can, and generated artifacts are
+                // built without `--edition 2021`: pass the value explicitly.
+                other => panic!("not an array: {}", other),
             }
+        }
+        pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
+            match self {
+                Value::Object(o) => Some(o),
+                _ => None,
+            }
+        }
+        /// Object field by name, `None` when this is not an object or lacks the key.
+        pub fn get(&self, key: &str) -> Option<&Value> {
+            self.as_object().and_then(|o| o.get(key))
+        }
+        /// Array element by position, `None` when this is not an array or too short.
+        pub fn at(&self, i: usize) -> Option<&Value> {
+            self.as_array().get(i)
+        }
+        pub fn is_null(&self) -> bool {
+            matches!(self, Value::Null)
+        }
+        pub fn is_bool(&self) -> bool {
+            matches!(self, Value::Bool(_))
+        }
+        pub fn is_number(&self) -> bool {
+            matches!(self, Value::Number(_))
+        }
+        pub fn is_string(&self) -> bool {
+            matches!(self, Value::String(_))
+        }
+        pub fn is_array(&self) -> bool {
+            matches!(self, Value::Array(_))
+        }
+        pub fn is_object(&self) -> bool {
+            matches!(self, Value::Object(_))
         }
     }
 
@@ -45,6 +112,49 @@ pub const RUST_JSON_MODULE: &str = r##"pub mod json {
         type Output = Value;
         fn index(&self, i: usize) -> &Value {
             &self.as_array()[i]
+        }
+    }
+
+    impl Index<&str> for Value {
+        type Output = Value;
+        fn index(&self, key: &str) -> &Value {
+            self.get(key).unwrap_or(&NULL_VALUE)
+        }
+    }
+
+    impl From<&str> for Value {
+        fn from(s: &str) -> Value {
+            Value::String(s.to_string())
+        }
+    }
+    impl From<String> for Value {
+        fn from(s: String) -> Value {
+            Value::String(s)
+        }
+    }
+    impl From<bool> for Value {
+        fn from(b: bool) -> Value {
+            Value::Bool(b)
+        }
+    }
+    impl From<i64> for Value {
+        fn from(n: i64) -> Value {
+            Value::Number(n as f64)
+        }
+    }
+    impl From<u64> for Value {
+        fn from(n: u64) -> Value {
+            Value::Number(n as f64)
+        }
+    }
+    impl From<f64> for Value {
+        fn from(n: f64) -> Value {
+            Value::Number(n)
+        }
+    }
+    impl From<Vec<Value>> for Value {
+        fn from(items: Vec<Value>) -> Value {
+            Value::Array(items)
         }
     }
 
