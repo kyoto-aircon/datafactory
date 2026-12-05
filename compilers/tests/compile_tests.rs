@@ -277,3 +277,132 @@ fn compiled_javascript_actually_runs() {
     let _ = json!(0);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `src -> double`, no sink: the factory's output is the transform's.
+fn no_sink_graph(target: &str, function: &str) -> Graph {
+    let mut g = Graph::new();
+    g.add_node(node("src", NodeKind::Source, "read rows")).unwrap();
+    g.add_node(with_impl(
+        node("double", NodeKind::Transform, "double the value"),
+        target,
+        function,
+    ))
+    .unwrap();
+    g.connect(port("src", "out"), port("double", "in")).unwrap();
+    g
+}
+
+#[test]
+fn javascript_returns_the_terminal_output_when_there_is_no_sink() {
+    let code = compile(&no_sink_graph("javascript", "(x) => x * 2"), "javascript").unwrap();
+    assert!(code.contains("return out_double;"), "code:\n{code}");
+    assert!(
+        !code.contains("return input;"),
+        "returning the input throws the pipeline's work away:\n{code}"
+    );
+}
+
+#[test]
+fn python_returns_the_terminal_output_when_there_is_no_sink() {
+    let code = compile(&no_sink_graph("python", "lambda x: x * 2"), "python").unwrap();
+    assert!(code.contains("return out_double"), "code:\n{code}");
+    assert!(!code.contains("return input"), "code:\n{code}");
+}
+
+#[test]
+fn rust_returns_the_terminal_output_when_there_is_no_sink() {
+    let code = compile(
+        &no_sink_graph("rust", "|x: Value| Value::Number(x.as_f64() * 2.0)"),
+        "rust",
+    )
+    .unwrap();
+    assert!(code.contains("    out_double\n"), "code:\n{code}");
+}
+
+#[test]
+fn several_terminals_and_no_sink_return_every_output() {
+    let mut g = Graph::new();
+    g.add_node(node("src", NodeKind::Source, "read rows")).unwrap();
+    g.add_node(with_impl(node("a", NodeKind::Transform, "a"), "javascript", "(x) => x")).unwrap();
+    g.add_node(with_impl(node("b", NodeKind::Transform, "b"), "javascript", "(x) => x")).unwrap();
+    g.connect(port("src", "out"), port("a", "in")).unwrap();
+    g.connect(port("src", "out"), port("b", "in")).unwrap();
+    let code = compile(&g, "javascript").unwrap();
+    assert!(code.contains("return ["), "code:\n{code}");
+    assert!(code.contains("out_a") && code.contains("out_b"), "code:\n{code}");
+}
+
+#[test]
+fn an_empty_factory_is_still_the_identity() {
+    let code = compile(&Graph::new(), "javascript").unwrap();
+    assert!(code.contains("return input;"), "code:\n{code}");
+}
+
+#[test]
+fn compiled_javascript_without_a_sink_actually_runs_the_pipeline() {
+    let code = compile(&no_sink_graph("javascript", "(x) => x * 2"), "javascript").unwrap();
+    let dir = std::env::temp_dir().join(format!("df-js-nosink-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("factory.js");
+    std::fs::write(&file, code).unwrap();
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            "const m = require({:?}); console.log(JSON.stringify(m.run(21)));",
+            file
+        ))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "42",
+        "the transform's output must come back, not the input"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn compiled_rust_without_a_sink_actually_runs_the_pipeline() {
+    if std::process::Command::new("rustc").arg("--version").output().is_err() {
+        return; // no rust toolchain on this host
+    }
+    let code = compile(
+        &no_sink_graph("rust", "|x: Value| Value::Number(x.as_f64() * 2.0)"),
+        "rust",
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("df-rs-nosink-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("factory.rs");
+    let bin = dir.join(if cfg!(windows) { "factory.exe" } else { "factory" });
+    std::fs::write(&src, code).unwrap();
+    let compiled = std::process::Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(&bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"21").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "42",
+        "the transform's output must come back, not the input"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

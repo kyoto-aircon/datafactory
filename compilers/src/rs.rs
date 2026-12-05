@@ -1,6 +1,6 @@
 use crate::fn_name;
 use crate::json_runtime::RUST_JSON_MODULE;
-use crate::plan::{plan, Step};
+use crate::plan::{plan, terminals, Step};
 use datafactory_format::{Graph, NodeKind};
 
 /// Compile the graph to a self-contained Rust program.
@@ -20,7 +20,18 @@ pub fn compile(graph: &Graph) -> Result<String, crate::CompileError> {
     }
     let sinks: Vec<&Step> = steps.iter().filter(|s| s.kind == NodeKind::Sink).collect();
     match sinks.as_slice() {
-        [] => out.push_str("    input\n"),
+        // no sink: the machines nothing flows out of are the outputs
+        [] => match terminals(graph, &steps).as_slice() {
+            [] => out.push_str("    input\n"),
+            [one] => out.push_str(&format!("    out_{}\n", fn_name(&one.id))),
+            many => {
+                let vars: Vec<String> = many
+                    .iter()
+                    .map(|s| format!("out_{}", fn_name(&s.id)))
+                    .collect();
+                out.push_str(&format!("    Value::Array(vec![{}])\n", vars.join(", ")));
+            }
+        },
         [sink] => {
             if sink.function.is_some() {
                 out.push_str(&format!("    out_{}\n", fn_name(&sink.id)));
