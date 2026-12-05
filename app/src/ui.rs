@@ -6,6 +6,7 @@ use crate::actions::*;
 use crate::feedback;
 use crate::icons;
 use crate::model::*;
+use crate::textfield::{typed_char, FieldHit, FieldKey, TextField, TextFieldElement};
 use crate::theme::{self as themes, FontSlot, Theme, ThemeId};
 use crate::updates;
 use datafactory_format::{Graph, NodeId, NodeKind};
@@ -76,8 +77,8 @@ pub struct FactoryView {
     loaded: usize,
     /// Tab awaiting a close confirmation (dirty) — inline strip, never a modal.
     confirm_close: Option<usize>,
-    /// Settings font picker being edited: (slot, keystroke buffer).
-    edit_font: Option<(FontSlot, String)>,
+    /// Settings font picker being edited: (slot, edit buffer).
+    edit_font: Option<(FontSlot, TextField)>,
     /// Splitter drag in progress (pane edge being resized by the mouse).
     resize: Option<PaneResize>,
     /// App-global config (update check + theme) — persisted in the app data dir,
@@ -108,16 +109,21 @@ pub struct FactoryView {
     registry_open: bool,
     /// Help → Send Feedback: the message being typed into the inline strip
     /// (`Some` while composing). Enter hands it to `feedback::open_issue`.
-    feedback_draft: Option<String>,
-    /// Inspector word field: the selected node's word plus its caret/selection
+    feedback_draft: Option<TextField>,
+    /// Inspector word field: the selected node plus its edit buffer
     /// (`None` when nothing is selected). Rebuilt from the graph, never a second
     /// copy of the document — see `sync_word_edit`.
-    word_edit: Option<WordEdit>,
-    /// Where the word field painted its text (bounds, shaped line, scroll) —
-    /// the hit-testing side of the field, filled by `WordElement::paint`.
-    word_hit: Rc<RefCell<WordHit>>,
-    /// Left button is down inside the word field (drag-select in progress).
-    word_selecting: bool,
+    word_edit: Option<(NodeId, TextField)>,
+    /// Where every field painted its text last frame (bounds, shaped line,
+    /// scroll), keyed by the field's id — the hit-testing side of the ONE text
+    /// field (`textfield.rs`), filled by `TextFieldElement::paint`.
+    field_hits: Rc<RefCell<std::collections::BTreeMap<String, Rc<RefCell<FieldHit>>>>>,
+    /// Left button is down inside this field id (drag-select in progress).
+    field_selecting: Option<String>,
+    /// Help → Getting Started / the welcome screen's guide chip: the in-app
+    /// beginner guide, shown in the right panel in place of the inspector
+    /// (issue #37).
+    help_open: bool,
     /// Run was clicked on a document with no path yet: pick one in the save
     /// panel first, then run what was just saved.
     run_after_save: bool,
@@ -127,11 +133,11 @@ pub struct FactoryView {
 /// keystroke editor (gpui 0.2.2 has no text input widget).
 #[derive(Clone, Default)]
 struct AgentDraft {
-    id: String,
-    name: String,
-    command: String,
-    args: String,
-    env: String,
+    id: TextField,
+    name: TextField,
+    command: TextField,
+    args: TextField,
+    env: TextField,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +157,17 @@ impl AgentField {
             AgentField::Command => "command",
             AgentField::Args => "args",
             AgentField::Env => "env",
+        }
+    }
+
+    /// What the field expects, shown inside it as placeholder text.
+    fn hint(self) -> &'static str {
+        match self {
+            AgentField::Id => "key to store it under, e.g. my-agent",
+            AgentField::Name => "display name (defaults to the id)",
+            AgentField::Command => "the ACP-speaking binary, e.g. opencode",
+            AgentField::Args => "space-separated arguments, e.g. acp",
+            AgentField::Env => "KEY=VALUE;KEY2=VALUE2 (optional)",
         }
     }
 
@@ -203,7 +220,7 @@ fn load_store(path: &std::path::Path) -> (datafactory_backend::AgentStore, Optio
 }
 
 impl AgentDraft {
-    fn field_mut(&mut self, field: AgentField) -> &mut String {
+    fn field_mut(&mut self, field: AgentField) -> &mut TextField {
         match field {
             AgentField::Id => &mut self.id,
             AgentField::Name => &mut self.name,
@@ -213,7 +230,7 @@ impl AgentDraft {
         }
     }
 
-    fn field(&self, field: AgentField) -> &str {
+    fn field(&self, field: AgentField) -> &TextField {
         match field {
             AgentField::Id => &self.id,
             AgentField::Name => &self.name,
@@ -224,23 +241,23 @@ impl AgentDraft {
     }
 
     fn entry(&self) -> Result<(String, datafactory_backend::AgentEntry), String> {
-        let id = self.id.trim().to_string();
+        let id = self.id.as_str().trim().to_string();
         if id.is_empty() {
             return Err("agent id is required".to_string());
         }
-        let command = self.command.trim().to_string();
+        let command = self.command.as_str().trim().to_string();
         if command.is_empty() {
             return Err("agent command is required".to_string());
         }
         let entry = datafactory_backend::AgentEntry {
-            name: if self.name.trim().is_empty() {
+            name: if self.name.as_str().trim().is_empty() {
                 id.clone()
             } else {
-                self.name.trim().to_string()
+                self.name.as_str().trim().to_string()
             },
             command,
-            args: split_words(&self.args),
-            env: parse_env(&self.env)?,
+            args: split_words(self.args.as_str()),
+            env: parse_env(self.env.as_str())?,
             ..Default::default()
         };
         Ok((id, entry))
@@ -288,149 +305,6 @@ fn parse_env(text: &str) -> Result<std::collections::BTreeMap<String, String>, S
         env.insert(k.trim().to_string(), v.trim().to_string());
     }
     Ok(env)
-}
-
-/// The character a keystroke types, or `None` for discrete keys (delete/escape/
-/// arrows) and modifier combos. gpui 0.2.2 maps the space bar to the immutable
-/// key `"space"` with **no** `key_char` on Windows (`platform/windows/events.rs`,
-/// `parse_immutable` short-circuits before `generate_key_char`), so space has to
-/// be rebuilt here — reading `key_char` alone silently dropped every space.
-fn typed_char(ks: &Keystroke) -> Option<char> {
-    if let Some(ch) = &ks.key_char {
-        let mut chars = ch.chars();
-        return match (chars.next(), chars.next()) {
-            (Some(c), None) => Some(c),
-            _ => None,
-        };
-    }
-    (ks.key == "space").then_some(' ')
-}
-
-/// Snap a byte offset into `text` onto a char boundary (and inside the text).
-fn clamp_boundary(text: &str, mut i: usize) -> usize {
-    if i > text.len() {
-        i = text.len();
-    }
-    while i > 0 && !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// The selected node's word as a one-line edit buffer: the text, the caret and
-/// the selection anchor, all as byte offsets on char boundaries.
-///
-/// The graph stays the source of truth — every edit is written back through
-/// `EditorModel::set_word` (see `FactoryView::word_apply`) and the buffer is
-/// rebuilt from the graph whenever the word or the selection changes underneath
-/// it (`FactoryView::sync_word_edit`). That keeps a caret without giving the
-/// view a second copy of the document.
-struct WordEdit {
-    id: NodeId,
-    text: String,
-    caret: usize,
-    anchor: usize,
-}
-
-impl WordEdit {
-    /// Fresh buffer for `id`: caret at the end, nothing selected, so typing
-    /// appends exactly as it did before there was a caret.
-    fn at_end(id: NodeId, text: String) -> Self {
-        let end = text.len();
-        WordEdit {
-            id,
-            text,
-            caret: end,
-            anchor: end,
-        }
-    }
-
-    /// The selected byte range, sorted, or `None` when the caret has no
-    /// selection (anchor and caret on the same offset).
-    fn selection(&self) -> Option<(usize, usize)> {
-        let (a, b) = (self.anchor.min(self.caret), self.anchor.max(self.caret));
-        (a != b).then_some((a, b))
-    }
-
-    /// Replace the selection (or nothing) with `s` and park the caret after it.
-    fn replace_selection(&mut self, s: &str) {
-        let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
-        self.text.replace_range(a..b, s);
-        self.caret = a + s.len();
-        self.anchor = self.caret;
-    }
-
-    fn insert(&mut self, c: char) {
-        self.replace_selection("");
-        self.text.insert(self.caret, c);
-        self.caret += c.len_utf8();
-        self.anchor = self.caret;
-    }
-
-    /// Backspace: delete the selection, else the char before the caret.
-    fn backspace(&mut self) {
-        if self.selection().is_some() {
-            self.replace_selection("");
-            return;
-        }
-        if let Some(prev) = self.text[..self.caret].char_indices().next_back().map(|(i, _)| i) {
-            self.text.replace_range(prev..self.caret, "");
-            self.caret = prev;
-            self.anchor = prev;
-        }
-    }
-
-    /// Move the caret to `offset` (snapped to a char boundary). `extend` keeps
-    /// the anchor where it is (Shift+arrow / drag); otherwise the selection
-    /// collapses to the caret.
-    fn move_to(&mut self, offset: usize, extend: bool) {
-        self.caret = clamp_boundary(&self.text, offset);
-        if !extend {
-            self.anchor = self.caret;
-        }
-    }
-
-    /// One character left (`step < 0`) or right. A plain arrow collapses a
-    /// selection to the edge it is heading for, like any text field.
-    fn move_step(&mut self, step: i32, extend: bool) {
-        if !extend {
-            if let Some((a, b)) = self.selection() {
-                self.move_to(if step < 0 { a } else { b }, false);
-                return;
-            }
-        }
-        let target = if step < 0 {
-            self.text[..self.caret]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        } else {
-            match self.text[self.caret..].chars().next() {
-                Some(c) => self.caret + c.len_utf8(),
-                None => self.text.len(),
-            }
-        };
-        self.move_to(target, extend);
-    }
-
-    /// Ctrl/Cmd+A: anchor at the start, caret at the end (defined direction).
-    fn select_all(&mut self) {
-        self.anchor = 0;
-        self.caret = self.text.len();
-    }
-}
-
-/// Where the word field's text sat on screen last paint: its bounds, the shaped
-/// line and the horizontal scroll used to keep the caret in view. Click and drag
-/// hit-testing reads this, so the caret lands on the glyphs it was drawn against;
-/// it is an `Rc<RefCell<_>>` written by the paint pass exactly like the stage's
-/// origin cell, which keeps painting out of the view's state.
-#[derive(Default)]
-struct WordHit {
-    bounds: Option<Bounds<Pixels>>,
-    line: Option<ShapedLine>,
-    scroll: Pixels,
 }
 
 /// Which pane edge a splitter drag resizes (docs/UI.md "Panels").
@@ -495,8 +369,9 @@ impl FactoryView {
             registry_open: false,
             feedback_draft: None,
             word_edit: None,
-            word_hit: Rc::new(RefCell::new(WordHit::default())),
-            word_selecting: false,
+            field_hits: Rc::new(RefCell::new(Default::default())),
+            field_selecting: None,
+            help_open: false,
             run_after_save: false,
             focus,
             pan: (24.0, 24.0),
@@ -512,7 +387,7 @@ impl FactoryView {
             v.model.status = e;
         }
         v.sync_active();
-        v.sync_theme();
+        v.sync_globals();
         v
     }
 
@@ -547,14 +422,17 @@ impl FactoryView {
         self.drag = None;
         self.confirm_close = None;
         self.edit_font = None;
-        self.sync_theme();
+        self.sync_globals();
     }
 
-    /// The theme is an app-global preference (docs/UI.md decision log
-    /// 2026-12-04): mirror it into the checked-out document's `EditorModel`
-    /// (which every render reads) and, while `config.json` pins no theme yet,
-    /// adopt the theme a legacy sidecar still carries — once — and persist it.
-    fn sync_theme(&mut self) {
+    /// Mirror the app-global preferences (theme, UI scale, font size) into the
+    /// checked-out document's `EditorModel`, which every render reads. They live
+    /// in `config.json`, never in a sidecar: one theme and one scale for the
+    /// whole app, so a new tab or a restart does not reset them (issues #42).
+    ///
+    /// While `config.json` pins no theme yet, a legacy sidecar's theme is
+    /// adopted — once — and persisted (docs/UI.md decision log 2026-12-04).
+    fn sync_globals(&mut self) {
         let sidecar = if self.active_is_factory() {
             self.model.path.as_deref().and_then(sidecar_theme)
         } else {
@@ -568,6 +446,8 @@ impl FactoryView {
             let _ = updates::save_config(&self.app_config);
         }
         self.model.theme = theme;
+        self.model.ui_scale = clamp_ui_scale(self.app_config.ui_scale);
+        self.model.font_scale = clamp_ui_scale(self.app_config.font_scale);
     }
 
     fn active_is_factory(&self) -> bool {
@@ -800,7 +680,7 @@ impl FactoryView {
     /// (`on_key`), Backspace pops (`do_backspace`), Enter opens GitHub's
     /// pre-filled form (`do_feedback_send`), Esc cancels (`do_cancel`).
     fn do_feedback(&mut self) {
-        self.feedback_draft = Some(String::new());
+        self.feedback_draft = Some(TextField::new(""));
         self.model.status =
             "feedback: type your message — Enter opens GitHub's pre-filled issue form, Esc cancels"
                 .to_string();
@@ -810,7 +690,11 @@ impl FactoryView {
     /// browser. Nothing is posted from the app and no credentials are involved —
     /// the user reviews the issue and submits it on GitHub.
     fn do_feedback_send(&mut self) {
-        let message = self.feedback_draft.take().unwrap_or_default();
+        let message = self
+            .feedback_draft
+            .take()
+            .map(|f| f.text)
+            .unwrap_or_default();
         self.model.status = match feedback::open_issue(&message) {
             Ok(()) => format!(
                 "feedback: opened GitHub in your browser — review the issue, then submit (label: {})",
@@ -1444,33 +1328,104 @@ impl FactoryView {
     }
 
     fn do_backspace(&mut self) {
-        if let (Some(draft), Some(field)) = (self.agent_draft.as_mut(), self.agent_field) {
-            draft.field_mut(field).pop();
-            return;
-        }
-        if let Some(buf) = self.feedback_draft.as_mut() {
-            buf.pop();
-            return;
-        }
-        if let Some((_, buf)) = self.edit_font.as_mut() {
-            buf.pop();
+        if let Some(key) = self.capturing_field() {
+            self.field_apply(&key, |b| b.backspace());
             return;
         }
         if self.active_is_text() {
             self.text.backspace();
             return;
         }
-        if self.word_field_active() {
-            self.word_apply(|e| e.backspace());
-        } else {
-            self.model.input.pop();
-        }
+        self.model.input.pop();
     }
 
     /// The word field is live whenever a factory node is selected: selecting a
     /// node focuses its word, so there is no click-to-focus step to lose.
     fn word_field_active(&self) -> bool {
         !self.active_is_text() && self.model.selected.is_some()
+    }
+
+    /* ---------- the one text field (issue #39) ----------
+       Every editable surface — the inspector word, the feedback strip, the
+       Settings font pickers and the custom-agent form — is the same
+       `textfield::TextField`. These helpers are the only place that knows which
+       buffer is which; the mechanics (typing, carets, selection, painting)
+       live in `textfield.rs` and are unit-tested there. */
+
+    const WORD_FIELD: &'static str = "word";
+    const FEEDBACK_FIELD: &'static str = "feedback";
+
+    fn field_key_font(slot: FontSlot) -> String {
+        format!("font-{}", slot.name().to_lowercase())
+    }
+
+    fn field_key_agent(field: AgentField) -> String {
+        format!("agent-{}", field.label())
+    }
+
+    /// The field that owns the keyboard right now, most specific first: the
+    /// custom-agent form, the feedback strip, a font picker, the selected
+    /// machine's word. `None` means the document itself has the keyboard.
+    fn capturing_field(&self) -> Option<String> {
+        if self.agent_draft.is_some() {
+            return Some(Self::field_key_agent(
+                self.agent_field.unwrap_or(AgentField::Id),
+            ));
+        }
+        if self.feedback_draft.is_some() {
+            return Some(Self::FEEDBACK_FIELD.to_string());
+        }
+        if let Some((slot, _)) = self.edit_font.as_ref() {
+            return Some(Self::field_key_font(*slot));
+        }
+        if self.word_field_active() {
+            return Some(Self::WORD_FIELD.to_string());
+        }
+        None
+    }
+
+    /// The live buffer for a field id (`None` when that field is not open).
+    fn field_mut(&mut self, key: &str) -> Option<&mut TextField> {
+        if key == Self::WORD_FIELD {
+            return self.word_edit.as_mut().map(|(_, f)| f);
+        }
+        if key == Self::FEEDBACK_FIELD {
+            return self.feedback_draft.as_mut();
+        }
+        for slot in [FontSlot::Ui, FontSlot::Machine, FontSlot::Mono] {
+            if key == Self::field_key_font(slot) {
+                return match self.edit_font.as_mut() {
+                    Some((s, f)) if *s == slot => Some(f),
+                    _ => None,
+                };
+            }
+        }
+        for field in [
+            AgentField::Id,
+            AgentField::Name,
+            AgentField::Command,
+            AgentField::Args,
+            AgentField::Env,
+        ] {
+            if key == Self::field_key_agent(field) {
+                return match self.agent_draft.as_mut() {
+                    Some(draft) => Some(draft.field_mut(field)),
+                    None => None,
+                };
+            }
+        }
+        None
+    }
+
+    /// Where a field painted itself last frame (click/drag hit-testing). The
+    /// cell is created on the field's first paint and reused afterwards, so
+    /// rendering never churns the map.
+    fn field_hit(&self, key: &str) -> Rc<RefCell<FieldHit>> {
+        self.field_hits
+            .borrow_mut()
+            .entry(key.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Point the word buffer at the selected node's word. Runs once per render:
@@ -1485,100 +1440,195 @@ impl FactoryView {
             .and_then(|id| self.model.graph.nodes.get(&id).map(|n| (id, n.word.clone())));
         let Some((id, word)) = node else {
             self.word_edit = None;
-            self.word_selecting = false;
+            self.field_selecting = None;
             return;
         };
         let stale = match &self.word_edit {
-            Some(e) => e.id != id || e.text != word,
+            Some((cur, buf)) => *cur != id || buf.text != word,
             None => true,
         };
         if stale {
-            self.word_edit = Some(WordEdit::at_end(id, word));
+            self.word_edit = Some((id, TextField::new(word)));
         }
     }
 
-    /// Run an edit on the word buffer, then write the text back into the graph
-    /// (the format owns the word; the buffer only carries the caret). Writing
-    /// only when the text actually changed keeps caret moves — arrows, clicks,
-    /// drags — from dirtying the document.
-    fn word_apply(&mut self, f: impl FnOnce(&mut WordEdit)) {
-        self.sync_word_edit();
-        let before = self.word_edit.as_ref().map(|e| e.text.clone());
-        if let Some(e) = self.word_edit.as_mut() {
-            f(e);
+    /// Run an edit on a field's buffer. The word field is special: the format
+    /// owns the word, so a changed buffer is written straight back into the
+    /// graph. Writing only when the text actually changed keeps caret moves —
+    /// arrows, clicks, drags — from dirtying the document.
+    fn field_apply(&mut self, key: &str, f: impl FnOnce(&mut TextField)) {
+        if key == Self::WORD_FIELD {
+            self.sync_word_edit();
         }
-        if let Some(e) = self.word_edit.as_ref() {
-            let (id, text) = (e.id.clone(), e.text.clone());
-            if before.as_deref() != Some(text.as_str()) {
+        let before = self.field_mut(key).map(|b| b.text.clone());
+        if let Some(buf) = self.field_mut(key) {
+            f(buf);
+        }
+        let after = self.field_mut(key).map(|b| b.text.clone());
+        if key == Self::WORD_FIELD && before != after {
+            if let Some((id, text)) = self
+                .word_edit
+                .as_ref()
+                .map(|(id, b)| (id.clone(), b.text.clone()))
+            {
                 self.model.set_word(&id, text);
             }
         }
     }
 
-    /// Press in the word field: put the caret where the click landed (Shift
+    /// Press inside a field: put the caret where the click landed (Shift
     /// extends from the anchor) and start a drag-select.
-    fn start_word_drag(&mut self, position: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
-        self.word_selecting = true;
-        self.word_caret_at(position, shift);
-        cx.notify();
+    fn field_press(&mut self, key: &str, position: Point<Pixels>, shift: bool) {
+        self.field_selecting = Some(key.to_string());
+        self.field_caret_at(key, position, shift);
     }
 
-    /// Mouse moved inside the word field: while a press that started in the
-    /// field is still held, extend the selection to the pointer.
-    fn drag_word(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.word_selecting || ev.pressed_button != Some(MouseButton::Left) {
-            return;
+    /// Mouse moved with the left button held: extend the selection to the
+    /// pointer. Returns whether a field handled it.
+    fn field_drag(&mut self, ev: &MouseMoveEvent) -> bool {
+        let Some(key) = self.field_selecting.clone() else {
+            return false;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return false;
         }
-        self.word_caret_at(ev.position, true);
-        cx.notify();
+        self.field_caret_at(&key, ev.position, true);
+        true
     }
 
     /// Map a window-space point onto a caret offset, using the line the field
     /// last painted (same shaping, same scroll), so clicking between two glyphs
     /// puts the caret between those glyphs.
-    fn word_caret_at(&mut self, position: Point<Pixels>, extend: bool) {
+    fn field_caret_at(&mut self, key: &str, position: Point<Pixels>, extend: bool) {
         let index = {
-            let hit = self.word_hit.borrow();
-            let (Some(bounds), Some(line)) = (hit.bounds.clone(), hit.line.clone()) else {
-                return;
-            };
-            if position.y < bounds.top() {
-                0
-            } else if position.y > bounds.bottom() {
-                usize::MAX
-            } else {
-                line.closest_index_for_x(position.x - bounds.left() + hit.scroll)
-            }
+            let hit = self.field_hit(key);
+            let hit = hit.borrow();
+            hit.index_at(position)
         };
-        self.word_apply(|e| e.move_to(index, extend));
+        let Some(index) = index else {
+            return;
+        };
+        self.field_apply(key, |b| b.move_to(index, extend));
+    }
+
+    /// Enter in a field: the host's commit action, per field.
+    fn field_submit(&mut self, key: &str) {
+        if self.agent_draft.is_some() {
+            let field = self.agent_field.unwrap_or(AgentField::Id);
+            match field.next() {
+                Some(next) => self.start_agent_field(next),
+                None => self.save_agent_draft(),
+            }
+            return;
+        }
+        if key == Self::FEEDBACK_FIELD {
+            self.do_feedback_send();
+            return;
+        }
+        if let Some((slot, buf)) = self.edit_font.clone() {
+            self.apply_font_edit(slot, buf.as_str());
+        }
+    }
+
+    /// Escape in a field: the host's cancel action, per field.
+    fn field_cancel(&mut self, key: &str) {
+        if self.agent_draft.is_some() {
+            self.do_cancel();
+            return;
+        }
+        if key == Self::FEEDBACK_FIELD {
+            self.do_feedback_cancel();
+            return;
+        }
+        if self.edit_font.take().is_some() {
+            self.model.status = "font edit cancelled".to_string();
+        }
     }
 
     fn do_settings(&mut self) {
         self.settings_open = !self.settings_open;
     }
 
+    /// UI scale is app-global (issue #42): one value for the whole app, written
+    /// to `config.json` and mirrored into the checked-out document, so a second
+    /// tab, a reopened file and the next start-up all agree.
+    fn set_ui_scale(&mut self, v: f32) {
+        let v = clamp_ui_scale(v);
+        self.app_config.ui_scale = v;
+        self.model.ui_scale = v;
+        self.model.status = match updates::save_config(&self.app_config) {
+            Ok(()) => format!("UI scale: {:.0}%", v * 100.0),
+            Err(e) => format!("could not save config: {e}"),
+        };
+    }
+
+    /// Font size is app-global for the same reason (issue #42).
+    fn set_font_scale(&mut self, v: f32) {
+        let v = clamp_ui_scale(v);
+        self.app_config.font_scale = v;
+        self.model.font_scale = v;
+        self.model.status = match updates::save_config(&self.app_config) {
+            Ok(()) => format!("font size: {:.0}%", v * 100.0),
+            Err(e) => format!("could not save config: {e}"),
+        };
+    }
+
     fn do_ui_zoom_in(&mut self) {
-        self.model.ui_scale = step_ui_scale(self.model.ui_scale, true);
+        self.set_ui_scale(step_ui_scale(self.model.ui_scale, true));
     }
 
     fn do_ui_zoom_out(&mut self) {
-        self.model.ui_scale = step_ui_scale(self.model.ui_scale, false);
+        self.set_ui_scale(step_ui_scale(self.model.ui_scale, false));
     }
 
     fn do_ui_zoom_reset(&mut self) {
-        self.model.ui_scale = 1.0;
+        self.set_ui_scale(1.0);
     }
 
     fn do_font_scale_in(&mut self) {
-        self.model.font_scale = step_font_scale(self.model.font_scale, true);
+        self.set_font_scale(step_font_scale(self.model.font_scale, true));
     }
 
     fn do_font_scale_out(&mut self) {
-        self.model.font_scale = step_font_scale(self.model.font_scale, false);
+        self.set_font_scale(step_font_scale(self.model.font_scale, false));
     }
 
     fn do_font_scale_reset(&mut self) {
-        self.model.font_scale = 1.0;
+        self.set_font_scale(1.0);
+    }
+
+    /// Help → Getting Started (F1) and the welcome screen's guide chip: the
+    /// in-app beginner guide, in the right panel where the inspector lives.
+    fn do_help(&mut self) {
+        self.help_open = !self.help_open;
+        if self.help_open {
+            self.settings_open = false;
+            self.model.show_inspector = true;
+        }
+        self.model.status = if self.help_open {
+            "getting started — Help → Getting Started (F1) closes it".to_string()
+        } else {
+            String::new()
+        };
+    }
+
+    /// Copy the whole output panel to the clipboard. gpui 0.2.2 has no
+    /// selectable text, so the panel copies all of it instead of pretending a
+    /// drag selects (issue #44: the output could not be taken out of the box).
+    fn do_copy_output(&mut self, cx: &mut Context<Self>) {
+        let text = self.model.output.clone();
+        if text.is_empty() {
+            self.model.status = "output: nothing to copy".to_string();
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.model.status = format!("output: copied {} chars to the clipboard", text.len());
+    }
+
+    /// Clear the output panel (issue #44: there was no clear).
+    fn do_clear_output(&mut self) {
+        self.model.output.clear();
+        self.model.status = "output: cleared".to_string();
     }
 
     fn do_toggle_theme_fonts(&mut self) {
@@ -1610,7 +1660,7 @@ impl FactoryView {
     /// font (or empty); keystrokes edit it until Enter/Esc (see on_key).
     fn start_edit_font(&mut self, slot: FontSlot) {
         let buf = self.model.user_font(slot).cloned().unwrap_or_default();
-        self.edit_font = Some((slot, buf));
+        self.edit_font = Some((slot, TextField::new(buf)));
         self.model.status = format!(
             "{} font: type a font family name — Enter applies, Esc cancels",
             slot.name()
@@ -1675,15 +1725,6 @@ impl FactoryView {
         };
     }
 
-    fn do_set_natural_scroll(&mut self, v: Option<bool>) {
-        self.model.natural_scroll = v;
-        self.model.status = match v {
-            None => format!("natural scrolling: system ({})", if system_natural_scroll() { "on" } else { "off" }),
-            Some(true) => "natural scrolling: on".to_string(),
-            Some(false) => "natural scrolling: off".to_string(),
-        };
-    }
-
     fn do_set_snap(&mut self, on: bool) {
         self.model.snap_to_grid = on;
         self.model.status = format!("snap to grid: {}", if on { "on" } else { "off" });
@@ -1729,28 +1770,42 @@ impl FactoryView {
                 }
             }
             Tool::Connect => {
+                // click a painted belt with Connect and it comes out: the gesture
+                // that made a wire can undo it (issue #43)
+                let slack = belt_slack(self.zoom);
                 if let Some((id, is_out)) = hit_port(&self.model.positions, wx, wy) {
                     if is_out {
                         self.model.connect_from = Some(id.clone());
                         self.model.status = format!("connect from {id} — now click an input port");
                     } else if let Some(from) = self.model.connect_from.clone() {
-                        match self.model.connect(&from, &id) {
-                            Ok(()) => {
-                                self.model.connect_from = None;
-                                // one-shot tool: back to Select after a successful wire
-                                self.model.tool = Tool::Select;
+                        if self.model.connect(&from, &id).is_ok() {
+                            self.model.connect_from = None;
+                            // one-shot tool: back to Select after a successful wire
+                            self.model.tool = Tool::Select;
+                        } else {
+                            // already wired: the same click separates them again
+                            match self.model.disconnect(&from, &id) {
+                                Ok(()) => self.model.connect_from = None,
+                                Err(e) => self.model.status = e,
                             }
-                            Err(e) => self.model.status = e,
                         }
                     }
-                } else if let Some(id) = hit_machine(&self.model.graph, &self.model.positions, wx, wy) {
+                } else if let Some(id) =
+                    hit_machine(&self.model.graph, &self.model.positions, wx, wy)
+                {
                     self.model.connect_from = Some(id.clone());
                     self.model.status = format!("connect from {id} — now click an input port");
+                } else {
+                    self.model.delete_belt_at(wx, wy, slack);
                 }
             }
             Tool::Delete => {
+                let slack = belt_slack(self.zoom);
                 if let Some(id) = hit_machine(&self.model.graph, &self.model.positions, wx, wy) {
                     self.model.delete_node(&id);
+                } else {
+                    // no machine here: cut the belt under the cursor instead
+                    self.model.delete_belt_at(wx, wy, slack);
                 }
             }
         }
@@ -1854,8 +1909,8 @@ impl FactoryView {
             ScrollDelta::Lines(p) => p.y * 24.0,
             ScrollDelta::Pixels(p) => p.y.into(),
         };
-        // natural scrolling flips the wheel direction (pure fn, unit-tested)
-        let new_zoom = wheel_zoom(self.zoom, delta_y, self.model.natural_scroll);
+        // scroll up zooms in, always (issue #41: no direction setting)
+        let new_zoom = wheel_zoom(self.zoom, delta_y);
         if (new_zoom - self.zoom).abs() < 1e-6 {
             return;
         }
@@ -1875,100 +1930,33 @@ impl FactoryView {
     /// Printable characters and caret movement. Discrete keys (delete/escape/
     /// backspace) and all other modifier combos are keymap actions handled on
     /// the root element — see `actions.rs` and the `bind!` block in `render`.
+    ///
+    /// While a text field is open it owns the keyboard: the keystroke goes to
+    /// `TextField::on_key` (the ONE field contract, `textfield.rs`) and this
+    /// method only routes the outcome — Enter commits, Escape cancels, edits
+    /// repaint, everything else is swallowed so it cannot reach the document.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        // Settings "Add custom agent" form: Enter advances (and saves on the
-        // last field), Esc/Backspace via do_cancel / do_backspace.
-        if self.agent_draft.is_some() {
-            if let Some(field) = self.agent_field {
-                if ks.key == "enter" {
-                    if let Some(next) = field.next() {
-                        self.start_agent_field(next);
-                    } else {
-                        self.save_agent_draft();
-                    }
-                    cx.notify();
-                    return;
-                }
-                if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-                    return;
-                }
-                if let Some(c) = typed_char(ks) {
-                    if let Some(draft) = self.agent_draft.as_mut() {
-                        draft.field_mut(field).push(c);
-                    }
+        if let Some(key) = self.capturing_field() {
+            let outcome = match self.field_mut(&key) {
+                Some(buf) => buf.on_key(ks),
+                None => FieldKey::Ignored,
+            };
+            match outcome {
+                FieldKey::Edited => cx.notify(),
+                FieldKey::Submit => {
+                    self.field_submit(&key);
                     cx.notify();
                 }
-            }
-            return;
-        }
-        // While the feedback strip is open, keystrokes go into its message
-        // buffer; Enter opens GitHub's form (do_feedback_send), Esc/Backspace via
-        // do_cancel / do_backspace.
-        if self.feedback_draft.is_some() {
-            if ks.key == "enter" {
-                self.do_feedback_send();
-                cx.notify();
-                return;
-            }
-            if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-                return;
-            }
-            if let Some(c) = typed_char(ks) {
-                if let Some(buf) = self.feedback_draft.as_mut() {
-                    buf.push(c);
+                FieldKey::Cancel => {
+                    self.field_cancel(&key);
+                    cx.notify();
                 }
-                cx.notify();
+                // a live field keeps the keyboard: never fall through to the
+                // document's own typing
+                FieldKey::Ignored => {}
             }
             return;
-        }
-        // While a Settings font field is being edited, keystrokes go into its
-        // buffer; Enter applies (apply_font_edit), Esc/Backspace via do_cancel /
-        // do_backspace.
-        if self.edit_font.is_some() {
-            let (slot, buf) = self.edit_font.clone().unwrap();
-            if ks.key == "enter" {
-                self.apply_font_edit(slot, &buf);
-                cx.notify();
-                return;
-            }
-            if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-                return;
-            }
-            if let Some(c) = typed_char(ks) {
-                if let Some((_, b)) = self.edit_font.as_mut() {
-                    b.push(c);
-                }
-                cx.notify();
-            }
-            return;
-        }
-        // Caret + selection in the selected node's word field: Ctrl/Cmd+A
-        // selects the whole word, arrows and Home/End move the caret, Shift
-        // extends the selection (drag does the same with the mouse). Delete
-        // stays a keymap action — it deletes the selected node.
-        if self.word_field_active() {
-            let secondary = ks.modifiers.control || ks.modifiers.platform;
-            if secondary && ks.key == "a" {
-                self.word_apply(|e| e.select_all());
-                cx.notify();
-                return;
-            }
-            let extend = ks.modifiers.shift;
-            if !secondary
-                && !ks.modifiers.alt
-                && matches!(ks.key.as_str(), "left" | "right" | "home" | "end")
-            {
-                let key = ks.key.clone();
-                self.word_apply(|e| match key.as_str() {
-                    "left" => e.move_step(-1, extend),
-                    "right" => e.move_step(1, extend),
-                    "home" => e.move_to(0, extend),
-                    _ => e.move_to(e.text.len(), extend),
-                });
-                cx.notify();
-                return;
-            }
         }
         if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
             return;
@@ -1976,11 +1964,6 @@ impl FactoryView {
         if let Some(c) = typed_char(ks) {
             if self.active_is_text() {
                 self.text.type_char(c);
-                cx.notify();
-                return;
-            }
-            if self.word_field_active() {
-                self.word_apply(|e| e.insert(c));
             } else {
                 self.model.input.push(c);
             }
@@ -2091,14 +2074,18 @@ impl FactoryView {
                 .as_ref()
                 .map(|c| c.is_frozen())
                 .unwrap_or(false);
-        // node text scales WITH the tile (stage zoom), clamped so it stays
-        // legible at the 30% zoom floor and does not blow up at 250%
-        // (docs/UI.md decision log 2026-12-03, item 1)
+        // Node text scales WITH the tile, exactly: no legibility clamp, because a
+        // clamp is what made zooming out show more letters in a font too small
+        // to fit them (issue #38). Because label and tile scale by the same
+        // factor, a machine shows the same word at every zoom level.
         let fs = self.model.font_scale;
-        let label_px = (9.0 * self.zoom * fs).clamp(6.0, 15.0);
-        let word_px = (8.0 * self.zoom * fs).clamp(5.0, 13.0);
-        let badge_px = (7.0 * self.zoom * fs).clamp(4.5, 11.0);
-        let word = truncate_word(&node.word, word_max_chars(kind_text_span(&node.kind), word_px));
+        let label_px = 9.0 * self.zoom * fs;
+        let word_px = 8.0 * self.zoom * fs;
+        let badge_px = 7.0 * self.zoom * fs;
+        let word = truncate_word(
+            &node.word,
+            word_max_chars(kind_text_span(&node.kind), w, word_px),
+        );
         div()
             .absolute()
             .left(px(lx))
@@ -2659,6 +2646,12 @@ impl Render for FactoryView {
                 Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
                 self.settings_panel(&this).into_any_element(),
             ]
+        } else if self.help_open {
+            // the beginner guide takes the inspector's slot (issue #37)
+            vec![
+                Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
+                self.help_panel(&this).into_any_element(),
+            ]
         } else if active_factory && self.model.show_inspector {
             vec![
                 Self::splitter(&this, th, "right", Pane::Right).into_any_element(),
@@ -2761,21 +2754,21 @@ impl Render for FactoryView {
                 .child("send feedback — a pre-filled GitHub issue opens in your browser (version, OS/arch and the log tail are added); you review and submit it there:");
             bar = bar
                 .child(
-                    // no text input in gpui 0.2.2: this is the Settings
-                    // font-field typing surface — a keystroke buffer with a
-                    // trailing `_` caret, not a real field
+                    // the shared text field (issue #39): same box, same caret,
+                    // same selection as the inspector's word field
                     div()
                         .flex_1()
-                        .px_2()
-                        .py_1()
-                        .rounded(rad(th, 0.375))
-                        .bg(rgba(th.chip_bg))
-                        .border_1()
-                        .border_color(rgba(th.accent))
-                        .t_xs(fs)
-                        .text_color(rgba(th.accent_bright))
-                        .truncate()
-                        .child(format!("{buf}_")),
+                        .min_w_0()
+                        .child(self.text_field(
+                            &this,
+                            th,
+                            fs,
+                            Self::FEEDBACK_FIELD,
+                            buf,
+                            true,
+                            "what went wrong, in your own words",
+                        ))
+                        .into_any_element(),
                 )
                 .child(Self::chip(&this, th, fs, "feedback-send", "Open GitHub", false, |v, _| {
                     v.do_feedback_send();
@@ -2810,11 +2803,35 @@ impl Render for FactoryView {
                 .relative()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_2()
+                .p_4()
                 .t_xs(fs)
                 .text_color(rgba(th.text_muted))
-                .child(msg)
+                .child(
+                    div()
+                        .t_sm(fs)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgba(th.accent))
+                        .child("DataFactory"),
+                )
+                .child(
+                    div()
+                        .max_w(rems(34.0))
+                        .text_center()
+                        .child("Build a data program out of machines wired by belts. Stamp machines on the grid, give each one a word, then compile the graph to real code."),
+                )
+                .child(
+                    div()
+                        .max_w(rems(34.0))
+                        .text_center()
+                        .child(msg),
+                )
+                .child(Self::chip(&this, th, fs, "welcome-help", "Getting Started", self.help_open, |v, _| {
+                    v.do_help();
+                }))
                 .into_any_element()
         } else if active_factory {
             stage.into_any_element()
@@ -2872,9 +2889,37 @@ impl Render for FactoryView {
                 .py_1()
                 .t_xs(fs)
                 .font_family(self.font_of(FontSlot::Mono))
-                .child(Self::pane_header(&this, th, fs, "output-close", "Output", |v, _| {
-                    v.do_toggle_output();
-                }))
+                // header: title, then the controls the output pane was missing
+                // (issue #44: no way to get the text out, no way to clear it)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pb_1()
+                        .mb_1()
+                        .border_b_1()
+                        .border_color(rgba(th.border_soft))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .t_xs(fs)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgba(th.text_muted))
+                                .child("Output"),
+                        )
+                        .child(Self::chip(&this, th, fs, "output-copy", "Copy", false, |v, cx| {
+                            v.do_copy_output(cx);
+                        }))
+                        .child(Self::chip(&this, th, fs, "output-clear", "Clear", false, |v, _| {
+                            v.do_clear_output();
+                        }))
+                        .child(Self::chip(&this, th, fs, "output-close", "x", false, |v, _| {
+                            v.do_toggle_output();
+                        })),
+                )
                 .child(
                     // output text wraps inside the panel width and scrolls
                     // instead of being clipped (docs/UI.md "Panels")
@@ -2884,7 +2929,16 @@ impl Render for FactoryView {
                         .min_h_0()
                         .overflow_y_scroll()
                         .text_color(rgba(th.output_text))
-                        .child(self.model.output.clone()),
+                        .when(self.model.output.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_color(rgba(th.text_faint))
+                                    .child("no output yet — Compile puts generated code here, Run puts what the program printed"),
+                            )
+                        })
+                        .when(!self.model.output.is_empty(), |d| {
+                            d.child(self.model.output.clone())
+                        }),
                 )
                 .into_any_element()
         } else {
@@ -3081,11 +3135,9 @@ impl Render for FactoryView {
         let root = bind!(root, SetThemeBase, do_set_theme, ThemeId::Base);
         let root = bind!(root, SetThemePixel, do_set_theme, ThemeId::Pixel);
         let root = bind!(root, SetThemeBlueprint, do_set_theme, ThemeId::Blueprint);
-        let root = bind!(root, NaturalScrollSystem, do_set_natural_scroll, None);
-        let root = bind!(root, NaturalScrollOn, do_set_natural_scroll, Some(true));
-        let root = bind!(root, NaturalScrollOff, do_set_natural_scroll, Some(false));
         let root = bind!(root, SnapToGridOn, do_set_snap, true);
         let root = bind!(root, SnapToGridOff, do_set_snap, false);
+        let root = bind!(root, GettingStarted, do_help);
         let root = bind!(root, About, do_about);
         let root = bind!(root, Feedback, do_feedback);
 
@@ -3158,6 +3210,12 @@ impl Render for FactoryView {
         }
         root
     }
+}
+
+/// How far from a belt's painted centre line a click still counts, in world
+/// units: half the belt plus a ~6px screen tolerance that shrinks as you zoom in.
+fn belt_slack(zoom: f32) -> f32 {
+    BELT_W / 2.0 + 6.0 / zoom.max(0.05)
 }
 
 fn tool_name(t: &Tool) -> String {
@@ -3707,26 +3765,6 @@ impl FactoryView {
             .child(Self::section_label(th, fs, "Theme"))
             .child(Self::row(theme_chips));
 
-        // natural scrolling: system (default) / on / off
-        let scroll_opts: [(Option<bool>, &str); 3] = [
-            (None, "System (default)"),
-            (Some(true), "On"),
-            (Some(false), "Off"),
-        ];
-        let scroll_chips: Vec<AnyElement> = scroll_opts
-            .iter()
-            .map(|(v, label)| {
-                let v = *v;
-                Self::chip(this, th, fs, &format!("set-scroll-{v:?}"), label, self.model.natural_scroll == v, move |vw, _| {
-                    vw.do_set_natural_scroll(v);
-                })
-                .into_any_element()
-            })
-            .collect();
-        body = body
-            .child(Self::section_label(th, fs, "Natural scrolling (stage wheel)"))
-            .child(Self::row(scroll_chips));
-
         // snap to grid: off by default (free placement)
         let snap_chips: Vec<AnyElement> = [(false, "Off (default)"), (true, "On")]
             .iter()
@@ -3792,54 +3830,44 @@ impl FactoryView {
             .into_any_element()]));
         for slot in [FontSlot::Ui, FontSlot::Machine, FontSlot::Mono] {
             let editing = matches!(self.edit_font, Some((s, _)) if s == slot);
-            let shown_raw = if editing {
-                self.edit_font
-                    .as_ref()
-                    .map(|(_, b)| b.clone())
-                    .unwrap_or_default()
-            } else {
-                self.font_of(slot)
+            let key = Self::field_key_font(slot);
+            // not being edited: show the effective family in a read-only box that
+            // opens the editor on click, so the row looks like every other field
+            let editing_buf = match self.edit_font.as_ref() {
+                Some((_, buf)) => Some(buf),
+                None => None,
             };
-            let shown = if editing {
-                format!("{shown_raw}_")
+            let effective = TextField::new(self.font_of(slot));
+            let shown: &TextField = if editing {
+                editing_buf.unwrap_or(&effective)
             } else {
-                shown_raw
+                &effective
             };
             let this_f = this.clone();
-            let fid = format!("font-field-{:?}", slot).to_lowercase();
-            body = body.child(Self::row(vec![
-                // no fixed label width: the row wraps instead of clipping when
-                // the panel is narrowed (docs/UI.md "Panels")
-                div()
-                    .flex_none()
-                    .t_xs(fs)
-                    .text_color(rgba(th.text_dim))
-                    .child(slot.name())
-                    .into_any_element(),
-                div()
-                    .id(ElementId::Name(fid.into()))
-                    .flex_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(rad(th, 0.375))
-                    .bg(rgba(th.chip_bg))
-                    .border_1()
-                    .border_color(if editing { rgba(th.accent) } else { rgba(th.border_strong) })
-                    .t_xs(fs)
-                    .text_color(if editing { rgba(th.accent_bright) } else { rgba(th.text_body) })
+            let field = self.text_field(this, th, fs, &key, shown, editing, "font family");
+            let field = if editing {
+                field.into_any_element()
+            } else {
+                field
                     .cursor_pointer()
-                    .hover(|st| st.bg(rgba(th.hover)))
-                    .truncate()
                     .on_click(move |_, _, cx| {
                         this_f.update(cx, |v, cx| {
                             v.start_edit_font(slot);
                             cx.notify();
                         });
                     })
-                    .child(shown)
-                    .into_any_element(),
-            ]));
+                    .into_any_element()
+            };
+            body = body
+                .child(Self::field_label(th, fs, slot.name()))
+                .child(field);
         }
+        body = body.child(
+            div()
+                .t_xs(fs)
+                .text_color(rgba(th.text_muted))
+                .child("Type a family name, Enter applies, Esc cancels; blank returns to the theme font."),
+        );
 
         // compile target — language mark + full name; the top bar shows the
         // marks alone, so this is where the words live
@@ -3998,47 +4026,20 @@ impl FactoryView {
                 AgentField::Env,
             ] {
                 let active = self.agent_field == Some(field);
-                let value = draft.field(field);
-                let shown = if value.is_empty() {
-                    "—".to_string()
-                } else {
-                    value.to_string()
-                };
-                let shown = if active {
-                    format!("{shown}_")
-                } else {
-                    shown
-                };
+                let key = Self::field_key_agent(field);
                 let this_f = this.clone();
-                body = body.child(
-                    div()
-                        .id(ElementId::Name(format!("agent-field-{}", field.label()).into()))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
-                        .cursor_pointer()
-                        .hover(|st| st.bg(rgba(th.hover)))
-                        .on_click(move |_, _, cx| {
-                            this_f.update(cx, |v, cx| {
-                                v.start_agent_field(field);
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .t_xs(fs)
-                                .text_color(rgba(th.text_muted))
-                                .child(field.label().to_string()),
-                        )
-                        .child(
-                            div()
-                                .t_xs(fs)
-                                .text_color(rgba(th.text_body))
-                                .child(shown),
-                        ),
-                );
+                let value = draft.field(field);
+                let rendered = self.text_field(this, th, fs, &key, value, active, field.hint());
+                // clicking a row focuses that field, exactly like the word field
+                let rendered = rendered.on_click(move |_, _, cx| {
+                    this_f.update(cx, |v, cx| {
+                        v.start_agent_field(field);
+                        cx.notify();
+                    });
+                });
+                body = body
+                    .child(Self::field_label(th, fs, field.label()))
+                    .child(rendered);
             }
             body = body.child(Self::row(vec![
                 Self::chip(this, th, fs, "agent-save", "Save agent", false, |v, _| {
@@ -4196,30 +4197,41 @@ impl FactoryView {
         p.child(body)
     }
 
-    /// The selected node's word as a one-line field: a bordered, recessed box
-    /// that reads as an input, holding the text, its selection highlight and the
-    /// caret. gpui 0.2.2 ships no text input element, so the run is a custom
-    /// element (`WordElement`) and the box supplies the chrome and the mouse
-    /// affordances: I-beam cursor, accent border on hover, click to place the
-    /// caret, drag to select.
-    fn word_field(&self, this: &Entity<Self>, th: &Theme, fs: f32) -> Stateful<Div> {
-        let (text, caret, selection) = match &self.word_edit {
-            Some(e) => (e.text.clone(), e.caret, e.selection()),
-            None => (String::new(), 0, None),
-        };
-        let this_down = this.clone();
-        let this_move = this.clone();
-        let this_up = this.clone();
-        let this_up_out = this.clone();
+    /// The app's ONE text field, rendered (issue #39): every editable surface
+    /// draws this same box — recessed background, one border, I-beam cursor,
+    /// accent border when it holds the keyboard — around the same
+    /// `TextFieldElement`. `key` is the field's id in the shared hit map, `active`
+    /// says whether it owns the keyboard right now.
+    fn text_field(
+        &self,
+        this: &Entity<Self>,
+        th: &Theme,
+        fs: f32,
+        key: &str,
+        field: &TextField,
+        active: bool,
+        placeholder: &str,
+    ) -> Stateful<Div> {
+        let (this_down, this_move, this_up, this_up_out) = (
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+        );
+        let id = key.to_string();
         div()
-            .id(ElementId::Name("word-field".into()))
+            .id(ElementId::Name(format!("field-{key}").into()))
             .w_full()
             .px_1()
             .py_1()
             .rounded(rad(th, 0.125))
             .bg(rgba(th.panel_deep))
             .border_1()
-            .border_color(rgba(th.border_strong))
+            .border_color(if active {
+                rgba(th.accent)
+            } else {
+                rgba(th.border_strong)
+            })
             .hover(|s| s.border_color(rgba(th.accent)))
             .cursor_text()
             .overflow_hidden()
@@ -4227,25 +4239,186 @@ impl FactoryView {
             .text_color(rgba(th.text_word))
             .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
                 let (pos, shift) = (ev.position, ev.modifiers.shift);
-                this_down.update(cx, |v, cx| v.start_word_drag(pos, shift, cx));
+                let id = id.clone();
+                this_down.update(cx, |v, cx| {
+                    v.field_press(&id, pos, shift);
+                    cx.notify();
+                });
             })
             .on_mouse_move(move |ev, _window, cx| {
-                this_move.update(cx, |v, cx| v.drag_word(ev, cx));
+                this_move.update(cx, |v, cx| {
+                    if v.field_drag(ev) {
+                        cx.notify();
+                    }
+                });
             })
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                this_up.update(cx, |v, _| v.word_selecting = false);
+                this_up.update(cx, |v, _| v.field_selecting = None);
             })
             .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                this_up_out.update(cx, |v, _| v.word_selecting = false);
+                this_up_out.update(cx, |v, _| v.field_selecting = None);
             })
-            .child(WordElement {
-                hit: self.word_hit.clone(),
-                text: text.into(),
-                caret,
-                selection,
+            .child(TextFieldElement {
+                hit: self.field_hit(key),
+                text: field.text.clone().into(),
+                caret: field.caret,
+                selection: field.selection(),
+                placeholder: field
+                    .is_empty()
+                    .then(|| SharedString::from(placeholder.to_string())),
                 selection_color: Hsla::from(rgba(th.accent)).opacity(0.4),
                 caret_color: rgba(th.accent_bright).into(),
+                placeholder_color: rgba(th.text_faint).into(),
             })
+    }
+
+    /// Label above a field, so a narrowed panel wraps instead of clipping and
+    /// every field reads the same way (docs/UI.md "Panels").
+    fn field_label(th: &Theme, fs: f32, text: &str) -> Div {
+        div()
+            .t_xs(fs)
+            .text_color(rgba(th.text_dim))
+            .child(text.to_string())
+    }
+
+    /// The selected machine's word: the shared field, focused whenever a node is
+    /// selected (there is no click-to-focus step to lose).
+    fn word_field(&self, this: &Entity<Self>, th: &Theme, fs: f32) -> Stateful<Div> {
+        let active = self.capturing_field().as_deref() == Some(Self::WORD_FIELD);
+        let empty = TextField::new("");
+        let field = self.word_edit.as_ref().map(|(_, f)| f).unwrap_or(&empty);
+        self.text_field(
+            this,
+            th,
+            fs,
+            Self::WORD_FIELD,
+            field,
+            active,
+            "write what this machine does",
+        )
+    }
+
+    /// Help → Getting Started (F1): the in-app beginner guide (issue #37).
+    ///
+    /// A new user reported that they had "no idea what the different stamps are"
+    /// and that Help carried no help at all, so this panel sits where the
+    /// inspector lives, next to the stage, and answers exactly that: what each
+    /// kind does, how to wire and unwire machines, and the gate → compile → run
+    /// path. The kind lines come from `kind_help`/`kind_word_hint` in `model.rs`,
+    /// so the guide cannot drift from the kinds it describes.
+    fn help_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
+        let fs = self.model.font_scale;
+        let th = themes::theme(self.model.theme);
+        let mut panel = div()
+            .id(ElementId::Name("help".into()))
+            .w(rems(self.model.right_panel_w))
+            .h_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .bg(rgba(th.panel_alt))
+            .border_l_1()
+            .border_color(rgba(th.border_soft))
+            .overflow_hidden();
+        panel = panel.child(Self::pane_header(
+            this,
+            th,
+            fs,
+            "help-close",
+            "Getting Started",
+            |v, _| v.do_help(),
+        ));
+        let para = |text: String| -> Div {
+            div()
+                .t_xs(fs)
+                .text_color(rgba(th.text_body))
+                .child(text)
+        };
+        let hint = |text: String| -> Div {
+            div()
+                .t_xs(fs)
+                .text_color(rgba(th.text_muted))
+                .child(text)
+        };
+        let mut body = div()
+            .id(ElementId::Name("help-scroll".into()))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll();
+        body = body
+            .child(Self::section_label(th, fs, "1 · Make a factory"))
+            .child(para(
+                "File → New gives you an empty grid. File → Open… opens a .dfactory factory, or any source file as text — then Convert to Factory asks your main agent to draw the graph for you.".to_string(),
+            ))
+            .child(Self::section_label(th, fs, "2 · Stamp machines"))
+            .child(para(
+                "The stamp group in the top bar places machines: one colored square per kind. Click a kind, then click the grid. Every machine carries a word — its recipe — and the Inspector asks for it: select the machine and type.".to_string(),
+            ));
+        for kind in [
+            NodeKind::Source,
+            NodeKind::Filter,
+            NodeKind::Transform,
+            NodeKind::Ai,
+            NodeKind::Sink,
+        ] {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(5.0))
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(if th.pixel { px(0.0) } else { px(2.0) })
+                            .bg(rgba(th.kind_color(&kind))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .t_xs(fs)
+                            .text_color(rgba(th.text_body))
+                            .child(kind_help(&kind)),
+                    ),
+            );
+            body = body.child(hint(format!("e.g. \"{}\"", kind_word_hint(&kind))));
+        }
+        body = body
+            .child(Self::section_label(th, fs, "3 · Wire them with belts"))
+            .child(para(
+                "Pick the Connect tool, click a machine's right-hand port, then the next machine's left-hand port. To separate two machines that are already wired, click the pair again — or click the belt itself with Connect, or with the Delete tool. Separating never deletes the machines.".to_string(),
+            ))
+            .child(Self::section_label(th, fs, "4 · Fulfil an AI node"))
+            .child(para(
+                "An AI node shows BLOCKED until an agent writes it. Select it and use the Inspector's \"Gate for <target>\" chip (or Factory → Gate Selected Machine): the agent produces code, the node's tests run outside the agent, and only a pass freezes it.".to_string(),
+            ))
+            .child(Self::section_label(th, fs, "5 · Compile and run"))
+            .child(para(
+                "Choose a target in the top bar, then Compile: the graph becomes real code in the Output panel. Run executes it (saving first). Copy takes the whole output to the clipboard, Clear empties it.".to_string(),
+            ))
+            .child(Self::section_label(th, fs, "6 · Files"))
+            .child(para(
+                "The .dfactory file is the program: machines, words, belts, frozen records. Where you put them on screen is not — that lives in a <file>.view.json sidecar you can delete at any time.".to_string(),
+            ))
+            .child(Self::section_label(th, fs, "7 · Where things are"))
+            .child(hint(
+                "Shortcuts are in the menu bar; the status bar reports what just happened. docs/UI.md is the design doctrine, docs/FORMAT.md the file format, docs/PLAN.md the roadmap. Help → Send Feedback opens a pre-filled issue if something is missing.".to_string(),
+            ))
+            .child(Self::row(vec![
+                Self::chip(this, th, fs, "help-done", "Got it", false, |v, _| v.do_help())
+                    .into_any_element(),
+                Self::chip(this, th, fs, "help-feedback", "Send Feedback", false, |v, _| {
+                    v.do_feedback();
+                })
+                .into_any_element(),
+            ]));
+        panel.child(body)
     }
 
     fn inspector_panel(&self, this: &Entity<Self>) -> Stateful<Div> {
@@ -4290,13 +4463,27 @@ impl FactoryView {
                                 .text_color(rgba(th.accent))
                                 .child(format!("{} ({})", id, kind_label(&node.kind))),
                         )
+                        // what this kind does, from the same text the guide uses
+                        // (issue #37: "no idea what the different stamps are")
                         .child(
                             div()
                                 .t_xs(fs)
                                 .text_color(rgba(th.text_dim))
-                                .child("word:"),
+                                .child(kind_help(&node.kind)),
+                        )
+                        .child(
+                            div()
+                                .t_xs(fs)
+                                .text_color(rgba(th.text_dim))
+                                .child("word (what this machine does):"),
                         )
                         .child(self.word_field(this, th, fs))
+                        .child(
+                            div()
+                                .t_xs(fs)
+                                .text_color(rgba(th.text_faint))
+                                .child(format!("e.g. \"{}\"", kind_word_hint(&node.kind))),
+                        )
                         .child(
                             div()
                                 .t_xs(fs)
@@ -4376,276 +4563,15 @@ impl FactoryView {
     }
 }
 
-/// The word field's text run: one shaped line, its selection highlight and the
-/// caret. gpui 0.2.2 has no text input element, so this is the smallest one that
-/// behaves like a field — it takes the inherited text style (family, size, color)
-/// from the box around it, and parks its shaped line, bounds and horizontal
-/// scroll on the view so a click can be mapped back to a caret offset (see
-/// `FactoryView::word_caret_at`). Edits themselves stay in `FactoryView`, driven
-/// by `on_key` and the box's mouse handlers.
-struct WordElement {
-    hit: Rc<RefCell<WordHit>>,
-    text: SharedString,
-    caret: usize,
-    /// Selected byte range, sorted (start < end) or `None` for a bare caret.
-    selection: Option<(usize, usize)>,
-    selection_color: Hsla,
-    caret_color: Hsla,
-}
-
-/// What the paint pass needs: the shaped line plus the quads to draw behind and
-/// over it. `scroll` is how far the text is shifted left to keep the caret in
-/// view on a word wider than the field.
-struct WordPrepaint {
-    line: ShapedLine,
-    scroll: Pixels,
-    selection: Option<PaintQuad>,
-    caret: Option<PaintQuad>,
-}
-
-impl IntoElement for WordElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for WordElement {
-    type RequestLayoutState = ();
-    type PrepaintState = WordPrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        // one line, as wide as the field: the box owns width and padding
-        let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut (),
-        window: &mut Window,
-        _cx: &mut App,
-    ) -> WordPrepaint {
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        // a word carrying a newline would panic the single-line shaper; one
-        // byte-for-byte replacement keeps the caret offsets valid
-        let text = self.text.replace(['\n', '\r'], " ");
-        let run = TextRun {
-            len: text.len(),
-            font: style.font(),
-            color: style.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window
-            .text_system()
-            .shape_line(text.into(), font_size, &[run], None);
-        // keep the caret visible on a word wider than the field
-        let caret_x = line.x_for_index(self.caret);
-        let scroll = if caret_x > bounds.size.width {
-            caret_x - bounds.size.width
-        } else {
-            px(0.0)
-        };
-        let (top, bottom) = (bounds.top(), bounds.bottom());
-        let (selection, caret) = match self.selection {
-            Some((a, b)) => (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(a) - scroll, top),
-                        point(bounds.left() + line.x_for_index(b) - scroll, bottom),
-                    ),
-                    self.selection_color,
-                )),
-                None,
-            ),
-            None => (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + caret_x - scroll, top),
-                        size(px(1.5), bottom - top),
-                    ),
-                    self.caret_color,
-                )),
-            ),
-        };
-        WordPrepaint {
-            line,
-            scroll,
-            selection,
-            caret,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut (),
-        prepaint: &mut WordPrepaint,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(quad) = prepaint.selection.take() {
-            window.paint_quad(quad);
-        }
-        let origin = point(bounds.left() - prepaint.scroll, bounds.top());
-        let _ = prepaint.line.paint(origin, bounds.size.height, window, cx);
-        if let Some(quad) = prepaint.caret.take() {
-            window.paint_quad(quad);
-        }
-        let mut hit = self.hit.borrow_mut();
-        hit.bounds = Some(bounds);
-        hit.line = Some(prepaint.line.clone());
-        hit.scroll = prepaint.scroll;
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        clamp_boundary, menu_follow_hover, parse_env, split_words, typed_char, AgentDraft, WordEdit,
-    };
-    use gpui::{Keystroke, Modifiers};
+    use super::{menu_follow_hover, parse_env, split_words, AgentDraft};
+    use crate::textfield::TextField;
 
-    fn keystroke(key: &str, key_char: Option<&str>) -> Keystroke {
-        Keystroke {
-            modifiers: Modifiers::default(),
-            key: key.to_string(),
-            key_char: key_char.map(|s| s.to_string()),
-        }
-    }
-
-    /// The space bar reaches the app as the immutable key "space" with no
-    /// `key_char` (gpui 0.2.2, Windows), which used to type nothing at all.
-    #[test]
-    fn space_types_a_space_character() {
-        assert_eq!(typed_char(&keystroke("space", None)), Some(' '));
-        assert_eq!(typed_char(&keystroke("space", Some(" "))), Some(' '));
-        assert_eq!(typed_char(&keystroke("a", Some("a"))), Some('a'));
-        // discrete keys and IME payloads type nothing
-        assert_eq!(typed_char(&keystroke("left", None)), None);
-        assert_eq!(typed_char(&keystroke("backspace", None)), None);
-        assert_eq!(typed_char(&keystroke("enter", None)), None);
-        assert_eq!(typed_char(&keystroke("x", Some("xy"))), None);
-    }
-
-    fn word(text: &str) -> WordEdit {
-        WordEdit::at_end("n1".to_string(), text.to_string())
-    }
-
-    /// A fresh buffer puts the caret at the end and selects nothing, so typing
-    /// still appends like it did before the field had a caret.
-    #[test]
-    fn a_fresh_word_buffer_appends() {
-        let mut w = word("read rows");
-        assert_eq!((w.caret, w.anchor), (9, 9));
-        assert_eq!(w.selection(), None);
-        w.insert('!');
-        assert_eq!(w.text, "read rows!");
-        assert_eq!(w.caret, 10);
-    }
-
-    #[test]
-    fn typing_replaces_the_selection() {
-        let mut w = word("read rows");
-        w.move_to(0, false);
-        w.move_to(4, true);
-        assert_eq!(w.selection(), Some((0, 4)));
-        w.insert('w');
-        assert_eq!(w.text, "w rows");
-        assert_eq!((w.caret, w.anchor), (1, 1));
-    }
-
-    #[test]
-    fn backspace_deletes_the_selection_or_the_previous_char() {
-        let mut w = word("abc");
-        w.backspace();
-        assert_eq!((w.text.as_str(), w.caret), ("ab", 2));
-        w.backspace();
-        w.backspace();
-        assert_eq!((w.text.as_str(), w.caret), ("", 0));
-        // nothing left to delete: a no-op, not a panic or an underflow
-        w.backspace();
-        assert_eq!(w.text, "");
-
-        let mut w = word("abcdef");
-        w.move_to(2, false);
-        w.move_to(5, true);
-        w.backspace();
-        assert_eq!(w.text, "abf");
-        assert_eq!(w.caret, 2);
-    }
-
-    #[test]
-    fn arrows_move_the_caret_and_shift_extends_it() {
-        let mut w = word("abc");
-        w.move_step(-1, false);
-        assert_eq!(w.caret, 2);
-        w.move_step(1, false);
-        assert_eq!(w.caret, 3);
-        // at the end: no further movement
-        w.move_step(1, false);
-        assert_eq!(w.caret, 3);
-        // shift+left selects the character it crossed
-        w.move_step(-1, true);
-        assert_eq!(w.selection(), Some((2, 3)));
-        w.move_step(-1, true);
-        assert_eq!(w.selection(), Some((1, 3)));
-        // a plain arrow collapses the selection to the edge of travel
-        w.move_step(1, false);
-        assert_eq!((w.caret, w.anchor), (3, 3));
-        assert_eq!(w.selection(), None);
-    }
-
-    #[test]
-    fn home_end_and_select_all() {
-        let mut w = word("read rows");
-        w.move_to(0, false);
-        assert_eq!(w.caret, 0);
-        w.select_all();
-        assert_eq!(w.selection(), Some((0, 9)));
-        w.insert('x');
-        assert_eq!(w.text, "x");
-    }
-
-    /// Offsets from the pointer can land mid-glyph or past the text; they are
-    /// snapped onto a char boundary inside the word.
-    #[test]
-    fn caret_offsets_are_clamped_to_the_text() {
-        assert_eq!(clamp_boundary("abc", 99), 3);
-        assert_eq!(clamp_boundary("abc", 1), 1);
-        // "é" is two bytes: an offset inside it snaps back to its start
-        assert_eq!(clamp_boundary("aéb", 2), 1);
-        let mut w = word("é");
-        w.move_to(usize::MAX, false);
-        assert_eq!(w.caret, 2);
-        w.move_step(-1, false);
-        assert_eq!(w.caret, 0);
+    /// Every field in the app is the same field (`textfield.rs` owns typing,
+    /// carets and selection), so a draft only has to hold its own values.
+    fn field(text: &str) -> TextField {
+        TextField::new(text)
     }
 
     /// With no dropdown open, hovering a menu button must not open one.
@@ -4703,11 +4629,11 @@ mod tests {
         // "Add custom agent" must produce what the legacy single-agent JSON
         // described: command + args + env (plus an id to key it by).
         let draft = AgentDraft {
-            id: "  mine ".to_string(),
-            name: String::new(),
-            command: " opencode ".to_string(),
-            args: "acp --log=info".to_string(),
-            env: "K=V".to_string(),
+            id: field("  mine "),
+            name: field(""),
+            command: field(" opencode "),
+            args: field("acp --log=info"),
+            env: field("K=V"),
         };
         let (id, entry) = draft.entry().unwrap();
         assert_eq!(id, "mine");
@@ -4719,16 +4645,16 @@ mod tests {
         // id and command are required
         assert!(AgentDraft::default().entry().is_err());
         assert!(AgentDraft {
-            id: "x".to_string(),
+            id: field("x"),
             ..Default::default()
         }
         .entry()
         .is_err());
         // a draft with a broken env line is rejected, not silently dropped
         assert!(AgentDraft {
-            id: "x".to_string(),
-            command: "y".to_string(),
-            env: "BROKEN".to_string(),
+            id: field("x"),
+            command: field("y"),
+            env: field("BROKEN"),
             ..Default::default()
         }
         .entry()

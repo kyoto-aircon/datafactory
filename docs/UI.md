@@ -23,6 +23,7 @@ the same change (no drift). Visual reference: `prototype/index.html` (frozen).
 | `app/src/actions.rs` | `actions!` + one `MenuSpec` list shared by both menu front-ends, plus the keymap. Unit-tested (structure, unique actions, keystroke strings parse, no plain-letter bindings) |
 | `app/src/model.rs` | `EditorModel` (factory doc) + `Workspace`/`Doc`/`TextDoc`/`scan_tree` — pure logic, **no gpui types**, unit-tested headless. All graph mutations via `datafactory-format`; compile via `datafactory-compilers`; run via `datafactory-cli::run_command`; agent calls via `datafactory-backend` |
 | `app/src/theme.rs` | Themes as **pure data** (color tokens + style flags, no gpui types), unit-tested headless. `theme(id) -> &'static Theme`; `ThemeId` is serde-serializable for the app-global `config.json` |
+| `app/src/textfield.rs` | **The app's one text field** (see "Text field"): pure `TextField` state (text + caret + selection anchor, byte-safe), `FieldKey`/`typed_char` keystroke translation, and the gpui `TextFieldElement` renderer with `FieldHit` click-to-caret. The state half has no gpui types and is unit-tested headless |
 | `app/src/ui.rs` | `FactoryView` (gpui `Render`): custom titlebar (topmost row) / single top bar (menus + chips) / main row (tree \| stage \| right panel, with drag splitters) / output panel / status bar. Every pane has a header with an `x` close control and is resizable by its splitter (see "Panels"). Every color comes from `theme.rs` — no hardcoded `rgb(0x…)` |
 | `app/src/titlebar.rs` | Custom titlebar (see "Titlebar"): app name + active doc left, minimize/maximize/close right, per-OS drag. Colors from `theme.rs` only; glyphs drawn in code on a canvas (no emoji, no new assets) |
 | `app/src/feedback.rs` | Send Feedback (see "Menus & settings"): pure, unit-tested GitHub "new issue" URL builder (percent-encoding, length caps, label) plus the browser shell-out (`cmd /C start` / `open` / `xdg-open`). No auth, nothing stored |
@@ -245,16 +246,16 @@ What we ship:
 - **Settings:** an in-window panel that replaces the inspector (not a modal),
   opened from Edit → Settings… (secondary-,), the Settings chip in the top bar, or Help →
   About. Holds: theme, UI scale stepper, font-size stepper, font pickers +
-  "Theme fonts" switch, natural scrolling, compile target,
+  "Theme fonts" switch, compile target,
   snap-to-grid, tab bar / project tree toggles,
   the **Agents** list (set-main / remove / add custom / install from the ACP
   registry; app-global `agents.json`, never the graph or sidecar), About block. **No panel section** — pane
   visibility and Reset Stage View are View-menu commands, not preferences (see
   "Panels"). Persisted per factory in
-  the sidecar (`ui_scale`, `font_scale`, `theme_fonts`, `ui_font`,
-  `machine_font`, `mono_font`, `natural_scroll`, `snap_to_grid`, `show_output`,
-  `show_inspector`, `right_panel_w`, `output_h`); the theme is app-global
-  instead (`config.json`, see "Themes"); whether the panel is open, the
+  the sidecar (`theme_fonts`, `ui_font`, `machine_font`, `mono_font`,
+  `snap_to_grid`, `show_output`, `show_inspector`, `right_panel_w`, `output_h`);
+  the theme, `ui_scale` and `font_scale` are app-global instead (`config.json`,
+  see "Themes" and "Conventions"); whether the panel is open, the
   tab bar/tree toggles, the tree width, and the font-editing buffer are session
   state. The **agent set is app-global** (`agents.json` in the app data dir), not
   per-factory and not in the sidecar. The `Settings` + Close header is pinned;
@@ -298,10 +299,10 @@ What we ship:
   auth, no OAuth, no token, no HTTP client. Opening the page reuses the Updates
   shell-out pattern (`app/src/feedback.rs`: `cmd /C start` on Windows, `open` on
   macOS, `xdg-open` elsewhere), so no new dependency. The message is collected in
-  an inline strip (the tab-close / update-confirm pattern, never a modal) that
-  reuses the Settings font-field keystroke editing — gpui 0.2.2 has no text
-  input, so it is a typing buffer with a `_` caret, not a text field: Enter opens
-  the form, Esc cancels, the strip's chips do the same. The body carries the typed
+  an inline strip (the tab-close / update-confirm pattern, never a modal) whose
+  message is the app's one text field (`text_field` under the `feedback` id, see
+  "Text field"): a real caret, selection and click-to-place, Enter opens the form,
+  Esc cancels, the strip's chips do the same. The body carries the typed
   message plus the context a maintainer asks for anyway: app version (+ short
   commit), OS/arch, and the capped tail of the app log (the log file NAME only,
   never the absolute path with the account name). Every value is percent-encoded
@@ -319,28 +320,54 @@ What we ship:
   Blueprint.
 - **UI scale / font size live only in Settings** (never as top-bar chips): the UI
   scale stepper drives `ui_scale` (window rem size — scales all chrome), and the
-  font-size stepper drives `font_scale` (sidecar, default 1.0, ×1.25 steps clamped
-  50%–250%), which multiplies the rem-based text sizes at every text site in
-  `ui.rs`. The View menu keeps UI Zoom In/Out/Reset + the keybinds.
+  font-size stepper drives `font_scale` (×1.25 steps clamped 50%–250%), which
+  multiplies the rem-based text sizes at every text site in `ui.rs`. Both are
+  **app-global** (`config.json`, beside `theme`) instead of per-document sidecar
+  keys — a support case (issue #42) had a user set 150% on one tab and then
+  restart into 100% on the next file, because scale is the user's eyesight, not a
+  property of a graph. Absent keys load at 1.0 and a hand-edited absurd value is
+  clamped on load. `FactoryView::sync_globals` mirrors them from the config into
+  the model on start and after every change. The View menu keeps UI Zoom
+  In/Out/Reset + the keybinds.
 - **Fonts:** themes declare per-slot font families (`ui` / `machine` / `mono`,
-  see "Themes"). Settings has one click-to-edit text field per slot (click, type
-  the family name, Enter applies, Esc cancels — gpui 0.2.2 has no input widget, so
-  this uses the same lite keystroke editing as node words) plus a **Theme fonts**
+  see "Themes"). Settings has one text field per slot (click, type the family
+  name, Enter applies, Esc cancels — the same `text_field` as every other field in
+  the app, see "Text field") plus a **Theme fonts**
   ON/OFF switch (sidecar `theme_fonts`, default ON). ON = theme-declared fonts are
   used; OFF = the user-chosen fonts take precedence for all slots (theme font as
   fallback). Applied via `.font_family()` on the root (ui), machine label/word
   (machine), and the output panel / text pane (mono).
 
-- **Natural scrolling** is a tri-state setting: `system` (the default), `on`, `off`.
-  It inverts the stage wheel-zoom direction (traditional: scroll up = zoom in;
-  natural: scroll up = zoom out, matching the OS "natural" scroll direction).
-  `system` resolves at runtime: on macOS it reads the OS preference
-  (`defaults read -g com.apple.swipescrolldirection`, absent key = macOS default =
-  natural on); on Windows/Linux there is no user-facing wheel-direction preference,
-  so system = off (traditional). Persisted in the sidecar as `natural_scroll`
-  (`null` = system); Settings panel only (the "Natural scrolling (stage wheel)"
-  chips) — the preference has no View-menu entry and no keybind, since it is a
-  preference, not a view command (plain keys type into words).
+- **The stage wheel means one thing: up = zoom in** (issue #41). There is no
+  "natural scrolling" setting any more. A stage has no scrollable content, so
+  inverting the wheel bought nothing and cost predictability: a setting three
+  levels deep changed what the most-used gesture in the app did, in the opposite
+  direction from every map, canvas, and CAD tool. `model::wheel_zoom(zoom,
+  delta_y)` is now the one place the direction is decided (negative `delta_y` =
+  wheel up = zoom in), anchored at the cursor and clamped 30%–250%. Removed with
+  it: the `NaturalScrollOn/Off/System` actions and their menu/status entries, the
+  Settings chips, the sidecar `natural_scroll` key, and the macOS
+  `defaults read -g com.apple.swipescrolldirection` probe (the app no longer
+  shells out at startup).
+- **The output panel copies and clears, and does not pretend to be selectable**
+  (issue #44). gpui 0.2.2 has no selectable text — no `selectable()`, no selection
+  range on `StyledText` — and the only clipboard write is
+  `write_to_clipboard(ClipboardItem::new_string(..))` of a whole string. So the
+  pane header carries **Copy** (the whole output to the clipboard: the actual use
+  case is reading one compile error and pasting it somewhere) and **Clear**
+  (empties the buffer), and the empty state says what will appear there, so a
+  cleared panel is not a dead panel. Drag-selecting part of the output is not
+  offered rather than faked; that is a documented v1 limitation, lifted when gpui
+  grows selectable text.
+- **Help actually helps** (issue #37). Help → Getting Started (F1, plus a
+  "Getting Started" chip on the welcome screen) toggles `help_open`, which puts a
+  scrolling guide in the right panel — same slot as the inspector, priority
+  settings > help > inspector: what File → New gives you, what each of the five
+  stamp kinds does (with an example word, from `kind_help`/`kind_word_hint` in
+  `model.rs`, so the guide cannot drift from the kinds), how to wire and unwire
+  belts, how an AI node is gated, compile/run, and where the docs live. The
+  inspector shows the same kind help plus a word hint for the selected machine,
+  so the answer to "what is this thing?" is always one click away from the thing.
 
 ## Panels (resize, close, reopen)
 
@@ -351,7 +378,7 @@ holds preferences only).
 | Pane | Splitter (drag) | Size field | Default | Clamp | Persisted |
 |---|---|---|---|---|---|
 | Project tree (left) | its right edge, left/right | `Workspace.tree_w` | 13.0 rem | 8–30 rem | session only |
-| Right panel (settings / inspector) | its left edge, left/right | `EditorModel.right_panel_w` | 18.75 rem | 12–40 rem | sidecar |
+| Right panel (settings / help / inspector) | its left edge, left/right | `EditorModel.right_panel_w` | 18.75 rem | 12–40 rem | sidecar |
 | Output panel (bottom) | its top edge, up/down | `EditorModel.output_h` | 11.25 rem | 4–30 rem | sidecar |
 
 - **Splitters** are 5px `rems(0.3125)` bands on the pane edge — invisible at
@@ -370,6 +397,10 @@ holds preferences only).
   entry point stays in sync (menu, chip, and pane `x` cannot drift). Panes come back from the View menu (Toggle Output
   Panel / Toggle Inspector / Project Tree / Tab Bar); the settings pane comes
   back from Edit → Settings… or the Settings chip.
+- **One right panel, three tenants, one priority order:** settings > help >
+  inspector. Opening Settings or Help replaces what is in the slot instead of
+  stacking a fourth column, and closing it falls back to the inspector rather than
+  to an empty box, so the panel's `x` always has somewhere to go back to.
 - **Content autosizes to the pane** instead of clipping: settings rows
   `flex_wrap`, inspector and output text wrap inside the pane width and scroll
   vertically, tree rows ellipsize (`.truncate()`). No fixed inner `rem` widths
@@ -431,9 +462,10 @@ theme re-skins the same token list in `app/src/theme.rs`.
 | machine colors | source `#5d8a46`, filter `#a08a2e`, transform `#b06a1a`, ai `#7a4fa0`, sink `#3e6a7a` |
 | belt | `#e6a23c`, 6 world units thick, constant width; centerline = cubic bezier with horizontal handles |
 | radius | 8px tiles / 6px chips |
-| type | system-ui; machine kind label 9px bold × stage zoom (clamped 6–15px), machine word 8px × zoom (clamped 5–13px) — node text scales WITH the tile; UI 11–13px × `font_scale` (Settings) |
+| type | system-ui; machine kind label 9px bold × stage zoom, machine word 8px × zoom — tile text scales exactly with the tile, unclamped in both directions, so the letters a word needs at one zoom are the letters it gets at every zoom (issue #38); UI 11–13px × `font_scale` (Settings) |
 
-Geometry (world units, `model.rs` constants): grid cell 120×88, machine 76×52,
+Geometry (world units, `model.rs` constants): grid cell **120×120** — square, so
+one cell is one tile however the window is shaped (issue #40) — machine 76×52,
 port dot r=10 on left/right edge centers. The grid is drawn at cell **corners**
 (lines + uniform dots in every theme — all at the same intersections, so
 what you see is exactly what snap uses). Line spacing is adaptive: when a cell
@@ -442,8 +474,10 @@ never turns to mush at low zoom (`grid_step`). In the pixel theme a faint
 hairline grid is drawn under the dots, so the grid structure stays visible.
 **Snapping is optional and OFF by default** (`snap_to_grid` in the sidecar):
 with it off, machines drop exactly where released (stamping centers on the
-cursor); with it on, positions snap to cell corners — live while dragging, not
-just on release — and the hovered target cell is outlined in accent color.
+cursor); with it on, a machine's CENTRE snaps to the CENTRE of a cell — live
+while dragging, not just on release — because the grid's promise is "it sits in
+that cell", and a machine pinned to a cell corner straddles four of them at once
+(issue #40). The hovered target cell is outlined in accent color.
 
 Component inventory (all in `app/src/ui.rs`):
 
@@ -457,40 +491,55 @@ Component inventory (all in `app/src/ui.rs`):
 | cell highlight | stroked accent quad over the hovered cell, only when snap is on | stage overlay |
 | pane header | one row: pane title left (muted bold, truncates), `x` `chip` right; hairline `border_soft` under it | tree, settings, inspector, output panes |
 | splitter | 5px `rems(0.3125)` pane-edge band, `th.bg` at rest / `th.accent` on hover, resize cursor; mouse-down starts the root-level resize drag | tree \| stage, stage \| right panel, main row \| output |
+| text field | ONE component (`app/src/textfield.rs`): 1px border, radius 6px (base) / square (pixel), muted placeholder when empty, caret + selection band in accent, click-to-caret via `FieldHit` | every editable string: node word, run input, feedback message, the three font-family pickers, agent draft |
 
 ## Conventions
 
 Interactions (mirror the prototype):
 
 - Stamp: pick a machine tool in the top bar, click empty grid (centers on the
-  cursor; snaps to the cell only if snap is on). **One-shot:** the tool returns to
+  cursor; with snap on it centers in the clicked cell, not on that cell's top-left
+  corner). **One-shot:** the tool returns to
   Select after stamping, so you can immediately select/move/type. Clicking an
   existing machine while stamping selects it and also returns to Select.
 - Wire: Connect tool → click out-port (or machine) → click in-port. **One-shot:**
   returns to Select after a successful wire (stays in Connect if the wire fails).
+- **Unwire (issue #43):** a belt is a graph edge, and every edge has a way back.
+  Three of them, all on the stage, none needing a hidden menu: (1) Connect tool,
+  click the same out-port then the same in-port again — a wire that already
+  exists separates instead of reporting "already connected"; (2) Connect tool,
+  click the painted belt itself; (3) Delete tool, click the painted belt. The
+  click tolerance is `belt_slack(zoom)` — half the belt plus a ~6px screen
+  distance — so a thin belt stays clickable when zoomed out and does not become a
+  hair-trigger when zoomed in. Cutting a belt never deletes either machine, and
+  the format layer owns the operation (`Graph::disconnect`), not the view.
 - Select: click machine. Move: drag machine (snaps live while dragging when snap
   is on, free placement when off — the default). Pan: drag empty space.
 - Delete is a **mode**: it stays active for deleting several machines; Esc or the
   Select chip exits it.
-- Zoom: wheel, anchored at cursor, clamp 30%–250% (direction follows the natural
-  scrolling setting).
-- Delete: Delete tool + click, or Del key with selection. Esc cancels tool/selection.
-- Typing: in a factory doc, with a node selected, the inspector's **word field**
-  takes the keystrokes — it is a real one-line field (caret, click/drag selection,
-  arrows/Home/End, Shift extends, Ctrl/Cmd+A selects all), so text is inserted at
-  the caret instead of only appended and Backspace deletes the selection or the
-  char before it. With no node selected, keystrokes edit the run input. In a text
-  doc, keystrokes append to the buffer and Backspace deletes the last char (still
-  no cursor model there). Del deletes the selected node.
+- Zoom: wheel **up = zoom in, always** (issue #41: no direction setting, no
+  per-OS detection), anchored at the cursor, clamp 30%–250%.
+- Delete: Delete tool + click (on a belt, it cuts the belt instead — issue #43),
+  or Del key with selection. Esc cancels tool/selection.
+- Typing: every editable string is the same field (`app/src/textfield.rs`, see
+  "Text field") — caret, click/drag selection, arrows/Home/End, Shift extends,
+  Ctrl/Cmd+A selects all — so text is inserted at the caret instead of only
+  appended, and Backspace deletes the selection or the char before it. In a
+  factory doc, with a node selected, the inspector's **word field** takes the
+  keystrokes; with no node selected, the run input does. In a text doc, keystrokes
+  append to the buffer and Backspace deletes the last char (still no cursor model
+  there — it is a document view, not a field). Del deletes the selected node.
 - UI scale (chrome only): **Settings panel only** (`UI −` / `<pct>` / `UI +`), or
   Ctrl+= / Ctrl+- / Ctrl+0 (the View menu shows the same entries). Steps of ×1.25, clamped 50%–250%. Applied as the
   gpui window rem size — every gpui shorthand (`px_*`, `p_*`, `gap_*`,
   `text_*`, radius) is rem-based, so the whole chrome scales like zooming a
   web page. The stage is NOT affected: machine tiles, belts, grid stay in
-  world px and keep their own wheel zoom. `ui_scale` persists per factory in
-  the view sidecar (old sidecars default to 1.0). Top bar wraps at high scale.
+  world px and keep their own wheel zoom. `ui_scale` is **app-global**
+  (`config.json`), so it survives a restart and applies to every document
+  (issue #42); a stale sidecar key is ignored. Top bar wraps at high scale.
 - Font size (all text): **Settings panel only** (`font_scale`, ×1.25 steps
-  clamped 50%–250%, persisted in the sidecar, default 1.0). Applied by
+  clamped 50%–250%, **app-global** in `config.json` beside `ui_scale` — the same
+  restart bug as issue #42 — default 1.0). Applied by
   multiplying the rem-based text sizes at every text site in `ui.rs`
   (`text_xs` → 0.75rem×fs, `text_sm` → 0.875rem×fs, px text sizes ×fs) — the window
   rem stays `REM_BASE × ui_scale`, so `font_scale` scales text WITHOUT scaling
@@ -525,6 +574,35 @@ Rules:
   clipping at high UI scale.
   Dropdown items show their keystroke right-aligned. Factory-only chips
   (Validate…Delete, targets, Output) hide while a text document is active.
+
+## Text field (one field, everywhere)
+
+Issue #39: "every text field looks and behaves differently". It did — four
+hand-rolled keystroke buffers (node word, feedback strip, three font pickers and
+the agent draft), each with its own caret, its own selection rules, and its own
+idea of what Enter meant. There is now one, `app/src/textfield.rs`, and every
+editable string in the app uses it:
+
+- **`TextField`** — the pure state: `text`, `caret`, `anchor`. Byte-safe caret
+  movement over UTF-8 (`clamp_boundary`, never splits a multi-byte char),
+  `insert`/`backspace`/`replace_selection`, `move_to`/`move_step` (arrows,
+  Home/End, Shift-extend), `select_all`, `selection`. No gpui types, so it is
+  unit-tested headless.
+- **`FieldKey` + `typed_char`** — the one keystroke translation:
+  `Edited` / `Submit` / `Cancel` / `Ignored`. `ui.rs` has exactly one `on_key`
+  path (`capturing_field()` → `field_mut(key)` → `TextField::on_key`), so a field
+  that is capturing keystrokes always wins over the document and no call site
+  re-derives "was that Enter?".
+- **`TextFieldElement` + `FieldHit`** — the one renderer: shapes the line,
+  paints the selection band and caret, keeps the caret in view on a long value,
+  and parks its bounds + shaped line so `FieldHit::index_at(position)` maps a
+  click back to a byte offset (click-to-place-caret, drag-to-select).
+- **One builder** — `ui.rs::text_field(...)` draws every field and
+  `field_label(...)` labels every one, with stable ids (`word`, `feedback`,
+  `font-<slot>`, `agent-<label>`) so caret state survives a repaint.
+- **Policy stays with the host.** Enter's meaning belongs to the screen (commit
+  the word, advance to the next agent field, send feedback, apply a font), not to
+  the field.
 
 ## Workspace (files, folders, tabs)
 
@@ -1047,3 +1125,98 @@ sidebar.
   shows "no <target> recipe" plus the "Gate for <target>" chip. Compile stays a pure
   function of the graph — the split is unchanged, only the reporting is. Bringing gate
   into the GUI is a separate decision (logged above).
+
+- 2026-12-05 — **Output: Copy, Clear, and an honest limit** (issue #44: "the text
+  in the output box can't be selected, copied, or cleared"). Half of that is a
+  toolkit limit, not an oversight: gpui 0.2.2 has no selectable text — no
+  `selectable()`, no selection range on `StyledText` — and the only clipboard
+  write it exposes is `write_to_clipboard(ClipboardItem::new_string(..))` of a
+  whole string. Partial-selection copy therefore cannot be implemented in this
+  version at all, so it is not faked: the output header gained **Copy** (whole
+  output → clipboard, which is what the real task is — read one compile error,
+  paste it somewhere) and **Clear** (empties the buffer), and the empty state now
+  says where output comes from, so a cleared panel is not a dead panel. Recorded
+  as a v1 limitation here and in the PR; selectable text lands when gpui ships it.
+
+- 2026-12-05 — **Belts can be cut** (issue #43: "I cannot disconnect nodes once
+  connected"). Once two machines were wired there was no gesture that separated
+  them — Connect refused with "already connected", Delete only hit machines — and
+  the format layer had no edge-removal entry point either, so the fix could not
+  live in a click handler. `Graph::disconnect(from, to)` and
+  `Graph::remove_node(id)` are now format operations (unit-tested: the belt goes,
+  the machines stay), `df disconnect <file> <from> <to>` exposes the former in the
+  CLI, and `EditorModel::{disconnect, delete_belt_at}` over the pure
+  `hit_belt`/`point_seg_dist` in `model.rs` give the stage three always-available
+  gestures: Connect on an already-wired pair (the same click that would have
+  re-connected it separates it), Connect on the painted belt, and Delete on the
+  painted belt. Tolerance is `belt_slack(zoom)` — half the belt plus ~6px of screen
+  distance — so a thin belt stays clickable zoomed out without becoming a
+  hair-trigger zoomed in.
+
+- 2026-12-05 — **UI scale and font size are app-global** (issue #42: "UI scale is
+  per tab and resets when I restart"). Both lived in the per-document
+  `<file>.view.json` sidecar, so every tab had its own zoom and a new document
+  snapped back to 100%. How large the interface is has nothing to do with which
+  graph is open — it is one pair of eyes — so `updates::AppConfig` (`config.json`)
+  now owns `ui_scale` and `font_scale` beside `theme`: serde defaults of 1.0 (an
+  older config loads clean), clamped on load against `MIN_UI_SCALE`/`MAX_UI_SCALE`
+  so a hand-edited 99.0 cannot brick the window, and mirrored into the view by
+  `FactoryView::sync_globals()` on start and after every change. The sidecar keys
+  are dropped; nothing else in the sidecar moved.
+
+- 2026-12-05 — **The stage wheel has one direction** (issue #41: "remove the
+  natural scrolling setting; wheel up should mean zoom in"). Deleted rather than
+  re-defaulted: the tri-state `system`/`on`/`off` sidecar key, the
+  `NaturalScroll*` actions and their menu entries, the Settings chips, and the
+  macOS `defaults read -g com.apple.swipescrolldirection` probe. A stage has no
+  scrollable content, so inverting its wheel bought nothing and cost the most-used
+  gesture in the app its predictability. `model::wheel_zoom(zoom, delta_y)` is the
+  single decision point (up = zoom in), still cursor-anchored, still clamped
+  30%–250%, still unit-tested in both directions.
+
+- 2026-12-05 — **Square cells, centre snapping** (issue #40: "grid cells must be
+  1:1 squares; a snapped stamp lands on the cell's top-left corner instead of the
+  centre"). Two defects behind one complaint: `CELL_H` was 88 while `CELL_W` was
+  120, so a "cell" was a rectangle and a square tile drawn from it could never fill
+  one; both are 120 now. And `snap()` rounded to cell *boundaries* while the tile
+  is drawn from its centre, so a snapped machine sat on a corner and straddled four
+  cells — it snaps to the cell's centre, which is what "this machine is in that
+  cell" means, and the hover highlight outlines the cell it will land in. Grid
+  rendering, `cell_of` and `grid_step` all follow the same two constants.
+
+- 2026-12-05 — **One text field** (issue #39: "every text field looks and behaves
+  differently"). There were four hand-rolled keystroke buffers — the node word (real
+  caret and selection), the feedback message (append + fake `_` caret), the three
+  font-family pickers (same), and the custom-agent form (a third variant), each
+  with its own idea of Enter. New module `app/src/textfield.rs` owns the single
+  implementation, split so the mechanics are testable: pure `TextField` (byte-safe
+  caret/selection/insert/delete/select-all, no gpui types, unit-tested),
+  `FieldKey::{Edited,Submit,Cancel,Ignored}` + `typed_char` as the one keystroke
+  translation, `TextFieldElement` as the one renderer (caret, selection band,
+  caret kept in view) and `FieldHit::index_at` for click-to-caret. `ui.rs` routes
+  every keystroke through one `on_key` → `field_mut(key)` path and draws every field
+  with one `text_field(...)` builder under stable ids (`word`, `feedback`,
+  `font-<slot>`, `agent-<label>`); hosts keep policy only (what Enter means). A new
+  field now cannot invent its own look, caret rules, or key handling.
+
+- 2026-12-05 — **Tile text scales with the tile** (issue #38: "zooming out shows
+  more letters in a smaller font, zooming in gives a bigger font with less text").
+  The label and word sizes were clamped (6–15px and 5–13px) while the tile was not,
+  so away from ~100% the text stopped tracking the machine: it outgrew the tile
+  zoomed out and shrank inside it zoomed in, which is exactly the reported
+  inversion. Both clamps are gone — label = 9px × zoom, word = 8px × zoom, precisely
+  the tile — and the character budget follows, since `word_max_chars(span,
+  tile_px, word_px)` now takes the *on-screen* tile width, so the letters that fit
+  at one zoom fit at every zoom.
+
+- 2026-12-05 — **Getting Started, and kind help in the inspector** (issue #37: "I
+  have no idea what the different stamps are and the Help menu has no help"). Help
+  had two items, Send Feedback and About, and neither explains what a Filter is. New
+  `GettingStarted` action (F1, Help menu, and a "Getting Started" chip on the
+  welcome screen) toggles `help_open`, which renders a scrolling guide in the right
+  panel: the New → stamp → wire → gate → compile → run path, one line per machine
+  kind plus an example word for it, the three ways to cut a belt, and where the docs
+  live. The per-kind text is `model::kind_help`/`kind_word_hint`, which the
+  inspector also shows for the selected machine, so guide, inspector, and kinds
+  cannot drift. Panel priority is settings > help > inspector, logged under
+  "Panels".

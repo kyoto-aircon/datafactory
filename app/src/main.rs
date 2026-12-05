@@ -12,6 +12,7 @@ mod icon;
 mod icons;
 mod logging;
 mod model;
+mod textfield;
 mod theme;
 mod titlebar;
 mod ui;

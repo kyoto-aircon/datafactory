@@ -49,6 +49,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_scale() -> f32 {
+    1.0
+}
+
 /* ---------- app-global config ---------- */
 
 /// App-global config. NOT per-document — stored in the app data dir, never in
@@ -88,6 +92,16 @@ pub struct AppConfig {
     /// written before themes were app-global keeps loading.
     #[serde(default = "crate::theme::default_theme")]
     pub theme: ThemeId,
+    /// UI scale (chrome layout size, as a multiplier on `REM_BASE`). App-global
+    /// like the theme, which fixes issue #42: it used to ride in the per-file
+    /// sidecar, so every tab had its own scale and an unsaved or reopened tab
+    /// forgot it. Clamped to `MIN_UI_SCALE..MAX_UI_SCALE` on load.
+    #[serde(default = "default_scale")]
+    pub ui_scale: f32,
+    /// Font-size scale (text only). Same story as `ui_scale`: app-global, one
+    /// value for every document, clamped on load.
+    #[serde(default = "default_scale")]
+    pub font_scale: f32,
 }
 
 impl Default for AppConfig {
@@ -96,6 +110,8 @@ impl Default for AppConfig {
             check_for_updates_on_startup: true,
             update_channel: UpdateChannel::default(),
             theme: default_theme(),
+            ui_scale: 1.0,
+            font_scale: 1.0,
         }
     }
 }
@@ -138,7 +154,10 @@ pub fn parse_config(text: &str) -> (AppConfig, bool) {
         .ok()
         .and_then(|v| v.get("theme").map(|t| !t.is_null()))
         .unwrap_or(false);
-    let cfg = serde_json::from_str::<AppConfig>(text).unwrap_or_default();
+    let mut cfg = serde_json::from_str::<AppConfig>(text).unwrap_or_default();
+    // a hand-edited or truncated config can never leave the UI unusable
+    cfg.ui_scale = crate::model::clamp_ui_scale(cfg.ui_scale);
+    cfg.font_scale = crate::model::clamp_ui_scale(cfg.font_scale);
     (cfg, theme_pinned)
 }
 
@@ -715,6 +734,31 @@ mod tests {
         let (garbage, theme_pinned) = parse_config("not json");
         assert_eq!(garbage.theme, ThemeId::Pixel);
         assert!(!theme_pinned);
+    }
+
+    #[test]
+    fn ui_scale_and_font_size_are_app_global_and_clamped() {
+        // issue #42: both live in config.json, so they survive a restart and
+        // apply to every document instead of riding in a per-file sidecar
+        let cfg = AppConfig {
+            ui_scale: 1.25,
+            font_scale: 0.8,
+            ..AppConfig::default()
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"ui_scale\":1.25"));
+        assert!(text.contains("\"font_scale\":0.8"));
+        let (back, _) = parse_config(&text);
+        assert!((back.ui_scale - 1.25).abs() < 1e-6);
+        assert!((back.font_scale - 0.8).abs() < 1e-6);
+        // a config written before this existed loads at 100%
+        let (old, _) = parse_config("{\"theme\":\"base\"}");
+        assert_eq!(old.ui_scale, 1.0);
+        assert_eq!(old.font_scale, 1.0);
+        // a hand-edited absurd value is clamped on load, never applied
+        let (wild, _) = parse_config("{\"ui_scale\":99.0,\"font_scale\":0.01}");
+        assert_eq!(wild.ui_scale, crate::model::MAX_UI_SCALE);
+        assert_eq!(wild.font_scale, crate::model::MIN_UI_SCALE);
     }
 
     #[test]
